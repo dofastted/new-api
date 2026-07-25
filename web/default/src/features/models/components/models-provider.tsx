@@ -42,6 +42,7 @@ type DialogType =
   | 'upstream-conflict'
   | 'prefill-groups'
   | 'description'
+  | 'suppressions'
   | null
 
 type ModelsContextType = {

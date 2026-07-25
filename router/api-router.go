@@ -214,6 +214,9 @@ func SetApiRouter(router *gin.Engine) {
 			catalogRoute.POST("/sync", middleware.RootAuth(), controller.CreateCatalogSync)
 			catalogRoute.GET("/orphan-overrides", middleware.RootAuth(), controller.PlanOrphanOverrideCleanup)
 			catalogRoute.POST("/orphan-overrides/cleanup", middleware.RootAuth(), controller.ApplyOrphanOverrideCleanup)
+			// Registry suppression audit + root-only restore (Phase D2).
+			catalogRoute.GET("/suppressions", middleware.AdminAuth(), controller.ListCatalogSuppressions)
+			catalogRoute.POST("/suppressions/restore", middleware.RootAuth(), controller.RestoreCatalogSuppression)
 		}
 
 		// Custom OAuth provider management (root only)

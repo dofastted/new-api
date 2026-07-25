@@ -218,3 +218,61 @@ func ApplyOrphanOverrideCleanup(c *gin.Context) {
 	common.ApiSuccess(c, report)
 }
 
+// ListCatalogSuppressions returns registry suppression tombstones for audit UI.
+// These are intentionally excluded from the ordinary active model list.
+func ListCatalogSuppressions(c *gin.Context) {
+	items, err := model.ListModelRegistrySuppressions()
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if items == nil {
+		items = []model.ModelRegistrySuppression{}
+	}
+	common.ApiSuccess(c, items)
+}
+
+type catalogRestoreRequest struct {
+	CanonicalModelID string `json:"canonical_model_id"`
+	ModelName        string `json:"model_name"`
+}
+
+// RestoreCatalogSuppression clears a suppression and creates a fresh status=0
+// draft only. Root-only route. Does not restore old metadata/status/ability/
+// routing or mutate official price generations.
+func RestoreCatalogSuppression(c *gin.Context) {
+	var req catalogRestoreRequest
+	if c.Request.ContentLength > 0 {
+		if err := common.DecodeJson(c.Request.Body, &req); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
+	key := strings.TrimSpace(req.CanonicalModelID)
+	if key == "" {
+		key = strings.TrimSpace(req.ModelName)
+	}
+	if key == "" {
+		key = strings.TrimSpace(c.Param("canonical"))
+	}
+	if key == "" {
+		common.ApiErrorMsg(c, "canonical_model_id is required")
+		return
+	}
+	canonical, err := model.ResolveCanonicalModelID(key)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	draft, err := model.RestoreModelRegistryDraft(canonical, catalogRequestedBy(c))
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, gin.H{
+		"draft":              draft,
+		"canonical_model_id": canonical,
+		"suppression_cleared": true,
+	})
+}
+

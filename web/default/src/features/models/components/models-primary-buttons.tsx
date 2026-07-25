@@ -51,6 +51,10 @@ export function ModelsPrimaryButtons() {
     setOpen('missing-models')
   }
 
+  const handleSuppressions = () => {
+    setOpen('suppressions')
+  }
+
   const handleSync = () => {
     setOpen('sync-wizard')
   }
@@ -84,13 +88,19 @@ export function ModelsPrimaryButtons() {
             </DropdownMenuShortcut>
           </DropdownMenuItem>
 
+          <DropdownMenuItem onClick={handleSuppressions}>
+            {t('Suppressed Models')}
+            <DropdownMenuShortcut>
+              <List className='h-4 w-4' />
+            </DropdownMenuShortcut>
+          </DropdownMenuItem>
+
           <DropdownMenuItem onClick={handleSync}>
             {t('Sync Upstream')}
             <DropdownMenuShortcut>
               <RefreshCw className='h-4 w-4' />
             </DropdownMenuShortcut>
           </DropdownMenuItem>
-
           <DropdownMenuSeparator />
 
           <DropdownMenuItem onClick={handlePrefillGroups}>

@@ -401,6 +401,18 @@ func createMissingRegistryDraftsDetailedTx(tx *gorm.DB, prices []OfficialModelPr
 		if _, ok := existingSet[name]; ok {
 			continue
 		}
+		// Re-check suppression inside the loop to close the delete/sync race:
+		// a concurrent admin delete may upsert the tombstone after the initial
+		// bulk load but before this insert.
+		var suppressionCount int64
+		if err := tx.Model(&ModelRegistrySuppression{}).
+			Where("canonical_model_id = ? OR model_name = ?", name, name).
+			Count(&suppressionCount).Error; err != nil {
+			return created, createdList, err
+		}
+		if suppressionCount > 0 {
+			continue
+		}
 		// Minimal local draft: exact name + status=0 only. No vendor, icon,
 		// description, tags, endpoints, pricing_config, or official ownership.
 		draft := Model{

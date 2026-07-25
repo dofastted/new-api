@@ -270,7 +270,10 @@ func UpdateModelMeta(c *gin.Context) {
 	common.ApiSuccess(c, &m)
 }
 
-// DeleteModelMeta 删除模型
+// DeleteModelMeta 删除模型。
+// Official-discovered registry rows write a canonical suppression tombstone in
+// the same transaction so later catalog activation cannot recreate the draft.
+// Official prices, aliases, abilities, channels, and logs are never deleted.
 func DeleteModelMeta(c *gin.Context) {
 	idStr := c.Param("id")
 	id, err := strconv.Atoi(idStr)
@@ -278,14 +281,28 @@ func DeleteModelMeta(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	actor := c.GetString("username")
+	if actor == "" {
+		actor = "admin"
+	}
 	var deletedModel model.Model
+	var suppressed bool
+	var canonical string
 	if err := model.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.First(&deletedModel, id).Error; err != nil {
 			return err
 		}
-		if err := tx.Delete(&deletedModel).Error; err != nil {
-			return err
+		var resolveErr error
+		canonical, resolveErr = model.ResolveCanonicalModelID(deletedModel.ModelName)
+		if resolveErr != nil {
+			return resolveErr
 		}
+		var delErr error
+		suppressed, delErr = model.DeleteModelRegistryWithOptionalSuppression(tx, &deletedModel, actor, "admin_delete")
+		if delErr != nil {
+			return delErr
+		}
+		// Clear local price override only; official catalog price remains.
 		_, err := service.SaveModelPricingBatchTx(tx, service.ModelPricingBatchRequest{
 			Restore: []string{deletedModel.ModelName},
 		})
@@ -298,7 +315,11 @@ func DeleteModelMeta(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	common.ApiSuccess(c, nil)
+	common.ApiSuccess(c, gin.H{
+		"suppressed":         suppressed,
+		"model_name":         deletedModel.ModelName,
+		"canonical_model_id": canonical,
+	})
 }
 
 // enrichModels 批量填充附加信息：端点、渠道、分组、计费类型，避免 N+1 查询

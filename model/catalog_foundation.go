@@ -189,14 +189,20 @@ func (item *CatalogModelAlias) BeforeCreate(_ *gorm.DB) error {
 }
 
 // ModelRegistrySuppression prevents auto-recreation of deleted official drafts.
+// Keyed by canonical model ID. Soft-delete of an official-discovered local
+// registry row upserts this tombstone; later catalog activation never recreates
+// the draft until an explicit restore clears the suppression.
 type ModelRegistrySuppression struct {
-	ID               int64  `json:"id" gorm:"primary_key"`
-	CanonicalModelID string `json:"canonical_model_id" gorm:"type:varchar(191);uniqueIndex"`
-	ModelName        string `json:"model_name" gorm:"type:varchar(191);index"`
-	Actor            string `json:"actor" gorm:"type:varchar(128)"`
-	Reason           string `json:"reason" gorm:"type:text"`
-	CreatedAt        int64  `json:"created_at" gorm:"bigint;index"`
-	UpdatedAt        int64  `json:"updated_at" gorm:"bigint;index"`
+	ID                  int64  `json:"id" gorm:"primary_key"`
+	CanonicalModelID    string `json:"canonical_model_id" gorm:"type:varchar(191);uniqueIndex"`
+	ModelName           string `json:"model_name" gorm:"type:varchar(191);index"`
+	Actor               string `json:"actor" gorm:"type:varchar(128)"`
+	Reason              string `json:"reason" gorm:"type:text"`
+	SourceSnapshotID    string `json:"source_snapshot_id" gorm:"type:varchar(64);index"`
+	SourceCandidateHash string `json:"source_candidate_hash" gorm:"type:varchar(128);index"`
+	SourceRevision      int64  `json:"source_revision" gorm:"bigint;index"`
+	CreatedAt           int64  `json:"created_at" gorm:"bigint;index"`
+	UpdatedAt           int64  `json:"updated_at" gorm:"bigint;index"`
 }
 
 func (ModelRegistrySuppression) TableName() string { return "model_registry_suppressions" }

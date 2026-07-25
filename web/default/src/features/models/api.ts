@@ -111,6 +111,43 @@ export async function deleteModel(
   return res.data
 }
 
+export type ModelRegistrySuppression = {
+  id: number
+  canonical_model_id: string
+  model_name: string
+  actor?: string
+  reason?: string
+  source_snapshot_id?: string
+  source_candidate_hash?: string
+  source_revision?: number
+  created_at?: number
+  updated_at?: number
+}
+
+/**
+ * List catalog registry suppressions (audit only; not in active model list).
+ */
+export async function listCatalogSuppressions(): Promise<{
+  success: boolean
+  message?: string
+  data?: ModelRegistrySuppression[]
+}> {
+  const res = await api.get('/api/catalog/suppressions')
+  return res.data
+}
+
+/**
+ * Root-only: clear suppression and create a fresh status=0 draft.
+ */
+export async function restoreCatalogSuppression(
+  canonicalModelId: string
+): Promise<{ success: boolean; message?: string; data?: unknown }> {
+  const res = await api.post('/api/catalog/suppressions/restore', {
+    canonical_model_id: canonicalModelId,
+  })
+  return res.data
+}
+
 // ============================================================================
 // Vendor Management
 // ============================================================================

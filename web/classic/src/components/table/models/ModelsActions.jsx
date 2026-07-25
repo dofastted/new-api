@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 
 import React, { useState } from 'react';
 import MissingModelsModal from './modals/MissingModelsModal';
+import SuppressionsModal from './modals/SuppressionsModal';
 import PrefillGroupManagement from './modals/PrefillGroupManagement';
 import EditPrefillGroupModal from './modals/EditPrefillGroupModal';
 import { Button, Modal, Popover, RadioGroup, Radio } from '@douyinfe/semi-ui';
@@ -46,6 +47,7 @@ const ModelsActions = ({
   // Modal states
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [showMissingModal, setShowMissingModal] = useState(false);
+  const [showSuppressionsModal, setShowSuppressionsModal] = useState(false);
   const [showGroupManagement, setShowGroupManagement] = useState(false);
   const [showAddPrefill, setShowAddPrefill] = useState(false);
   const [prefillInit, setPrefillInit] = useState({ id: undefined });
@@ -128,6 +130,14 @@ const ModelsActions = ({
           {t('未配置模型')}
         </Button>
 
+        <Button
+          type='secondary'
+          className='flex-1 md:flex-initial'
+          size='small'
+          onClick={() => setShowSuppressionsModal(true)}
+        >
+          {t('已抑制模型')}
+        </Button>
         <Popover
           position='bottom'
           trigger='hover'
@@ -227,6 +237,11 @@ const ModelsActions = ({
         t={t}
       />
 
+      <SuppressionsModal
+        visible={showSuppressionsModal}
+        onClose={() => setShowSuppressionsModal(false)}
+        t={t}
+      />
       <PrefillGroupManagement
         visible={showGroupManagement}
         onClose={() => setShowGroupManagement(false)}

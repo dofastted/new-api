@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { DescriptionDialog } from './dialogs/description-dialog'
 import { MissingModelsDialog } from './dialogs/missing-models-dialog'
 import { PrefillGroupManagement } from './dialogs/prefill-group-management'
+import { SuppressionsDialog } from './dialogs/suppressions-dialog'
 import { SyncWizardDialog } from './dialogs/sync-wizard-dialog'
 import { UpstreamConflictDialog } from './dialogs/upstream-conflict-dialog'
 import { VendorMutateDialog } from './dialogs/vendor-mutate-dialog'
@@ -57,12 +58,17 @@ export function ModelsDialogs() {
         onOpenChange={(v) => !v && setOpen(null)}
       />
 
+      {/* Registry suppressions audit + restore */}
+      <SuppressionsDialog
+        open={open === 'suppressions'}
+        onOpenChange={(v) => !v && setOpen(null)}
+      />
+
       {/* Sync Wizard Dialog */}
       <SyncWizardDialog
         open={open === 'sync-wizard'}
         onOpenChange={(v) => !v && setOpen(null)}
       />
-
       {/* Upstream Conflict Dialog */}
       <UpstreamConflictDialog
         open={open === 'upstream-conflict'}
