@@ -5,7 +5,6 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
-	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -18,6 +17,7 @@ const (
 	ModelPricingOverrideOriginAdmin         = "admin"
 	ModelPricingOverrideOriginLegacyOption  = "legacy_option"
 	ModelPricingOverrideOriginModelMetadata = "model_metadata"
+	ModelPricingOverrideOriginChannelImport = "channel_import"
 
 	modelPricingOverrideMigrationVersionKey = "ModelPricingOverrideMigrationVersion"
 	modelPricingOverrideMigrationVersion    = 1
@@ -28,11 +28,17 @@ var loadedPricingRuntimeRevision atomic.Int64
 
 // ModelPricingOverride is the single persisted source of manual model pricing.
 // The row's existence means official pricing must not change this model's price.
+// Phase B1 adds provenance/version/hash fields without cutting over readers.
 type ModelPricingOverride struct {
 	ID                   int64  `json:"id" gorm:"primary_key"`
 	ModelName            string `json:"model_name" gorm:"type:varchar(191);uniqueIndex"`
 	PricingConfig        string `json:"pricing_config" gorm:"type:text"`
+	ConfigHash           string `json:"config_hash" gorm:"type:varchar(128);index"`
 	Origin               string `json:"origin" gorm:"type:varchar(32);index"`
+	Actor                string `json:"actor" gorm:"type:varchar(128);index"`
+	ChannelID            *int   `json:"channel_id,omitempty" gorm:"index"`
+	CandidateHash        string `json:"candidate_hash" gorm:"type:varchar(128);index"`
+	Version              int64  `json:"version" gorm:"not null;default:1"`
 	ReviewedOfficialHash string `json:"reviewed_official_hash" gorm:"type:varchar(64);index"`
 	ReviewedOfficialAt   int64  `json:"reviewed_official_at" gorm:"bigint;index"`
 	CreatedAt            int64  `json:"created_at" gorm:"bigint;index"`
@@ -46,6 +52,9 @@ func (item *ModelPricingOverride) BeforeCreate(_ *gorm.DB) error {
 	}
 	if item.UpdatedAt == 0 {
 		item.UpdatedAt = now
+	}
+	if item.Version == 0 {
+		item.Version = 1
 	}
 	return nil
 }
@@ -199,31 +208,73 @@ func ReloadPricingRuntimeIfRevisionChanged() error {
 }
 
 func GetPricingRuntimeRevision() (int64, error) {
-	var option Option
-	if err := DB.Where("key = ?", PricingRuntimeRevisionOptionKey).First(&option).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
-			return 0, nil
-		}
+	state, err := GetPricingRuntimeState()
+	if err != nil {
 		return 0, err
 	}
-	revision, err := strconv.ParseInt(strings.TrimSpace(option.Value), 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("parse pricing runtime revision: %w", err)
-	}
-	return revision, nil
+	return state.Revision, nil
 }
 
+// BumpPricingRuntimeRevisionTx atomically increments the singleton integer
+// revision using a primary-DB update (not wall-clock UnixNano). All official,
+// local, channel-import, and cleanup writers must share this counter.
 func BumpPricingRuntimeRevisionTx(tx *gorm.DB) (int64, error) {
-	revision := time.Now().UnixNano()
-	option := Option{Key: PricingRuntimeRevisionOptionKey}
-	if err := tx.FirstOrCreate(&option, Option{Key: PricingRuntimeRevisionOptionKey}).Error; err != nil {
+	if tx == nil {
+		return 0, fmt.Errorf("transaction is required")
+	}
+	if _, err := ensurePricingRuntimeStateRowTx(tx); err != nil {
 		return 0, err
 	}
-	option.Value = strconv.FormatInt(revision, 10)
-	if err := tx.Save(&option).Error; err != nil {
+	now := common.GetTimestamp()
+	result := tx.Exec(
+		"UPDATE pricing_runtime_state SET revision = revision + 1, updated_at = ? WHERE id = ?",
+		now,
+		PricingRuntimeStateSingletonID,
+	)
+	if result.Error != nil {
+		return 0, result.Error
+	}
+	if result.RowsAffected == 0 {
+		return 0, fmt.Errorf("pricing runtime state singleton missing")
+	}
+	var state PricingRuntimeState
+	if err := tx.First(&state, PricingRuntimeStateSingletonID).Error; err != nil {
 		return 0, err
 	}
-	return revision, nil
+	return state.Revision, nil
+}
+
+// CompareAndSwapPricingRuntimeRevisionTx increments only when the expected
+// revision still matches. Used by generation activation CAS paths.
+func CompareAndSwapPricingRuntimeRevisionTx(tx *gorm.DB, expected int64, activeSnapshotID string) (int64, bool, error) {
+	if tx == nil {
+		return 0, false, fmt.Errorf("transaction is required")
+	}
+	if _, err := ensurePricingRuntimeStateRowTx(tx); err != nil {
+		return 0, false, err
+	}
+	now := common.GetTimestamp()
+	updates := map[string]any{
+		"revision":   gorm.Expr("revision + 1"),
+		"updated_at": now,
+	}
+	if strings.TrimSpace(activeSnapshotID) != "" {
+		updates["active_official_snapshot_id"] = strings.TrimSpace(activeSnapshotID)
+	}
+	result := tx.Model(&PricingRuntimeState{}).
+		Where("id = ? AND revision = ?", PricingRuntimeStateSingletonID, expected).
+		Updates(updates)
+	if result.Error != nil {
+		return 0, false, result.Error
+	}
+	if result.RowsAffected == 0 {
+		return 0, false, nil
+	}
+	var state PricingRuntimeState
+	if err := tx.First(&state, PricingRuntimeStateSingletonID).Error; err != nil {
+		return 0, false, err
+	}
+	return state.Revision, true, nil
 }
 
 func modelPricingOverrideMigrationCompleted() (bool, error) {

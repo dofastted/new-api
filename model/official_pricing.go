@@ -19,15 +19,21 @@ const (
 // OfficialPricingSnapshot records one successful or failed official pricing sync.
 // The active runtime directory only switches after a succeeded snapshot and its
 // price rows are committed in the same DB transaction.
+// Phase B1 adds candidate/source hash fields for later generation activation.
 type OfficialPricingSnapshot struct {
-	ID           int64  `json:"id" gorm:"primary_key"`
-	SnapshotID   string `json:"snapshot_id" gorm:"type:varchar(64);uniqueIndex"`
-	Status       string `json:"status" gorm:"type:varchar(32);index"`
-	Sources      string `json:"sources" gorm:"type:text"`
-	EntriesCount int    `json:"entries_count"`
-	Error        string `json:"error" gorm:"type:text"`
-	CreatedAt    int64  `json:"created_at" gorm:"bigint;index"`
-	ActivatedAt  int64  `json:"activated_at" gorm:"bigint;index"`
+	ID             int64  `json:"id" gorm:"primary_key"`
+	SnapshotID     string `json:"snapshot_id" gorm:"type:varchar(64);uniqueIndex"`
+	Status         string `json:"status" gorm:"type:varchar(32);index"`
+	Sources        string `json:"sources" gorm:"type:text"`
+	SourceManifest string `json:"source_manifest" gorm:"type:text"`
+	CandidateHash  string `json:"candidate_hash" gorm:"type:varchar(128);index"`
+	ContentHash    string `json:"content_hash" gorm:"type:varchar(128);index"`
+	Lifecycle      string `json:"lifecycle" gorm:"type:varchar(32);index"`
+	RunID          string `json:"run_id" gorm:"type:varchar(64);index"`
+	EntriesCount   int    `json:"entries_count"`
+	Error          string `json:"error" gorm:"type:text"`
+	CreatedAt      int64  `json:"created_at" gorm:"bigint;index"`
+	ActivatedAt    int64  `json:"activated_at" gorm:"bigint;index"`
 }
 
 // OfficialModelPrice is the authoritative token-price directory normalized from

@@ -309,6 +309,11 @@ func migrateDB() error {
 	if err != nil {
 		return err
 	}
+	for _, foundation := range CatalogFoundationModels() {
+		if err := DB.AutoMigrate(foundation); err != nil {
+			return err
+		}
+	}
 	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
 		if err := ensureSubscriptionPlanTableSQLite(); err != nil {
 			return err
@@ -319,6 +324,9 @@ func migrateDB() error {
 		}
 	}
 	if err := EnsureProviderGroupsSeededFromLegacy(); err != nil {
+		return err
+	}
+	if err := EnsureCatalogFoundation(); err != nil {
 		return err
 	}
 	return nil
@@ -401,6 +409,9 @@ func migrateDBFast() error {
 		}
 	}
 	if err := EnsureProviderGroupsSeededFromLegacy(); err != nil {
+		return err
+	}
+	if err := EnsureCatalogFoundation(); err != nil {
 		return err
 	}
 	common.SysLog("database migrated")
