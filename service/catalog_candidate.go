@@ -213,6 +213,21 @@ func BuildCatalogCandidateManifest(ctx context.Context, snapshotID string, opts 
 		return manifest, err
 	}
 
+	// Equal-billing cross-provider canonicals collapse to one official row.
+	// Multi-source provenance remains in provider manifest + candidate hash.
+	var foldedSources map[string][]string
+	rows, foldedSources, err = collapseEqualCanonicalOfficialRows(rows)
+	if err != nil {
+		return nil, err
+	}
+	// Rebuild generation-bound aliases from the unique canonical set so alias
+	// rows cannot reintroduce multi-provider duplicates for the same model.
+	aliases = aliases[:0]
+	for _, row := range rows {
+		aliases = append(aliases, generateOfficialAliases(snapshotID, row)...)
+	}
+	aliases = dedupeAliases(aliases)
+
 	// Alias conflicts within the generation fail closed.
 	if err := validateAliasConflicts(aliases); err != nil {
 		return nil, err
@@ -224,8 +239,8 @@ func BuildCatalogCandidateManifest(ctx context.Context, snapshotID string, opts 
 	suspectProviders := collectSuspectProviders(providerCandidates)
 
 	diff := buildExpandedCatalogSyncDiff(previous, rows)
-	candidateHash := computeCandidateHash(providerCandidates, rows, aliases)
-	sourceManifestJSON, _ := json.Marshal(providerCandidatesForManifest(providerCandidates))
+	candidateHash := computeCandidateHash(providerCandidates, rows, aliases, foldedSources)
+	sourceManifestJSON, _ := json.Marshal(providerCandidatesForManifest(providerCandidates, foldedSources))
 
 	return &CatalogCandidateManifest{
 		SnapshotID:         snapshotID,
@@ -588,8 +603,8 @@ func validateCandidateUsable(providers []CatalogProviderCandidate, rows []model.
 }
 
 func validateCanonicalPriceConflicts(rows []model.OfficialModelPrice) error {
-	// Group by canonical model name. Identical prices across providers are allowed;
-	// differing provider/price data is a hard validation failure.
+	// Group by canonical model name. Identical complete billing fields across
+	// providers are allowed and later collapsed; differing prices fail closed.
 	byName := map[string][]model.OfficialModelPrice{}
 	for _, row := range rows {
 		name := strings.TrimSpace(row.ModelName)
@@ -597,8 +612,7 @@ func validateCanonicalPriceConflicts(rows []model.OfficialModelPrice) error {
 			continue
 		}
 		// Only fresh rows participate in cross-provider conflict detection.
-		// Carried stale/retired rows from different providers with same name are
-		// historical; conflict gate applies when multiple fresh rows disagree.
+		// Carried stale/retired rows collapse separately when billing matches.
 		if row.Lifecycle != "" && row.Lifecycle != model.OfficialPriceLifecycleFresh {
 			continue
 		}
@@ -611,9 +625,8 @@ func validateCanonicalPriceConflicts(rows []model.OfficialModelPrice) error {
 		if len(group) < 2 {
 			continue
 		}
-		// Compare each pair for price/provider identity divergence.
 		for i := 1; i < len(group); i++ {
-			if !officialPricesBillingEqual(group[0], group[i]) {
+			if !officialPricesBillingFieldsEqual(group[0], group[i]) {
 				return fmt.Errorf(
 					"canonical model %q has conflicting official prices across providers %s and %s",
 					name, group[0].Provider, group[i].Provider,
@@ -624,12 +637,95 @@ func validateCanonicalPriceConflicts(rows []model.OfficialModelPrice) error {
 	return nil
 }
 
-func officialPricesBillingEqual(a, b model.OfficialModelPrice) bool {
-	if a.Provider == b.Provider {
-		// Same provider duplicates should already be deduped; treat as equal.
-		return true
+// collapseEqualCanonicalOfficialRows folds same-canonical rows with identical
+// complete billing fields into one official row. Display provider/source is
+// chosen by stable registry DisplayOrder (then provider key), never input
+// last-wins. Different prices fail closed.
+func collapseEqualCanonicalOfficialRows(rows []model.OfficialModelPrice) ([]model.OfficialModelPrice, map[string][]string, error) {
+	if len(rows) == 0 {
+		return rows, nil, nil
 	}
-	// Different providers claiming same canonical: require identical billing fields.
+	byName := map[string][]model.OfficialModelPrice{}
+	order := make([]string, 0, len(rows))
+	for _, row := range rows {
+		name := strings.TrimSpace(row.ModelName)
+		if name == "" {
+			continue
+		}
+		if _, ok := byName[name]; !ok {
+			order = append(order, name)
+		}
+		byName[name] = append(byName[name], row)
+	}
+
+	out := make([]model.OfficialModelPrice, 0, len(order))
+	folded := map[string][]string{}
+	for _, name := range order {
+		group := byName[name]
+		if len(group) == 1 {
+			out = append(out, group[0])
+			continue
+		}
+		for i := 1; i < len(group); i++ {
+			if !officialPricesBillingFieldsEqual(group[0], group[i]) {
+				return nil, nil, fmt.Errorf(
+					"canonical model %q has conflicting official prices across providers %s and %s",
+					name, group[0].Provider, group[i].Provider,
+				)
+			}
+		}
+		winner := selectStableOfficialRow(group)
+		providers := make([]string, 0, len(group))
+		seenProv := map[string]struct{}{}
+		for _, row := range group {
+			p := strings.TrimSpace(row.Provider)
+			if p == "" {
+				continue
+			}
+			if _, ok := seenProv[p]; ok {
+				continue
+			}
+			seenProv[p] = struct{}{}
+			providers = append(providers, p)
+		}
+		sort.Strings(providers)
+		if len(providers) > 1 {
+			folded[name] = providers
+		}
+		out = append(out, winner)
+	}
+	return out, folded, nil
+}
+
+func selectStableOfficialRow(group []model.OfficialModelPrice) model.OfficialModelPrice {
+	winner := group[0]
+	for _, row := range group[1:] {
+		wRank := catalogProviderDisplayRank(winner.Provider)
+		rRank := catalogProviderDisplayRank(row.Provider)
+		if rRank < wRank {
+			winner = row
+			continue
+		}
+		if rRank == wRank && strings.TrimSpace(row.Provider) < strings.TrimSpace(winner.Provider) {
+			winner = row
+		}
+	}
+	return winner
+}
+
+func catalogProviderDisplayRank(provider string) int {
+	provider = strings.TrimSpace(provider)
+	for _, desc := range catalogSourceRegistry {
+		if desc.Provider == provider {
+			return desc.DisplayOrder
+		}
+	}
+	return 1 << 20
+}
+
+// officialPricesBillingFieldsEqual compares complete billing fields only.
+// Provider/source identity is ignored so equal multi-source rows can collapse.
+func officialPricesBillingFieldsEqual(a, b model.OfficialModelPrice) bool {
 	return a.InputUSDPerMTokens == b.InputUSDPerMTokens &&
 		a.OutputUSDPerMTokens == b.OutputUSDPerMTokens &&
 		equalOptionalFloat(a.CacheReadUSDPerMTokens, b.CacheReadUSDPerMTokens) &&
@@ -642,6 +738,14 @@ func officialPricesBillingEqual(a, b model.OfficialModelPrice) bool {
 		equalOptionalFloat(a.CreateCacheRatio, b.CreateCacheRatio) &&
 		equalOptionalFloat(a.CreateCache5mRatio, b.CreateCache5mRatio) &&
 		equalOptionalFloat(a.CreateCache1hRatio, b.CreateCache1hRatio)
+}
+
+// officialPricesBillingEqual retains the historical helper name for tests.
+func officialPricesBillingEqual(a, b model.OfficialModelPrice) bool {
+	if a.Provider == b.Provider {
+		return true
+	}
+	return officialPricesBillingFieldsEqual(a, b)
 }
 
 func equalOptionalFloat(a, b *float64) bool {
@@ -820,7 +924,7 @@ func officialPriceContentHash(row model.OfficialModelPrice) string {
 	return providerRowsContentHash([]model.OfficialModelPrice{row})
 }
 
-func computeCandidateHash(providers []CatalogProviderCandidate, rows []model.OfficialModelPrice, aliases []model.CatalogModelAlias) string {
+func computeCandidateHash(providers []CatalogProviderCandidate, rows []model.OfficialModelPrice, aliases []model.CatalogModelAlias, foldedSources map[string][]string) string {
 	type providerPart struct {
 		Provider        string `json:"provider"`
 		Status          string `json:"status"`
@@ -835,10 +939,15 @@ func computeCandidateHash(providers []CatalogProviderCandidate, rows []model.Off
 		Canonical string `json:"canonical"`
 		Provider  string `json:"provider"`
 	}
+	type foldedPart struct {
+		Canonical string   `json:"canonical"`
+		Providers []string `json:"providers"`
+	}
 	parts := struct {
 		Providers []providerPart `json:"providers"`
 		RowsHash  string         `json:"rows_hash"`
 		Aliases   []aliasPart    `json:"aliases"`
+		Folded    []foldedPart   `json:"folded_canonical_sources,omitempty"`
 	}{
 		Providers: make([]providerPart, 0, len(providers)),
 		RowsHash:  providerRowsContentHash(rows),
@@ -868,26 +977,57 @@ func computeCandidateHash(providers []CatalogProviderCandidate, rows []model.Off
 		}
 		return parts.Aliases[i].Kind < parts.Aliases[j].Kind
 	})
+	if len(foldedSources) > 0 {
+		keys := make([]string, 0, len(foldedSources))
+		for k := range foldedSources {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			provs := append([]string(nil), foldedSources[k]...)
+			sort.Strings(provs)
+			parts.Folded = append(parts.Folded, foldedPart{Canonical: k, Providers: provs})
+		}
+	}
 	raw, _ := json.Marshal(parts)
 	sum := sha256.Sum256(raw)
 	return fmt.Sprintf("%x", sum)
 }
 
-func providerCandidatesForManifest(providers []CatalogProviderCandidate) []map[string]any {
-	out := make([]map[string]any, 0, len(providers))
+func providerCandidatesForManifest(providers []CatalogProviderCandidate, foldedSources map[string][]string) []map[string]any {
+	out := make([]map[string]any, 0, len(providers)+1)
 	for _, p := range providers {
 		out = append(out, map[string]any{
-			"provider":              p.Provider,
-			"status":                p.Status,
-			"source_url":            p.SourceURL,
-			"raw_count":             p.RawCount,
-			"normalized_count":      p.NormalizedCount,
-			"content_hash":          p.ContentHash,
+			"provider":               p.Provider,
+			"status":                 p.Status,
+			"source_url":             p.SourceURL,
+			"raw_count":              p.RawCount,
+			"normalized_count":       p.NormalizedCount,
+			"content_hash":           p.ContentHash,
 			"previous_success_count": p.PreviousSuccessCount,
 			"previous_success_hash":  p.PreviousSuccessHash,
-			"suspect":               p.Suspect,
-			"approval_matched":      p.ApprovalMatched,
-			"error":                 p.Error,
+			"suspect":                p.Suspect,
+			"approval_matched":       p.ApprovalMatched,
+			"error":                  p.Error,
+		})
+	}
+	if len(foldedSources) > 0 {
+		keys := make([]string, 0, len(foldedSources))
+		for k := range foldedSources {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		folded := make([]map[string]any, 0, len(keys))
+		for _, k := range keys {
+			provs := append([]string(nil), foldedSources[k]...)
+			sort.Strings(provs)
+			folded = append(folded, map[string]any{
+				"canonical": k,
+				"providers": provs,
+			})
+		}
+		out = append(out, map[string]any{
+			"folded_canonical_sources": folded,
 		})
 	}
 	return out

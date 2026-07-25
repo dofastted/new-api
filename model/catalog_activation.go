@@ -123,12 +123,15 @@ func ActivateCatalogGenerationTx(tx *gorm.DB, input CatalogActivationInput) (*Ca
 	}
 
 	// 2) Deactivate previous active rows (compat flag) then insert new generation rows.
+	// Same-snapshot canonical uniqueness is required: duplicate model_name inputs
+	// fail closed before any insert (candidate collapse is the normal path).
 	if err := tx.Model(&OfficialModelPrice{}).Where("active = ?", true).
 		Updates(map[string]any{"active": false, "updated_at": now}).Error; err != nil {
 		return nil, err
 	}
 	prices := make([]OfficialModelPrice, len(input.Prices))
 	copy(prices, input.Prices)
+	seenCanonical := make(map[string]struct{}, len(prices))
 	for i := range prices {
 		prices[i].ID = 0
 		prices[i].SnapshotID = snapshotID
@@ -142,6 +145,14 @@ func ActivateCatalogGenerationTx(tx *gorm.DB, input CatalogActivationInput) (*Ca
 				prices[i].Lifecycle = OfficialPriceLifecycleFresh
 			}
 		}
+		name := strings.TrimSpace(prices[i].ModelName)
+		if name == "" {
+			return nil, fmt.Errorf("catalog activation price row missing model name")
+		}
+		if _, exists := seenCanonical[name]; exists {
+			return nil, fmt.Errorf("catalog activation rejects duplicate canonical %q in snapshot %s", name, snapshotID)
+		}
+		seenCanonical[name] = struct{}{}
 	}
 	if err := tx.CreateInBatches(prices, 200).Error; err != nil {
 		return nil, err

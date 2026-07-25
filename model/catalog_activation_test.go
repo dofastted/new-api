@@ -269,6 +269,41 @@ func TestCatalogActivation_GenerationBoundAliases(t *testing.T) {
 	assert.GreaterOrEqual(t, count, int64(2))
 }
 
+func TestCatalogActivation_RejectsDuplicateCanonicalInSnapshot(t *testing.T) {
+	setupCatalogActivationTestDB(t)
+	rev, err := GetPricingRuntimeRevision()
+	require.NoError(t, err)
+
+	dup := []OfficialModelPrice{
+		{
+			Provider: "openai", ModelName: "dup-canon",
+			ModelRatio: 1, CompletionRatio: 2, Lifecycle: OfficialPriceLifecycleFresh,
+		},
+		{
+			Provider: "claude", ModelName: "dup-canon",
+			ModelRatio: 1, CompletionRatio: 2, Lifecycle: OfficialPriceLifecycleFresh,
+		},
+	}
+	_, err = ActivateCatalogGeneration(CatalogActivationInput{
+		SnapshotID:       "op_dup",
+		RunID:            "cr_dup",
+		ExpectedRevision: rev,
+		Prices:           dup,
+		Aliases:          sampleAliases("op_dup", dup[:1]),
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "duplicate canonical")
+
+	// No partial generation left active.
+	var priceCount int64
+	require.NoError(t, DB.Model(&OfficialModelPrice{}).Where("snapshot_id = ?", "op_dup").Count(&priceCount).Error)
+	assert.Equal(t, int64(0), priceCount)
+	afterRev, err := GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	assert.Equal(t, rev, afterRev)
+}
+
+
 func TestCatalogActivation_RollbackUsesGreaterRevision(t *testing.T) {
 	setupCatalogActivationTestDB(t)
 	prevPrices := samplePrices("op_old", 2)

@@ -392,6 +392,132 @@ func TestCatalogCandidate_CrossProviderPriceConflictFails(t *testing.T) {
 	assert.Contains(t, err.Error(), "conflicting official prices")
 }
 
+func TestCollapseEqualCanonical_OrderIndependentStableWinner(t *testing.T) {
+	// openai DisplayOrder 10, claude 20 → openai wins regardless of input order.
+	mk := func(provider string) model.OfficialModelPrice {
+		return model.OfficialModelPrice{
+			Provider:            provider,
+			ModelName:           "shared-equal",
+			InputUSDPerMTokens:  2,
+			OutputUSDPerMTokens: 4,
+			ModelRatio:          1,
+			CompletionRatio:     2,
+			Lifecycle:           model.OfficialPriceLifecycleFresh,
+			SourceURL:           "https://example/" + provider,
+		}
+	}
+	claudeFirst := []model.OfficialModelPrice{mk(OfficialPricingProviderClaude), mk(OfficialPricingProviderOpenAI)}
+	openaiFirst := []model.OfficialModelPrice{mk(OfficialPricingProviderOpenAI), mk(OfficialPricingProviderClaude)}
+
+	outA, foldedA, err := collapseEqualCanonicalOfficialRows(claudeFirst)
+	require.NoError(t, err)
+	outB, foldedB, err := collapseEqualCanonicalOfficialRows(openaiFirst)
+	require.NoError(t, err)
+
+	require.Len(t, outA, 1)
+	require.Len(t, outB, 1)
+	assert.Equal(t, OfficialPricingProviderOpenAI, outA[0].Provider)
+	assert.Equal(t, OfficialPricingProviderOpenAI, outB[0].Provider)
+	assert.Equal(t, outA[0].SourceURL, outB[0].SourceURL)
+	require.Contains(t, foldedA, "shared-equal")
+	require.Contains(t, foldedB, "shared-equal")
+	assert.Equal(t, []string{OfficialPricingProviderClaude, OfficialPricingProviderOpenAI}, foldedA["shared-equal"])
+	assert.Equal(t, foldedA["shared-equal"], foldedB["shared-equal"])
+}
+
+func TestCollapseEqualCanonical_UnequalPricesRejected(t *testing.T) {
+	rows := []model.OfficialModelPrice{
+		{
+			Provider: OfficialPricingProviderOpenAI, ModelName: "shared-unequal",
+			InputUSDPerMTokens: 1, OutputUSDPerMTokens: 2, ModelRatio: 0.5, CompletionRatio: 2,
+			Lifecycle: model.OfficialPriceLifecycleFresh,
+		},
+		{
+			Provider: OfficialPricingProviderClaude, ModelName: "shared-unequal",
+			InputUSDPerMTokens: 9, OutputUSDPerMTokens: 18, ModelRatio: 4.5, CompletionRatio: 2,
+			Lifecycle: model.OfficialPriceLifecycleFresh,
+		},
+	}
+	_, _, err := collapseEqualCanonicalOfficialRows(rows)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "conflicting official prices")
+}
+
+func TestCollapseEqualCanonical_HashStableAcrossInputPermutation(t *testing.T) {
+	mkRow := func(provider, modelName string) model.OfficialModelPrice {
+		return model.OfficialModelPrice{
+			Provider: provider, ModelName: modelName,
+			InputUSDPerMTokens: 3, OutputUSDPerMTokens: 6, ModelRatio: 1.5, CompletionRatio: 2,
+			Lifecycle: model.OfficialPriceLifecycleFresh, SourceURL: "https://x/" + provider,
+		}
+	}
+	providers := []CatalogProviderCandidate{
+		{Provider: OfficialPricingProviderClaude, Status: CatalogProviderStatusSucceeded, NormalizedCount: 1, ContentHash: "c"},
+		{Provider: OfficialPricingProviderOpenAI, Status: CatalogProviderStatusSucceeded, NormalizedCount: 1, ContentHash: "o"},
+	}
+	rowsA := []model.OfficialModelPrice{
+		mkRow(OfficialPricingProviderClaude, "dup-model"),
+		mkRow(OfficialPricingProviderOpenAI, "dup-model"),
+		mkRow(OfficialPricingProviderOpenAI, "solo-model"),
+	}
+	rowsB := []model.OfficialModelPrice{
+		mkRow(OfficialPricingProviderOpenAI, "solo-model"),
+		mkRow(OfficialPricingProviderOpenAI, "dup-model"),
+		mkRow(OfficialPricingProviderClaude, "dup-model"),
+	}
+	collapsedA, foldedA, err := collapseEqualCanonicalOfficialRows(rowsA)
+	require.NoError(t, err)
+	collapsedB, foldedB, err := collapseEqualCanonicalOfficialRows(rowsB)
+	require.NoError(t, err)
+	require.Len(t, collapsedA, 2)
+	require.Len(t, collapsedB, 2)
+
+	aliasesA := dedupeAliases(append(
+		generateOfficialAliases("op_h", collapsedA[0]),
+		generateOfficialAliases("op_h", collapsedA[1])...,
+	))
+	aliasesB := dedupeAliases(append(
+		generateOfficialAliases("op_h", collapsedB[0]),
+		generateOfficialAliases("op_h", collapsedB[1])...,
+	))
+	hashA := computeCandidateHash(providers, collapsedA, aliasesA, foldedA)
+	hashB := computeCandidateHash(providers, collapsedB, aliasesB, foldedB)
+	assert.Equal(t, hashA, hashB, "candidate hash must be input-order stable after collapse")
+	assert.Contains(t, foldedA, "dup-model")
+	assert.Equal(t, foldedA["dup-model"], foldedB["dup-model"])
+}
+
+func TestCollapseEqualCanonical_AliasSameGeneration(t *testing.T) {
+	rows := []model.OfficialModelPrice{
+		{
+			Provider: OfficialPricingProviderClaude, ModelName: "alias-shared",
+			InputUSDPerMTokens: 1, OutputUSDPerMTokens: 2, ModelRatio: 0.5, CompletionRatio: 2,
+			Lifecycle: model.OfficialPriceLifecycleFresh,
+		},
+		{
+			Provider: OfficialPricingProviderOpenAI, ModelName: "alias-shared",
+			InputUSDPerMTokens: 1, OutputUSDPerMTokens: 2, ModelRatio: 0.5, CompletionRatio: 2,
+			Lifecycle: model.OfficialPriceLifecycleFresh,
+		},
+	}
+	collapsed, _, err := collapseEqualCanonicalOfficialRows(rows)
+	require.NoError(t, err)
+	require.Len(t, collapsed, 1)
+
+	aliases := dedupeAliases(generateOfficialAliases("op_alias_fold", collapsed[0]))
+	require.NoError(t, validateAliasConflicts(aliases))
+	// Exactly one self exact alias for the canonical.
+	selfCount := 0
+	for _, a := range aliases {
+		if a.CanonicalModelID == "alias-shared" && a.NormalizedExpression == "alias-shared" {
+			selfCount++
+			assert.Equal(t, OfficialPricingProviderOpenAI, a.Provider, "alias provider follows stable winner")
+		}
+	}
+	assert.Equal(t, 1, selfCount)
+}
+
+
 func TestCatalogCandidate_CacheHashIncludes5m1hFields(t *testing.T) {
 	write5m := 6.25
 	write1h := 10.0
