@@ -214,6 +214,28 @@ func TestEnqueueCatalogSync_TerminalRunMissingTaskDoesNotRefetch(t *testing.T) {
 	require.NoError(t, model.DB.Model(&model.SystemTask{}).Count(&taskCount).Error)
 	assert.Equal(t, int64(0), taskCount)
 
+	// superseded is a hard terminal: never refetch or recreate task.
+	supersededID := "cr_superseded_missing_task"
+	require.NoError(t, model.UpsertCatalogSyncRun(&model.CatalogSyncRun{
+		RunID:       supersededID,
+		RequestHash: reqHash,
+		Mode:        CatalogSyncModeFull,
+		Trigger:     "prior",
+		RequestedBy: "alice",
+		Status:      model.CatalogSyncRunStatusSuperseded,
+		ErrorDetails: "superseded: committed revision=1 snapshot=op_a; active revision=2 snapshot=op_b",
+	}))
+	superseded, err := EnqueueCatalogSync(CatalogSyncRequest{
+		Mode:  CatalogSyncModeFull,
+		RunID: supersededID,
+	})
+	require.NoError(t, err)
+	assert.False(t, superseded.Created)
+	assert.Nil(t, superseded.Task)
+	assert.Equal(t, model.CatalogSyncRunStatusSuperseded, superseded.Run.Status)
+	require.NoError(t, model.DB.Model(&model.SystemTask{}).Count(&taskCount).Error)
+	assert.Equal(t, int64(0), taskCount)
+
 	// Request hash mismatch still rejects even for terminal runs.
 	require.NoError(t, model.DB.Model(&model.CatalogSyncRun{}).
 		Where("run_id = ?", runID).

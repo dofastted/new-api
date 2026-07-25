@@ -455,3 +455,311 @@ func TestActivateAndPublish_CASContentionNoPublish(t *testing.T) {
 	assert.Nil(t, out)
 	assert.Equal(t, int64(0), pricingruntime.Global.LoadedRevision())
 }
+
+func TestRecoverCommittedCatalogPublications_PreSupersededNoPublish(t *testing.T) {
+	setupOfficialMetadataServiceTestDB(t)
+	pricingruntime.Global.ClearForTest()
+	t.Cleanup(func() { pricingruntime.Global.ClearForTest() })
+
+	// Old pending generation N/A.
+	oldPrices := []model.OfficialModelPrice{{
+		Provider: OfficialPricingProviderOpenAI, ModelName: "gpt-old-super",
+		ModelRatio: 1, CompletionRatio: 1, Lifecycle: model.OfficialPriceLifecycleFresh,
+	}}
+	rev, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	oldAct, err := model.ActivateCatalogGeneration(model.CatalogActivationInput{
+		SnapshotID: "op_old_super", RunID: "cr_old_super", ExpectedRevision: rev, Prices: oldPrices,
+		Aliases: []model.CatalogModelAlias{{
+			NormalizedExpression: "gpt-old-super", MatchKind: model.CatalogAliasMatchExact,
+			CanonicalModelID: "gpt-old-super", Provider: OfficialPricingProviderOpenAI,
+			Source: model.CatalogAliasSourceOfficial,
+		}},
+	})
+	require.NoError(t, err)
+
+	// Newer active N+1/B already committed and published to memory.
+	newPrices := []model.OfficialModelPrice{{
+		Provider: OfficialPricingProviderOpenAI, ModelName: "gpt-new-super",
+		ModelRatio: 2, CompletionRatio: 2, Lifecycle: model.OfficialPriceLifecycleFresh,
+	}}
+	rev2, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	newAct, err := model.ActivateCatalogGeneration(model.CatalogActivationInput{
+		SnapshotID: "op_new_super", RunID: "cr_new_super", ExpectedRevision: rev2,
+		PreviousSnapshotID: oldAct.SnapshotID, Prices: newPrices,
+		Aliases: []model.CatalogModelAlias{{
+			NormalizedExpression: "gpt-new-super", MatchKind: model.CatalogAliasMatchExact,
+			CanonicalModelID: "gpt-new-super", Provider: OfficialPricingProviderOpenAI,
+			Source: model.CatalogAliasSourceOfficial,
+		}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, publishCommittedCatalogGeneration(newAct.CommittedRevision, newAct.SnapshotID, newAct.RunID))
+	assert.Equal(t, newAct.CommittedRevision, pricingruntime.Global.LoadedRevision())
+	loadedBefore := pricingruntime.Global.Load()
+	require.NotNil(t, loadedBefore)
+	assert.Equal(t, "op_new_super", loadedBefore.OfficialSnapshotID)
+
+	// Old run still pending.
+	var oldRun model.CatalogSyncRun
+	require.NoError(t, model.DB.Where("run_id = ?", "cr_old_super").First(&oldRun).Error)
+	assert.Equal(t, model.CatalogSyncRunStatusCommittedPublishPending, oldRun.Status)
+
+	n, err := RecoverCommittedCatalogPublications(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 0, n, "superseded run must not count as recovered publish")
+
+	require.NoError(t, model.DB.Where("run_id = ?", "cr_old_super").First(&oldRun).Error)
+	assert.Equal(t, model.CatalogSyncRunStatusSuperseded, oldRun.Status)
+	assert.Contains(t, oldRun.ErrorDetails, "superseded")
+	assert.Contains(t, oldRun.ErrorDetails, "op_new_super")
+	assert.Greater(t, oldRun.CompletedAt, int64(0))
+
+	// Memory and active unchanged.
+	assert.Equal(t, newAct.CommittedRevision, pricingruntime.Global.LoadedRevision())
+	assert.Equal(t, "op_new_super", pricingruntime.Global.Load().OfficialSnapshotID)
+	activeID, err := model.GetActiveOfficialPricingSnapshotID()
+	require.NoError(t, err)
+	assert.Equal(t, "op_new_super", activeID)
+
+	// Second recovery is a no-op (no pending, no infinite retry).
+	n, err = RecoverCommittedCatalogPublications(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 0, n)
+}
+
+func TestRecoverCommittedCatalogPublications_MidBuildSuperseded(t *testing.T) {
+	setupOfficialMetadataServiceTestDB(t)
+	pricingruntime.Global.ClearForTest()
+	t.Cleanup(func() {
+		catalogRecoveryAfterExactBuildTestHook = nil
+		pricingruntime.Global.ClearForTest()
+	})
+
+	// Establish old complete memory generation.
+	oldPrices := []model.OfficialModelPrice{{
+		Provider: OfficialPricingProviderOpenAI, ModelName: "gpt-mid-old",
+		ModelRatio: 1, CompletionRatio: 1, Lifecycle: model.OfficialPriceLifecycleFresh,
+	}}
+	rev, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	oldAct, err := model.ActivateCatalogGeneration(model.CatalogActivationInput{
+		SnapshotID: "op_mid_old", RunID: "cr_mid_old", ExpectedRevision: rev, Prices: oldPrices,
+		Aliases: []model.CatalogModelAlias{{
+			NormalizedExpression: "gpt-mid-old", MatchKind: model.CatalogAliasMatchExact,
+			CanonicalModelID: "gpt-mid-old", Provider: OfficialPricingProviderOpenAI,
+			Source: model.CatalogAliasSourceOfficial,
+		}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, publishCommittedCatalogGeneration(oldAct.CommittedRevision, oldAct.SnapshotID, oldAct.RunID))
+
+	// Pending generation that will be superseded mid-build.
+	pendPrices := []model.OfficialModelPrice{{
+		Provider: OfficialPricingProviderOpenAI, ModelName: "gpt-mid-pend",
+		ModelRatio: 3, CompletionRatio: 3, Lifecycle: model.OfficialPriceLifecycleFresh,
+	}}
+	rev2, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	pendAct, err := model.ActivateCatalogGeneration(model.CatalogActivationInput{
+		SnapshotID: "op_mid_pend", RunID: "cr_mid_pend", ExpectedRevision: rev2,
+		PreviousSnapshotID: oldAct.SnapshotID, Prices: pendPrices,
+		Aliases: []model.CatalogModelAlias{{
+			NormalizedExpression: "gpt-mid-pend", MatchKind: model.CatalogAliasMatchExact,
+			CanonicalModelID: "gpt-mid-pend", Provider: OfficialPricingProviderOpenAI,
+			Source: model.CatalogAliasSourceOfficial,
+		}},
+	})
+	require.NoError(t, err)
+
+	// Crash before publish: memory remains on complete old generation while DB
+	// active already points at the pending snapshot.
+	pricingruntime.Global.ClearForTest()
+	oldGen, err := model.BuildShadowPricingGenerationExact(oldAct.CommittedRevision, oldAct.SnapshotID)
+	require.NoError(t, err)
+	require.NoError(t, model.PublishOnlyShadowPricingGeneration(oldGen))
+	assert.Equal(t, oldAct.CommittedRevision, pricingruntime.Global.LoadedRevision())
+
+	// During recovery build→publish window, a newer activation becomes active.
+	catalogRecoveryAfterExactBuildTestHook = func(run model.CatalogSyncRun) {
+		if run.RunID != "cr_mid_pend" {
+			return
+		}
+		newerPrices := []model.OfficialModelPrice{{
+			Provider: OfficialPricingProviderOpenAI, ModelName: "gpt-mid-newer",
+			ModelRatio: 9, CompletionRatio: 9, Lifecycle: model.OfficialPriceLifecycleFresh,
+		}}
+		curRev, hookErr := model.GetPricingRuntimeRevision()
+		require.NoError(t, hookErr)
+		_, hookErr = model.ActivateCatalogGeneration(model.CatalogActivationInput{
+			SnapshotID: "op_mid_newer", RunID: "cr_mid_newer", ExpectedRevision: curRev,
+			PreviousSnapshotID: pendAct.SnapshotID, Prices: newerPrices,
+			Aliases: []model.CatalogModelAlias{{
+				NormalizedExpression: "gpt-mid-newer", MatchKind: model.CatalogAliasMatchExact,
+				CanonicalModelID: "gpt-mid-newer", Provider: OfficialPricingProviderOpenAI,
+				Source: model.CatalogAliasSourceOfficial,
+			}},
+		})
+		require.NoError(t, hookErr)
+	}
+
+	n, err := RecoverCommittedCatalogPublications(context.Background())
+	require.NoError(t, err)
+	// Mid pending must not publish its own payload. Concurrent newer pending may
+	// still be recovered in the same pass after align.
+	assert.LessOrEqual(t, n, 1)
+
+	var pendRun model.CatalogSyncRun
+	require.NoError(t, model.DB.Where("run_id = ?", "cr_mid_pend").First(&pendRun).Error)
+	assert.Equal(t, model.CatalogSyncRunStatusSuperseded, pendRun.Status)
+	assert.Contains(t, pendRun.ErrorDetails, "superseded")
+	assert.Contains(t, pendRun.ErrorDetails, "op_mid_newer")
+
+	// Memory must not be the superseded mid payload.
+	loaded := pricingruntime.Global.Load()
+	require.NotNil(t, loaded)
+	assert.NotEqual(t, "op_mid_pend", loaded.OfficialSnapshotID)
+	// Active is newer; memory should align to newer (best effort).
+	activeID, err := model.GetActiveOfficialPricingSnapshotID()
+	require.NoError(t, err)
+	assert.Equal(t, "op_mid_newer", activeID)
+	assert.Equal(t, "op_mid_newer", loaded.OfficialSnapshotID)
+	assert.Greater(t, loaded.Revision, pendAct.CommittedRevision)
+}
+
+func TestRecoverCommittedCatalogPublications_MemoryNewerNoDowngrade(t *testing.T) {
+	setupOfficialMetadataServiceTestDB(t)
+	pricingruntime.Global.ClearForTest()
+	t.Cleanup(func() { pricingruntime.Global.ClearForTest() })
+
+	oldPrices := []model.OfficialModelPrice{{
+		Provider: OfficialPricingProviderOpenAI, ModelName: "gpt-mem-old",
+		ModelRatio: 1, CompletionRatio: 1, Lifecycle: model.OfficialPriceLifecycleFresh,
+	}}
+	rev, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	oldAct, err := model.ActivateCatalogGeneration(model.CatalogActivationInput{
+		SnapshotID: "op_mem_old", RunID: "cr_mem_old", ExpectedRevision: rev, Prices: oldPrices,
+		Aliases: []model.CatalogModelAlias{{
+			NormalizedExpression: "gpt-mem-old", MatchKind: model.CatalogAliasMatchExact,
+			CanonicalModelID: "gpt-mem-old", Provider: OfficialPricingProviderOpenAI,
+			Source: model.CatalogAliasSourceOfficial,
+		}},
+	})
+	require.NoError(t, err)
+
+	newPrices := []model.OfficialModelPrice{{
+		Provider: OfficialPricingProviderOpenAI, ModelName: "gpt-mem-new",
+		ModelRatio: 5, CompletionRatio: 5, Lifecycle: model.OfficialPriceLifecycleFresh,
+	}}
+	rev2, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	newAct, err := model.ActivateCatalogGeneration(model.CatalogActivationInput{
+		SnapshotID: "op_mem_new", RunID: "cr_mem_new", ExpectedRevision: rev2,
+		PreviousSnapshotID: oldAct.SnapshotID, Prices: newPrices,
+		Aliases: []model.CatalogModelAlias{{
+			NormalizedExpression: "gpt-mem-new", MatchKind: model.CatalogAliasMatchExact,
+			CanonicalModelID: "gpt-mem-new", Provider: OfficialPricingProviderOpenAI,
+			Source: model.CatalogAliasSourceOfficial,
+		}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, publishCommittedCatalogGeneration(newAct.CommittedRevision, newAct.SnapshotID, newAct.RunID))
+	memRev := pricingruntime.Global.LoadedRevision()
+	assert.Equal(t, newAct.CommittedRevision, memRev)
+
+	// Old still pending; recovery must supersede without lowering memory.
+	n, err := RecoverCommittedCatalogPublications(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 0, n)
+
+	var oldRun model.CatalogSyncRun
+	require.NoError(t, model.DB.Where("run_id = ?", "cr_mem_old").First(&oldRun).Error)
+	assert.Equal(t, model.CatalogSyncRunStatusSuperseded, oldRun.Status)
+	assert.Equal(t, memRev, pricingruntime.Global.LoadedRevision())
+	assert.Equal(t, "op_mem_new", pricingruntime.Global.Load().OfficialSnapshotID)
+}
+
+func TestRecoverCommittedCatalogPublications_MatchingActiveRecovers(t *testing.T) {
+	setupOfficialMetadataServiceTestDB(t)
+	pricingruntime.Global.ClearForTest()
+	t.Cleanup(func() { pricingruntime.Global.ClearForTest() })
+
+	prices := []model.OfficialModelPrice{{
+		Provider: OfficialPricingProviderOpenAI, ModelName: "gpt-match-rec",
+		ModelRatio: 1.5, CompletionRatio: 2.5, Lifecycle: model.OfficialPriceLifecycleFresh,
+	}}
+	rev, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	act, err := model.ActivateCatalogGeneration(model.CatalogActivationInput{
+		SnapshotID: "op_match_rec", RunID: "cr_match_rec", ExpectedRevision: rev, Prices: prices,
+		Aliases: []model.CatalogModelAlias{{
+			NormalizedExpression: "gpt-match-rec", MatchKind: model.CatalogAliasMatchExact,
+			CanonicalModelID: "gpt-match-rec", Provider: OfficialPricingProviderOpenAI,
+			Source: model.CatalogAliasSourceOfficial,
+		}},
+	})
+	require.NoError(t, err)
+	pricingruntime.Global.ClearForTest()
+
+	n, err := RecoverCommittedCatalogPublications(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	assert.Equal(t, act.CommittedRevision, pricingruntime.Global.LoadedRevision())
+	assert.Equal(t, "op_match_rec", pricingruntime.Global.Load().OfficialSnapshotID)
+
+	var run model.CatalogSyncRun
+	require.NoError(t, model.DB.Where("run_id = ?", "cr_match_rec").First(&run).Error)
+	assert.Equal(t, model.CatalogSyncRunStatusSucceeded, run.Status)
+}
+
+func TestRollbackCatalogGeneration_StillPublishesGreaterRevision(t *testing.T) {
+	// Covered by TestRollbackCatalogGeneration_GreaterRevisionAndAliasSwitch;
+	// keep an explicit supersession-safe assertion that larger revision wins.
+	setupOfficialMetadataServiceTestDB(t)
+	pricingruntime.Global.ClearForTest()
+	t.Cleanup(func() { pricingruntime.Global.ClearForTest() })
+
+	p1 := []model.OfficialModelPrice{{
+		Provider: OfficialPricingProviderOpenAI, ModelName: "gpt-rb2-a",
+		ModelRatio: 1, CompletionRatio: 1, Lifecycle: model.OfficialPriceLifecycleFresh,
+	}}
+	rev, _ := model.GetPricingRuntimeRevision()
+	a1, err := model.ActivateCatalogGeneration(model.CatalogActivationInput{
+		SnapshotID: "op_rb2_1", RunID: "cr_rb2_1", ExpectedRevision: rev, Prices: p1,
+		Aliases: []model.CatalogModelAlias{{
+			NormalizedExpression: "gpt-rb2-a", MatchKind: model.CatalogAliasMatchExact,
+			CanonicalModelID: "gpt-rb2-a", Provider: OfficialPricingProviderOpenAI,
+			Source: model.CatalogAliasSourceOfficial,
+		}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, publishCommittedCatalogGeneration(a1.CommittedRevision, a1.SnapshotID, a1.RunID))
+
+	p2 := []model.OfficialModelPrice{{
+		Provider: OfficialPricingProviderOpenAI, ModelName: "gpt-rb2-b",
+		ModelRatio: 2, CompletionRatio: 2, Lifecycle: model.OfficialPriceLifecycleFresh,
+	}}
+	rev2, _ := model.GetPricingRuntimeRevision()
+	a2, err := model.ActivateCatalogGeneration(model.CatalogActivationInput{
+		SnapshotID: "op_rb2_2", RunID: "cr_rb2_2", ExpectedRevision: rev2, Prices: p2,
+		PreviousSnapshotID: a1.SnapshotID,
+		Aliases: []model.CatalogModelAlias{{
+			NormalizedExpression: "gpt-rb2-b", MatchKind: model.CatalogAliasMatchExact,
+			CanonicalModelID: "gpt-rb2-b", Provider: OfficialPricingProviderOpenAI,
+			Source: model.CatalogAliasSourceOfficial,
+		}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, publishCommittedCatalogGeneration(a2.CommittedRevision, a2.SnapshotID, a2.RunID))
+	assert.Equal(t, a2.CommittedRevision, pricingruntime.Global.LoadedRevision())
+
+	out, err := RollbackCatalogGeneration(a1.SnapshotID, "cr_rb2_back")
+	require.NoError(t, err)
+	require.NotNil(t, out.Activation)
+	assert.True(t, out.Published)
+	assert.Greater(t, out.Activation.CommittedRevision, a2.CommittedRevision)
+	assert.Equal(t, out.Activation.CommittedRevision, pricingruntime.Global.LoadedRevision())
+	assert.Equal(t, out.Activation.SnapshotID, pricingruntime.Global.Load().OfficialSnapshotID)
+}

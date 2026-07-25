@@ -35,6 +35,7 @@ const (
 	CatalogSyncRunStatusSuspect                 = "suspect"
 	CatalogSyncRunStatusCommittedPublishPending = "committed_publish_pending"
 	CatalogSyncRunStatusSucceeded               = "succeeded"
+	CatalogSyncRunStatusSuperseded              = "superseded"
 	CatalogSyncRunStatusFailed                  = "failed"
 
 	CatalogAliasMatchExact   = "exact"
@@ -650,7 +651,9 @@ func UpdateCatalogSyncRunStatus(runID string, status string, fields map[string]a
 	}
 	fields["status"] = status
 	fields["updated_at"] = common.GetTimestamp()
-	if status == CatalogSyncRunStatusSucceeded || status == CatalogSyncRunStatusFailed {
+	if status == CatalogSyncRunStatusSucceeded ||
+		status == CatalogSyncRunStatusFailed ||
+		status == CatalogSyncRunStatusSuperseded {
 		if _, ok := fields["completed_at"]; !ok {
 			fields["completed_at"] = common.GetTimestamp()
 		}

@@ -22,6 +22,10 @@ var ErrCatalogPublishPending = errors.New("catalog generation committed; shadow 
 // Production code never sets this.
 var catalogPublishTestHook func(gen *pricingruntime.PricingGeneration) error
 
+// catalogRecoveryAfterExactBuildTestHook runs after exact rebuild and before the
+// pre-publish active recheck. Tests only; simulates concurrent activation.
+var catalogRecoveryAfterExactBuildTestHook func(run model.CatalogSyncRun)
+
 // CatalogActivationPublishResult covers DB commit + optional shadow publish.
 type CatalogActivationPublishResult struct {
 	Activation     *model.CatalogActivationResult `json:"activation"`
@@ -148,7 +152,10 @@ func catalogActivationInputFromManifest(manifest *CatalogCandidateManifest, req 
 
 // publishPreparedCatalogGeneration publishes an already-validated generation,
 // advances loaded revision + legacy official maps only after shadow success, and
-// marks the run succeeded. Used by the post-commit hot path.
+// marks the run succeeded. Used by the post-commit hot path and recovery.
+// After a successful publish it rechecks the DB active pointer; if a concurrent
+// activation advanced active, it immediately publishes the current active so
+// memory never remains stuck on a just-superseded generation.
 func publishPreparedCatalogGeneration(gen *pricingruntime.PricingGeneration, runID string) error {
 	if gen == nil {
 		return fmt.Errorf("prepared pricing generation is nil")
@@ -161,9 +168,17 @@ func publishPreparedCatalogGeneration(gen *pricingruntime.PricingGeneration, run
 	if err := model.PublishOnlyShadowPricingGeneration(gen); err != nil {
 		return err
 	}
-	// Advance legacy loaded revision only after successful shadow publish.
-	if err := model.MarkPricingRuntimeLoadedRevision(gen.Revision); err != nil {
-		common.SysLog(fmt.Sprintf("mark loaded revision %d after publish: %v", gen.Revision, err))
+	// Post-publish active recheck: concurrent activation may have advanced DB.
+	if err := alignShadowToActiveAfterPublish(gen); err != nil {
+		common.SysLog(fmt.Sprintf("post-publish active align after revision=%d: %v", gen.Revision, err))
+		// Memory may still hold gen; surface error so recovery retries active.
+		// Do not mark the run succeeded until maps/revision are consistent.
+		return fmt.Errorf("post-publish active align: %w", err)
+	}
+	loadedRev := pricingruntime.Global.LoadedRevision()
+	// Advance legacy loaded revision only after successful shadow publish/align.
+	if err := model.MarkPricingRuntimeLoadedRevision(loadedRev); err != nil {
+		common.SysLog(fmt.Sprintf("mark loaded revision %d after publish: %v", loadedRev, err))
 	}
 	// Compatibility maps (Phase F still required): only after complete new shadow.
 	if err := model.LoadActiveOfficialPricingIntoRuntime(); err != nil {
@@ -191,6 +206,15 @@ func publishCommittedCatalogGeneration(revision int64, snapshotID string, runID 
 
 // RecoverCommittedCatalogPublications finds committed_publish_pending runs and
 // publishes their exact generations without refetch or recommit.
+//
+// Supersession safety:
+//  1. Pre-check: run committed snapshot+revision must exactly match current
+//     pricing_runtime_state active pointer+revision.
+//  2. After exact build, re-check the same match before publish.
+//  3. Store publish is independently monotonic (no revision downgrade).
+//  4. Mismatched runs enter terminal status "superseded" with audit detail and
+//     never retry; active state is not modified.
+//  5. After a successful publish, recheck active and align memory if needed.
 func RecoverCommittedCatalogPublications(ctx context.Context) (int, error) {
 	_ = ctx
 	runs, err := model.ListCommittedPublishPendingRuns(50)
@@ -203,8 +227,28 @@ func RecoverCommittedCatalogPublications(ctx context.Context) (int, error) {
 		if run.CommittedSnapshotID == "" || run.CommittedPricingRevision <= 0 {
 			continue
 		}
-		// Skip rebuild if shadow already at this revision; still finish run + maps.
-		if pricingruntime.Global.LoadedRevision() == run.CommittedPricingRevision {
+
+		match, active, err := catalogActiveMatchesCommitted(run)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("run %s active precheck: %w", run.RunID, err))
+			continue
+		}
+		if !match {
+			if err := markRunSupersededByActive(run, active); err != nil {
+				errs = append(errs, fmt.Errorf("run %s supersede: %w", run.RunID, err))
+				continue
+			}
+			// Best-effort: publish current active so memory is not left behind.
+			if alignErr := publishActiveGenerationBestEffort(active); alignErr != nil {
+				errs = append(errs, fmt.Errorf("run %s active align after supersede: %w", run.RunID, alignErr))
+			}
+			continue
+		}
+
+		// Memory already holds this exact generation: finish run + legacy maps.
+		if loaded := pricingruntime.Global.Load(); loaded != nil &&
+			loaded.Revision == run.CommittedPricingRevision &&
+			strings.TrimSpace(loaded.OfficialSnapshotID) == strings.TrimSpace(run.CommittedSnapshotID) {
 			if err := model.LoadActiveOfficialPricingIntoRuntime(); err != nil {
 				errs = append(errs, err)
 				continue
@@ -216,13 +260,161 @@ func RecoverCommittedCatalogPublications(ctx context.Context) (int, error) {
 			recovered++
 			continue
 		}
-		if err := publishCommittedCatalogGeneration(run.CommittedPricingRevision, run.CommittedSnapshotID, run.RunID); err != nil {
+
+		// Memory already newer than this still-active pending run: never
+		// downgrade. Leave pending for a later pass; store would also reject.
+		if pricingruntime.Global.LoadedRevision() > run.CommittedPricingRevision {
+			common.SysLog(fmt.Sprintf(
+				"catalog run %s refuse memory downgrade: loaded=%d committed=%d active_match=true",
+				run.RunID, pricingruntime.Global.LoadedRevision(), run.CommittedPricingRevision,
+			))
+			continue
+		}
+
+		gen, err := model.BuildShadowPricingGenerationExact(run.CommittedPricingRevision, run.CommittedSnapshotID)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("run %s exact build: %w", run.RunID, err))
+			continue
+		}
+		if catalogRecoveryAfterExactBuildTestHook != nil {
+			catalogRecoveryAfterExactBuildTestHook(run)
+		}
+
+		// Pre-publish recheck: concurrent activation may have moved active.
+		match, active, err = catalogActiveMatchesCommitted(run)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("run %s active pre-publish check: %w", run.RunID, err))
+			continue
+		}
+		if !match {
+			if err := markRunSupersededByActive(run, active); err != nil {
+				errs = append(errs, fmt.Errorf("run %s mid-build supersede: %w", run.RunID, err))
+				continue
+			}
+			if alignErr := publishActiveGenerationBestEffort(active); alignErr != nil {
+				errs = append(errs, fmt.Errorf("run %s active align after mid-build supersede: %w", run.RunID, alignErr))
+			}
+			continue
+		}
+
+		if err := publishPreparedCatalogGeneration(gen, run.RunID); err != nil {
+			// Store may reject downgrade/mismatch if concurrent publish won.
+			if errors.Is(err, pricingruntime.ErrGenerationRevisionDowngrade) ||
+				errors.Is(err, pricingruntime.ErrGenerationSameRevisionMismatch) {
+				// Re-read active; if no longer matching, terminal supersede.
+				match, active, checkErr := catalogActiveMatchesCommitted(run)
+				if checkErr == nil && !match {
+					if supErr := markRunSupersededByActive(run, active); supErr != nil {
+						errs = append(errs, fmt.Errorf("run %s store-reject supersede: %w", run.RunID, supErr))
+					} else if alignErr := publishActiveGenerationBestEffort(active); alignErr != nil {
+						errs = append(errs, fmt.Errorf("run %s active align after store-reject: %w", run.RunID, alignErr))
+					}
+					continue
+				}
+			}
 			errs = append(errs, fmt.Errorf("run %s: %w", run.RunID, err))
 			continue
 		}
 		recovered++
 	}
 	return recovered, errors.Join(errs...)
+}
+
+func catalogActiveMatchesCommitted(run model.CatalogSyncRun) (bool, *model.PricingRuntimeState, error) {
+	state, err := model.GetPricingRuntimeState()
+	if err != nil {
+		return false, nil, err
+	}
+	if state == nil {
+		return false, nil, fmt.Errorf("pricing runtime state is nil")
+	}
+	match := strings.TrimSpace(state.ActiveOfficialSnapshotID) == strings.TrimSpace(run.CommittedSnapshotID) &&
+		state.Revision == run.CommittedPricingRevision
+	return match, state, nil
+}
+
+func markRunSupersededByActive(run model.CatalogSyncRun, active *model.PricingRuntimeState) error {
+	detail := fmt.Sprintf(
+		"superseded: committed revision=%d snapshot=%s; active revision=%d snapshot=%s",
+		run.CommittedPricingRevision,
+		run.CommittedSnapshotID,
+		0,
+		"",
+	)
+	if active != nil {
+		detail = fmt.Sprintf(
+			"superseded: committed revision=%d snapshot=%s; active revision=%d snapshot=%s",
+			run.CommittedPricingRevision,
+			run.CommittedSnapshotID,
+			active.Revision,
+			active.ActiveOfficialSnapshotID,
+		)
+	}
+	common.SysLog(fmt.Sprintf("catalog run %s %s", run.RunID, detail))
+	return model.MarkCatalogSyncRunSuperseded(run.RunID, detail)
+}
+
+// publishActiveGenerationBestEffort publishes the current active generation into
+// memory when revision is strictly greater than loaded. Never downgrades.
+func publishActiveGenerationBestEffort(active *model.PricingRuntimeState) error {
+	if active == nil {
+		return nil
+	}
+	snapshotID := strings.TrimSpace(active.ActiveOfficialSnapshotID)
+	if snapshotID == "" || active.Revision <= 0 {
+		return nil
+	}
+	if pricingruntime.Global.LoadedRevision() > active.Revision {
+		return nil
+	}
+	if loaded := pricingruntime.Global.Load(); loaded != nil &&
+		loaded.Revision == active.Revision &&
+		strings.TrimSpace(loaded.OfficialSnapshotID) == snapshotID {
+		return nil
+	}
+	gen, err := model.BuildShadowPricingGenerationExact(active.Revision, snapshotID)
+	if err != nil {
+		return err
+	}
+	// Do not bind a run id — active may already have its own pending/succeeded run.
+	if err := model.PublishOnlyShadowPricingGeneration(gen); err != nil {
+		if errors.Is(err, pricingruntime.ErrGenerationRevisionDowngrade) {
+			return nil
+		}
+		return err
+	}
+	if err := model.MarkPricingRuntimeLoadedRevision(gen.Revision); err != nil {
+		common.SysLog(fmt.Sprintf("mark loaded revision %d after active align: %v", gen.Revision, err))
+	}
+	if err := model.LoadActiveOfficialPricingIntoRuntime(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// alignShadowToActiveAfterPublish rechecks DB active after a successful publish.
+// If a newer generation became active, publish it immediately so loaded revision
+// is never left pointing at a just-superseded generation while active is newer.
+func alignShadowToActiveAfterPublish(published *pricingruntime.PricingGeneration) error {
+	if published == nil {
+		return nil
+	}
+	state, err := model.GetPricingRuntimeState()
+	if err != nil {
+		return err
+	}
+	if state == nil {
+		return nil
+	}
+	if state.Revision == published.Revision &&
+		strings.TrimSpace(state.ActiveOfficialSnapshotID) == strings.TrimSpace(published.OfficialSnapshotID) {
+		return nil
+	}
+	// Only align forward to a newer (or equal-identity) active generation.
+	if state.Revision < published.Revision {
+		return nil
+	}
+	return publishActiveGenerationBestEffort(state)
 }
 
 // RollbackCatalogGeneration activates previous snapshot data under a new larger revision.

@@ -1,7 +1,10 @@
 package pricingruntime
 
 import (
+	"errors"
 	"fmt"
+	"strings"
+	"sync"
 	"sync/atomic"
 )
 
@@ -125,13 +128,24 @@ func copyStringMap(in map[string]string) map[string]string {
 
 // Store publishes complete PricingGeneration values via atomic.Pointer.
 // loadedRevision advances only after a successful Publish.
+// Publish is fail-closed for revision downgrades and same-revision identity
+// mismatches so concurrent recovery cannot overwrite a newer memory generation.
 type Store struct {
+	mu             sync.Mutex
 	current        atomic.Pointer[PricingGeneration]
 	loadedRevision atomic.Int64
 }
 
 // Global is the process-wide shadow store. Billing readers do not use it yet.
 var Global = NewStore()
+
+var (
+	// ErrGenerationRevisionDowngrade is returned when Publish would lower loaded revision.
+	ErrGenerationRevisionDowngrade = errors.New("pricing generation revision would downgrade loaded memory")
+	// ErrGenerationSameRevisionMismatch is returned when the same revision is republished
+	// with a different snapshot or inputs hash.
+	ErrGenerationSameRevisionMismatch = errors.New("pricing generation same revision with different identity")
+)
 
 // NewStore creates an empty generation store.
 func NewStore() *Store {
@@ -156,6 +170,11 @@ func (s *Store) LoadedRevision() int64 {
 
 // Publish validates and atomically swaps a complete generation.
 // On validation failure the previous pointer and loaded revision are preserved.
+// Monotonic rules (fail closed):
+//   - gen.Revision < loaded → rejected (no downgrade)
+//   - gen.Revision == loaded → only allowed when OfficialSnapshotID and
+//     BuiltFromInputsHash match the loaded generation (idempotent republish)
+//   - gen.Revision > loaded → accepted
 func (s *Store) Publish(gen *PricingGeneration) error {
 	if s == nil {
 		return fmt.Errorf("pricingruntime store is nil")
@@ -165,6 +184,30 @@ func (s *Store) Publish(gen *PricingGeneration) error {
 	}
 	// Publish a clone so callers cannot mutate the live generation.
 	published := gen.Clone()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	current := s.current.Load()
+	if current != nil {
+		if published.Revision < current.Revision {
+			return fmt.Errorf("%w: candidate=%d loaded=%d", ErrGenerationRevisionDowngrade, published.Revision, current.Revision)
+		}
+		if published.Revision == current.Revision {
+			if strings.TrimSpace(published.OfficialSnapshotID) != strings.TrimSpace(current.OfficialSnapshotID) ||
+				strings.TrimSpace(published.BuiltFromInputsHash) != strings.TrimSpace(current.BuiltFromInputsHash) {
+				return fmt.Errorf("%w: revision=%d candidate_snapshot=%q loaded_snapshot=%q",
+					ErrGenerationSameRevisionMismatch,
+					published.Revision,
+					published.OfficialSnapshotID,
+					current.OfficialSnapshotID,
+				)
+			}
+			// Idempotent same-identity republish: keep existing pointer.
+			return nil
+		}
+	}
+
 	s.current.Store(published)
 	s.loadedRevision.Store(published.Revision)
 	return nil
@@ -181,6 +224,8 @@ func (s *Store) ClearForTest() {
 	if s == nil {
 		return
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.current.Store(nil)
 	s.loadedRevision.Store(0)
 }

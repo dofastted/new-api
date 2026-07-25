@@ -41,6 +41,7 @@ func isCatalogSyncRunTerminal(status string) bool {
 	switch strings.TrimSpace(strings.ToLower(status)) {
 	case model.CatalogSyncRunStatusSucceeded,
 		model.CatalogSyncRunStatusFailed,
+		model.CatalogSyncRunStatusSuperseded,
 		model.CatalogSyncRunStatusCommittedPublishPending:
 		return true
 	default:

@@ -433,6 +433,17 @@ func MarkCatalogSyncRunSucceeded(runID string, revision int64) error {
 	}).Error
 }
 
+// MarkCatalogSyncRunSuperseded marks a committed_publish_pending run as terminal
+// superseded when a newer active generation has already replaced it. Does not
+// mutate pricing_runtime_state or memory.
+func MarkCatalogSyncRunSuperseded(runID string, detail string) error {
+	fields := map[string]any{}
+	if strings.TrimSpace(detail) != "" {
+		fields["error_details"] = detail
+	}
+	return UpdateCatalogSyncRunStatus(runID, CatalogSyncRunStatusSuperseded, fields)
+}
+
 // RollbackOfficialCatalogGeneration restores previous snapshot rows as a new
 // generation with a strictly larger revision. Alias and price switch together.
 func RollbackOfficialCatalogGeneration(previousSnapshotID string, runID string) (*CatalogActivationResult, error) {
