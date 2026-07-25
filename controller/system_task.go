@@ -35,7 +35,11 @@ func CreateLogCleanupSystemTask(c *gin.Context) {
 }
 
 func CreateOfficialPricingSyncSystemTask(c *gin.Context) {
-	task, _, err := service.EnqueueSystemTask(model.SystemTaskTypeOfficialPricingSync, nil)
+	setCatalogDeprecationHeaders(c)
+	task, _, err := service.EnqueueSystemTask(model.SystemTaskTypeOfficialPricingSync, officialPricingSyncTaskPayload{
+		Mode:    service.CatalogSyncModeFull,
+		Trigger: "legacy_system_task_official_pricing_sync",
+	})
 	if err != nil {
 		common.ApiError(c, err)
 		return

@@ -63,6 +63,12 @@ func GetHttpClient() *http.Client {
 	return httpClient
 }
 
+// SetHttpClientForTest replaces the package-level HTTP client. Pass nil to clear.
+// Intended for tests that need offline/fallback behavior.
+func SetHttpClientForTest(client *http.Client) {
+	httpClient = client
+}
+
 // GetHttpClientWithProxy returns the default client or a proxy-enabled one when proxyURL is provided.
 func GetHttpClientWithProxy(proxyURL string) (*http.Client, error) {
 	if proxyURL == "" {

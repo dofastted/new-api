@@ -154,7 +154,9 @@ func (asyncTaskPollHandler) Run(ctx context.Context, task *model.SystemTask, run
 }
 
 type officialPricingSyncTaskPayload struct {
-	Calibrate bool `json:"calibrate"`
+	Calibrate bool   `json:"calibrate"`
+	Mode      string `json:"mode,omitempty"`
+	Trigger   string `json:"trigger,omitempty"`
 }
 
 type officialPricingSyncHandler struct{}
@@ -173,14 +175,37 @@ func (officialPricingSyncHandler) Interval() time.Duration {
 	return time.Duration(intervalMinutes) * time.Minute
 }
 
-func (officialPricingSyncHandler) NewPayload() any { return officialPricingSyncTaskPayload{} }
-
 func (officialPricingSyncHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
 	payload := officialPricingSyncTaskPayload{}
 	if err := task.DecodePayload(&payload); err != nil {
 		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
 		return
 	}
+	mode := payload.Mode
+	if mode == "" {
+		mode = service.CatalogSyncModeFull
+	}
+	trigger := payload.Trigger
+	if trigger == "" {
+		trigger = "system_task"
+	}
+
+	if service.CatalogSyncV2Enabled() {
+		result, err := service.RunCatalogSync(ctx, service.CatalogSyncRequest{
+			Mode:      mode,
+			Calibrate: payload.Calibrate,
+			Trigger:   trigger,
+			RunID:     task.TaskID,
+		})
+		if err != nil {
+			finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, result, err)
+			return
+		}
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, result, nil)
+		return
+	}
+
+	// Legacy orchestrator path (flag off). Only one write path is active.
 	result, err := service.SyncOfficialPricing(ctx)
 	if err == nil && payload.Calibrate {
 		err = service.ResetFallbackModelPricing()

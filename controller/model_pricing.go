@@ -32,7 +32,12 @@ func SaveModelPricing(c *gin.Context) {
 }
 
 func CalibrateModelPricing(c *gin.Context) {
-	task, _, err := service.EnqueueSystemTask(model.SystemTaskTypeOfficialPricingSync, officialPricingSyncTaskPayload{Calibrate: true})
+	setCatalogDeprecationHeaders(c)
+	task, _, err := service.EnqueueSystemTask(model.SystemTaskTypeOfficialPricingSync, officialPricingSyncTaskPayload{
+		Calibrate: true,
+		Mode:      service.CatalogSyncModeFull,
+		Trigger:   "legacy_model_pricing_calibrate",
+	})
 	if err != nil {
 		common.ApiError(c, err)
 		return

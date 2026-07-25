@@ -1,6 +1,7 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -137,6 +138,33 @@ func GetActiveOfficialPricingRows() ([]OfficialModelPrice, error) {
 	var rows []OfficialModelPrice
 	err := DB.Where("active = ?", true).Find(&rows).Error
 	return rows, err
+}
+
+// GetActiveOfficialPricingSnapshotID returns the snapshot id of current active rows.
+func GetActiveOfficialPricingSnapshotID() (string, error) {
+	var snapshotID string
+	err := DB.Model(&OfficialModelPrice{}).
+		Select("snapshot_id").
+		Where("active = ?", true).
+		Limit(1).
+		Scan(&snapshotID).Error
+	if err != nil {
+		return "", err
+	}
+	return snapshotID, nil
+}
+
+// GetLatestOfficialPricingSnapshotByStatus returns the newest snapshot with the given status.
+func GetLatestOfficialPricingSnapshotByStatus(status string) (*OfficialPricingSnapshot, error) {
+	var snapshot OfficialPricingSnapshot
+	err := DB.Where("status = ?", status).Order("id desc").First(&snapshot).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &snapshot, nil
 }
 
 func GetEnabledAbilityModelNames(modelNames []string) (map[string]struct{}, error) {

@@ -135,6 +135,17 @@ func DefaultOfficialPricingSources() []OfficialPricingSource {
 }
 
 func SyncOfficialPricing(ctx context.Context) (*OfficialPricingSyncResult, error) {
+	if CatalogSyncV2Enabled() {
+		catalogResult, err := RunCatalogSync(ctx, CatalogSyncRequest{
+			Mode:    CatalogSyncModeFull,
+			Trigger: "sync_official_pricing",
+		})
+		return catalogResultToOfficialPricingResult(catalogResult), err
+	}
+	return syncOfficialPricingLegacy(ctx)
+}
+
+func syncOfficialPricingLegacy(ctx context.Context) (*OfficialPricingSyncResult, error) {
 	sources := DefaultOfficialPricingSources()
 	snapshotID := model.NewOfficialPricingSnapshotID()
 	entries, result, err := FetchOfficialPricing(ctx, snapshotID, sources)
@@ -179,7 +190,69 @@ func SyncOfficialPricing(ctx context.Context) (*OfficialPricingSyncResult, error
 	return result, nil
 }
 
+func catalogResultToOfficialPricingResult(catalogResult *CatalogSyncResult) *OfficialPricingSyncResult {
+	if catalogResult == nil {
+		return nil
+	}
+	return &OfficialPricingSyncResult{
+		SnapshotID:   catalogResult.SnapshotID,
+		EntriesCount: catalogResult.EntriesCount,
+		Sources:      catalogResult.Sources,
+		Counts:       catalogResult.Counts,
+		Errors:       catalogResult.Errors,
+		MetadataSync: catalogResult.MetadataSync,
+		FreshCount:   catalogResult.FreshCount,
+		CarriedCount: catalogResult.CarriedCount,
+		StaleCount:   catalogResult.StaleCount,
+		RemovedCount: catalogResult.RemovedCount,
+	}
+}
+
 func SyncOfficialModelMetadata(ctx context.Context) (*OfficialModelMetadataSyncResult, error) {
+	return syncOfficialModelMetadata(ctx, false)
+}
+
+// SyncOfficialModelMetadataFresh re-fetches official pricing sources before applying
+// model metadata. One-click upstream sync must use this path; otherwise newly published
+// official models never appear while an older active snapshot still exists.
+func SyncOfficialModelMetadataFresh(ctx context.Context) (*OfficialModelMetadataSyncResult, error) {
+	return syncOfficialModelMetadata(ctx, true)
+}
+
+func syncOfficialModelMetadata(ctx context.Context, forcePricingRefresh bool) (*OfficialModelMetadataSyncResult, error) {
+	if forcePricingRefresh && CatalogSyncV2Enabled() {
+		catalogResult, err := RunCatalogSync(ctx, CatalogSyncRequest{
+			Mode:    CatalogSyncModeFull,
+			Trigger: "sync_official_metadata_fresh",
+		})
+		if err == nil && catalogResult != nil && catalogResult.MetadataSync != nil {
+			return catalogResult.MetadataSync, nil
+		}
+		if err == nil && catalogResult != nil {
+			// Full sync succeeded without metadata payload; fall through to active rows.
+		} else if err != nil {
+			// Fall back to the active snapshot when live fetch fails.
+		}
+	} else if forcePricingRefresh {
+		pricingResult, err := SyncOfficialPricing(ctx)
+		if err == nil && pricingResult != nil && pricingResult.MetadataSync != nil {
+			return pricingResult.MetadataSync, nil
+		}
+	}
+
+	if !forcePricingRefresh && CatalogSyncV2Enabled() {
+		catalogResult, err := RunCatalogSync(ctx, CatalogSyncRequest{
+			Mode:    CatalogSyncModeMetadataOnly,
+			Trigger: "sync_official_metadata",
+		})
+		if err != nil {
+			return nil, err
+		}
+		if catalogResult != nil {
+			return catalogResult.MetadataSync, nil
+		}
+	}
+
 	rows, err := model.GetActiveOfficialPricingRows()
 	if err != nil {
 		return nil, err
@@ -208,22 +281,30 @@ func SyncOfficialModelMetadata(ctx context.Context) (*OfficialModelMetadataSyncR
 }
 
 func PreviewOfficialModelMetadata(ctx context.Context) (*OfficialModelMetadataPreview, error) {
-	rows, err := model.GetActiveOfficialPricingRows()
-	if err != nil {
-		return nil, err
-	}
-	if len(rows) == 0 {
-		entries, _, err := FetchOfficialPricing(ctx, model.NewOfficialPricingSnapshotID(), DefaultOfficialPricingSources())
+	// Prefer a live official pricing fetch so the sync wizard can surface newly
+	// published models even when an older active snapshot still exists.
+	entries, _, fetchErr := FetchOfficialPricing(ctx, model.NewOfficialPricingSnapshotID(), DefaultOfficialPricingSources())
+	var rows []model.OfficialModelPrice
+	if fetchErr == nil && len(entries) > 0 {
+		rows = officialPricingRowsFromEntries("", entries)
+	} else {
+		var err error
+		rows, err = model.GetActiveOfficialPricingRows()
 		if err != nil {
 			return nil, err
 		}
-		rows = officialPricingRowsFromEntries("", entries)
+		if len(rows) == 0 {
+			if fetchErr != nil {
+				return nil, fetchErr
+			}
+			return nil, fmt.Errorf("official pricing preview has no model entries")
+		}
 	}
-	entries, err := officialModelMetadataEntries(rows)
+	metadataEntries, err := officialModelMetadataEntries(rows)
 	if err != nil {
 		return nil, err
 	}
-	preview, err := previewOfficialModelMetadataEntries(entries)
+	preview, err := previewOfficialModelMetadataEntries(metadataEntries)
 	if err != nil {
 		return nil, err
 	}
@@ -1092,6 +1173,8 @@ func claudeModelIDs(label string) []string {
 		return []string{"claude-fable-5"}
 	case "claude mythos 5", "claude mythos preview":
 		return []string{"claude-mythos-5"}
+	case "claude opus 5":
+		return expandClaudeOpusVariantIDs("claude-opus-5")
 	case "claude opus 4.8":
 		return expandClaudeOpusVariantIDs("claude-opus-4-8")
 	case "claude opus 4.7":
@@ -1136,7 +1219,7 @@ func cleanClaudeModelLabel(raw string) string {
 
 func expandClaudeOpusVariantIDs(base string) []string {
 	variants := []string{base, base + "-thinking", base + "-max", base + "-high", base + "-medium", base + "-low"}
-	if strings.HasPrefix(base, "claude-opus-4-7") || strings.HasPrefix(base, "claude-opus-4-8") {
+	if strings.HasPrefix(base, "claude-opus-4-7") || strings.HasPrefix(base, "claude-opus-4-8") || strings.HasPrefix(base, "claude-opus-5") {
 		variants = append(variants, base+"-xhigh")
 	}
 	return variants

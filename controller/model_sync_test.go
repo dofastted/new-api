@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -12,6 +13,21 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type modelSyncFailRoundTripper struct{}
+
+func (modelSyncFailRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("offline official pricing fetch")
+}
+
+func forceOfflineOfficialPricingFetch(t *testing.T) {
+	t.Helper()
+	previous := service.GetHttpClient()
+	service.SetHttpClientForTest(&http.Client{Transport: modelSyncFailRoundTripper{}})
+	t.Cleanup(func() {
+		service.SetHttpClientForTest(previous)
+	})
+}
 
 func setupModelSyncControllerOfficialPricingDB(t *testing.T) {
 	t.Helper()
@@ -34,6 +50,7 @@ func seedActiveOfficialModelPrice(t *testing.T, modelName string) {
 }
 
 func TestSyncUpstreamPreviewUsesSeededOfficialPricingRows(t *testing.T) {
+	forceOfflineOfficialPricingFetch(t)
 	setupModelSyncControllerOfficialPricingDB(t)
 	seedActiveOfficialModelPrice(t, "gpt-preview-contract-test")
 
@@ -61,6 +78,7 @@ func TestSyncUpstreamPreviewUsesSeededOfficialPricingRows(t *testing.T) {
 }
 
 func TestSyncUpstreamModelsUsesSeededOfficialPricingRows(t *testing.T) {
+	forceOfflineOfficialPricingFetch(t)
 	setupModelSyncControllerOfficialPricingDB(t)
 	seedActiveOfficialModelPrice(t, "gpt-sync-contract-test")
 

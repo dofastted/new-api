@@ -205,6 +205,14 @@ func SetApiRouter(router *gin.Engine) {
 			modelPricingRoute.POST("/calibrate", controller.CalibrateModelPricing)
 		}
 
+		catalogRoute := apiRouter.Group("/catalog")
+		{
+			catalogRoute.GET("/status", middleware.AdminAuth(), controller.GetCatalogStatus)
+			catalogRoute.GET("/sources", middleware.AdminAuth(), controller.GetCatalogSources)
+			catalogRoute.POST("/diff", middleware.AdminAuth(), controller.GetCatalogDiff)
+			catalogRoute.POST("/sync", middleware.RootAuth(), controller.CreateCatalogSync)
+		}
+
 		// Custom OAuth provider management (root only)
 		customOAuthRoute := apiRouter.Group("/custom-oauth-provider")
 		customOAuthRoute.Use(middleware.RootAuth())

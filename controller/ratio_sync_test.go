@@ -57,6 +57,7 @@ func TestConvertClaudeOfficialPricingToRatioData(t *testing.T) {
 | Model             | Base Input Tokens | 5m Cache Writes | 1h Cache Writes | Cache Hits & Refreshes | Output Tokens |
 |-------------------|-------------------|-----------------|-----------------|----------------------|---------------|
 | Claude Fable 5      | $10 / MTok        | $12.50 / MTok   | $20 / MTok      | $1 / MTok | $50 / MTok    |
+| Claude Opus 5       | $5 / MTok         | $6.25 / MTok    | $10 / MTok      | $0.50 / MTok | $25 / MTok    |
 | Claude Opus 4.8     | $5 / MTok         | $6.25 / MTok    | $10 / MTok      | $0.50 / MTok | $25 / MTok    |
 | Claude Sonnet 4.6   | $3 / MTok         | $3.75 / MTok    | $6 / MTok       | $0.30 / MTok | $15 / MTok    |
 | Claude Haiku 4.5  | $1 / MTok         | $1.25 / MTok    | $2 / MTok       | $0.10 / MTok | $5 / MTok     |
@@ -70,6 +71,8 @@ func TestConvertClaudeOfficialPricingToRatioData(t *testing.T) {
 	cacheRatio := converted["cache_ratio"].(map[string]any)
 	createCacheRatio := converted["create_cache_ratio"].(map[string]any)
 	require.Equal(t, 5.0, modelRatio["claude-fable-5"])
+	require.Equal(t, 2.5, modelRatio["claude-opus-5"])
+	require.Equal(t, 2.5, modelRatio["claude-opus-5-xhigh"])
 	require.Equal(t, 2.5, modelRatio["claude-opus-4-8"])
 	require.Equal(t, 1.5, modelRatio["claude-sonnet-4-6"])
 	require.Equal(t, 0.5, modelRatio["claude-haiku-4-5"])
