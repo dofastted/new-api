@@ -12,6 +12,14 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 )
 
+// Compile-time contract checks: official pricing sync must be both a runnable
+// handler and a schedulable one. Missing NewPayload previously made the daily
+// job invisible to runSystemTaskScheduler.
+var (
+	_ service.SystemTaskHandler          = officialPricingSyncHandler{}
+	_ service.ScheduledSystemTaskHandler = officialPricingSyncHandler{}
+)
+
 // RegisterScheduledSystemTasks wires the periodic channel test, upstream model
 // update, and async task polling (Midjourney / Suno / video) jobs into the
 // system task framework so a DB lease dedups execution across multiple master
@@ -173,6 +181,13 @@ func (officialPricingSyncHandler) Interval() time.Duration {
 		intervalMinutes = 24 * 60
 	}
 	return time.Duration(intervalMinutes) * time.Minute
+}
+
+func (officialPricingSyncHandler) NewPayload() any {
+	return officialPricingSyncTaskPayload{
+		Mode:    service.CatalogSyncModeFull,
+		Trigger: "scheduled",
+	}
 }
 
 func (officialPricingSyncHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
