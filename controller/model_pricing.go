@@ -8,7 +8,11 @@ import (
 )
 
 func ListModelPricing(c *gin.Context) {
-	pricing, err := service.ListModelPricing(c.Request.Context())
+	opts := service.PricingResolveOptions{IncludeOrphans: true}
+	if v := c.Query("include_retired"); v == "1" || v == "true" {
+		opts.IncludeRetired = true
+	}
+	pricing, err := service.ListModelPricingWithOptions(c.Request.Context(), opts)
 	if err != nil {
 		common.ApiError(c, err)
 		return

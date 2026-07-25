@@ -14,6 +14,11 @@ type PricingResolveOptions struct {
 	// IncludeOrphans includes manual overrides that are not in catalog/registry/ability.
 	// Default false: management lists hide historical noise.
 	IncludeOrphans bool
+	// IncludeRetired includes retired official rows that are not currently routable.
+	// Default false: default projections hide retired non-routable models; audit
+	// callers set true. Ability/routing is read at build time, not frozen into
+	// the pricing generation.
+	IncludeRetired bool
 }
 
 // PricingResolver is an immutable in-memory authority merge for model pricing.
@@ -50,17 +55,40 @@ func BuildPricingResolver(opts PricingResolveOptions) (*PricingResolver, error) 
 	for _, item := range overrides {
 		overrideByName[item.ModelName] = item
 	}
+	abilitySet := make(map[string]struct{}, len(abilityNames))
+	for _, name := range abilityNames {
+		abilitySet[name] = struct{}{}
+	}
 	officialByName := make(map[string]model.OfficialModelPrice, len(officialRows))
 	for _, row := range officialRows {
 		officialByName[row.ModelName] = row
 	}
 
 	// Core name set: catalog ∪ registry ∪ enabled ability.
+	// Retired non-routable official rows stay in officialByName (for price
+	// generation / audit) but are excluded from default list projection unless
+	// IncludeRetired or currently routable via ability.
 	coreNames := make(map[string]struct{}, len(officialRows)+len(registryNames)+len(abilityNames))
 	for _, row := range officialRows {
+		if !opts.IncludeRetired && row.Lifecycle == model.OfficialPriceLifecycleRetired {
+			if _, routable := abilitySet[row.ModelName]; !routable {
+				continue
+			}
+		}
 		coreNames[row.ModelName] = struct{}{}
 	}
 	for _, name := range registryNames {
+		// Registry drafts of retired non-routable models remain hidden from the
+		// default pricing list; model-meta admin list still shows them.
+		if !opts.IncludeRetired {
+			if row, ok := officialByName[name]; ok && row.Lifecycle == model.OfficialPriceLifecycleRetired {
+				if _, routable := abilitySet[name]; !routable {
+					if _, hasManual := overrideByName[name]; !hasManual {
+						continue
+					}
+				}
+			}
+		}
 		coreNames[name] = struct{}{}
 	}
 	for _, name := range abilityNames {
@@ -115,6 +143,8 @@ func BuildPricingResolver(opts PricingResolveOptions) (*PricingResolver, error) 
 			view.OfficialConfig = &cfg
 			view.OfficialConfigHash = officialHash
 			view.OfficialStale = row.Stale
+			view.OfficialLifecycle = row.Lifecycle
+			view.OfficialRetired = row.Lifecycle == model.OfficialPriceLifecycleRetired
 			view.OfficialLastConfirmedAt = row.LastConfirmedAt
 		} else if cfg, ok := lookupPricingValue(modelName, fallbackConfigs); ok {
 			view.EffectiveConfig = cfg
@@ -180,12 +210,15 @@ func (r *PricingResolver) List() []ModelPricingView {
 
 // ListModelPricing builds the management pricing list via PricingResolver.
 // IncludeOrphans defaults to true for compatibility with existing admin views and
-// fallback-only rows; call ListModelPricingWithOptions to hide orphan noise.
+// fallback-only rows. Retired non-routable models are hidden by default; pass
+// IncludeRetired via ListModelPricingWithOptions for audit.
 func ListModelPricing(ctx context.Context) ([]ModelPricingView, error) {
 	return ListModelPricingWithOptions(ctx, PricingResolveOptions{IncludeOrphans: true})
 }
 
-// ListModelPricingWithOptions allows audit callers to include or hide orphan overrides.
+// ListModelPricingWithOptions allows audit callers to include orphans and/or
+// retired non-routable official rows. Ability/routing visibility is evaluated
+// at read time and does not require a pricing revision bump.
 func ListModelPricingWithOptions(_ context.Context, opts PricingResolveOptions) ([]ModelPricingView, error) {
 	resolver, err := BuildPricingResolver(opts)
 	if err != nil {

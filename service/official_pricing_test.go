@@ -37,6 +37,7 @@ func setupOfficialMetadataServiceTestDB(t *testing.T) {
 		model.DB.Exec("DELETE FROM official_pricing_snapshots")
 		model.DB.Exec("DELETE FROM models")
 		model.DB.Exec("DELETE FROM model_pricing_overrides")
+		model.DB.Exec("DELETE FROM model_registry_suppressions")
 		model.DB.Exec("DELETE FROM vendors")
 		model.DB.Exec("DELETE FROM abilities")
 		model.DB.Exec("DELETE FROM options")
@@ -75,12 +76,12 @@ func isolateCatalogPricingTestGlobals(t *testing.T) {
 	})
 }
 
-func TestOfficialModelMetadataSyncUpdatesExistingOfficialModelFromActivePricing(t *testing.T) {
+func TestOfficialModelMetadataSyncLeavesExistingLocalMetadataImmutable(t *testing.T) {
 	setupOfficialMetadataServiceTestDB(t)
 
 	wrongVendor := model.Vendor{Name: "Wrong Vendor", Icon: "Wrong.Icon", Status: 1}
 	require.NoError(t, model.DB.Create(&wrongVendor).Error)
-	require.NoError(t, model.DB.Create(&model.Model{
+	existing := model.Model{
 		ModelName:     "gpt-official-metadata-test",
 		Description:   "stale description",
 		Icon:          "Bad.Model.Icon",
@@ -91,7 +92,8 @@ func TestOfficialModelMetadataSyncUpdatesExistingOfficialModelFromActivePricing(
 		Status:        1,
 		SyncOfficial:  1,
 		NameRule:      model.NameRulePrefix,
-	}).Error)
+	}
+	require.NoError(t, model.DB.Create(&existing).Error)
 
 	cacheRatio := 0.2
 	createCacheRatio := 0.4
@@ -104,158 +106,21 @@ func TestOfficialModelMetadataSyncUpdatesExistingOfficialModelFromActivePricing(
 		CacheRatio:       &cacheRatio,
 		CreateCacheRatio: &createCacheRatio,
 		Active:           true,
+		Lifecycle:        model.OfficialPriceLifecycleFresh,
 	}).Error)
 
-	result, err := SyncOfficialModelMetadata(context.Background())
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	assert.Equal(t, 0, result.CreatedModels)
-	assert.Equal(t, 1, result.UpdatedModels)
-	assert.Equal(t, 1, result.CreatedVendors)
-	assert.Equal(t, "official-pricing", result.Source.Name)
-	assert.Equal(t, 1, result.Source.ModelCount)
-	assert.ElementsMatch(t, []string{"gpt-official-metadata-test"}, result.UpdatedList)
-
-	var openAIVendor model.Vendor
-	require.NoError(t, model.DB.Where("name = ?", "OpenAI").First(&openAIVendor).Error)
-	assert.Equal(t, "OpenAI", openAIVendor.Icon)
-
-	var synced model.Model
-	require.NoError(t, model.DB.Where("model_name = ?", "gpt-official-metadata-test").First(&synced).Error)
-	assert.Equal(t, openAIVendor.Id, synced.VendorID)
-	assert.Empty(t, synced.Icon)
-	assert.Equal(t, model.NameRuleExact, synced.NameRule)
-	assert.Equal(t, 1, synced.SyncOfficial)
-
-	cfg, ok, err := model.ParseModelPricingConfig(synced.PricingConfig)
-	require.NoError(t, err)
-	require.True(t, ok)
-	assert.Equal(t, model.ModelPricingModePerToken, cfg.Mode)
-	require.NotNil(t, cfg.Ratio)
-	assert.Equal(t, 1.25, *cfg.Ratio)
-	require.NotNil(t, cfg.CompletionRatio)
-	assert.Equal(t, 2.75, *cfg.CompletionRatio)
-	require.NotNil(t, cfg.CacheRatio)
-	assert.Equal(t, cacheRatio, *cfg.CacheRatio)
-	require.NotNil(t, cfg.CreateCacheRatio)
-	assert.Equal(t, createCacheRatio, *cfg.CreateCacheRatio)
-}
-
-func TestOfficialModelMetadataSyncClearsStaleOfficialVendorRowsOutsidePriceRows(t *testing.T) {
-	setupOfficialMetadataServiceTestDB(t)
-
-	openAIVendor := model.Vendor{Name: "OpenAI", Icon: "OpenAI", Status: 1}
-	require.NoError(t, model.DB.Create(&openAIVendor).Error)
-	existingModel := model.Model{
-		ModelName:     "gpt-image-custom-icon-test",
-		Description:   "stale description",
-		Icon:          "Wrong.Image.Icon",
-		Tags:          "stale-tag",
-		Endpoints:     `[{"name":"stale"}]`,
-		PricingConfig: `{"mode":"per-token","ratio":8,"completion_ratio":9}`,
-		VendorID:      openAIVendor.Id,
-		Status:        1,
-		SyncOfficial:  1,
-		NameRule:      model.NameRuleExact,
-	}
-	require.NoError(t, existingModel.Insert())
-	require.NoError(t, model.DB.Create(&model.OfficialModelPrice{
-		Provider:        OfficialPricingProviderOpenAI,
-		ModelName:       "gpt-priced-icon-trigger-test",
-		SourceURL:       OfficialPricingOpenAIURL,
-		ModelRatio:      1.25,
-		CompletionRatio: 2,
-		Active:          true,
+	// Also seed an ability so we can prove ability rows stay untouched.
+	require.NoError(t, model.DB.Create(&model.Channel{
+		Id:     9101,
+		Name:   "meta-ability-ch",
+		Type:   1,
+		Status: 1,
 	}).Error)
-
-	result, err := SyncOfficialModelMetadata(context.Background())
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	assert.Equal(t, 1, result.CreatedModels)
-	assert.Equal(t, 1, result.UpdatedModels)
-	assert.Equal(t, 0, result.CreatedVendors)
-
-	var existing model.Model
-	require.NoError(t, model.DB.Where("model_name = ?", "gpt-image-custom-icon-test").First(&existing).Error)
-	assert.Empty(t, existing.Description)
-	assert.Empty(t, existing.Icon)
-	assert.Empty(t, existing.Tags)
-	assert.Empty(t, existing.Endpoints)
-	assert.Empty(t, existing.PricingConfig)
-	assert.Equal(t, 1, existing.SyncOfficial)
-}
-
-func TestOfficialModelMetadataSyncPreservesStaleLocalRowsOutsidePriceRows(t *testing.T) {
-	setupOfficialMetadataServiceTestDB(t)
-
-	openAIVendor := model.Vendor{Name: "OpenAI", Icon: "OpenAI", Status: 1}
-	require.NoError(t, model.DB.Create(&openAIVendor).Error)
-	localPricingConfig := `{"mode":"per-token","ratio":8,"completion_ratio":9}`
-	localModel := model.Model{
-		ModelName:     "gpt-image-local-price-test",
-		Description:   "local description",
-		Icon:          "Local.Icon",
-		Tags:          "local-tag",
-		Endpoints:     `[{"name":"local"}]`,
-		PricingConfig: localPricingConfig,
-		VendorID:      openAIVendor.Id,
-		Status:        1,
-		SyncOfficial:  0,
-		NameRule:      model.NameRuleExact,
-	}
-	require.NoError(t, localModel.Insert())
-	require.NoError(t, model.DB.Create(&model.OfficialModelPrice{
-		Provider:        OfficialPricingProviderOpenAI,
-		ModelName:       "gpt-priced-local-trigger-test",
-		SourceURL:       OfficialPricingOpenAIURL,
-		ModelRatio:      1.25,
-		CompletionRatio: 2,
-		Active:          true,
-	}).Error)
-
-	result, err := SyncOfficialModelMetadata(context.Background())
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	assert.Equal(t, 1, result.CreatedModels)
-	assert.Equal(t, 0, result.UpdatedModels)
-	assert.Equal(t, 0, result.CreatedVendors)
-
-	var existing model.Model
-	require.NoError(t, model.DB.Where("model_name = ?", "gpt-image-local-price-test").First(&existing).Error)
-	assert.Equal(t, "local description", existing.Description)
-	assert.Equal(t, "Local.Icon", existing.Icon)
-	assert.Equal(t, "local-tag", existing.Tags)
-	assert.Equal(t, `[{"name":"local"}]`, existing.Endpoints)
-	assert.Equal(t, localPricingConfig, existing.PricingConfig)
-	assert.Equal(t, 0, existing.SyncOfficial)
-}
-
-func TestOfficialModelMetadataSyncPreservesExistingModelOptedOutOfOfficialSync(t *testing.T) {
-	setupOfficialMetadataServiceTestDB(t)
-
-	customVendor := model.Vendor{Name: "Custom Vendor", Icon: "CustomVendor.Icon", Status: 1}
-	require.NoError(t, model.DB.Create(&customVendor).Error)
-	customPricingConfig := `{"mode":"per-token","ratio":8,"completion_ratio":9}`
-	optedOutModel := model.Model{
-		ModelName:     "gemini-custom-opt-out-test",
-		Description:   "custom description",
-		Icon:          "Custom.Model.Icon",
-		Tags:          "custom-tag",
-		VendorID:      customVendor.Id,
-		Endpoints:     `[{"name":"custom"}]`,
-		PricingConfig: customPricingConfig,
-		Status:        1,
-		SyncOfficial:  0,
-		NameRule:      model.NameRuleContains,
-	}
-	require.NoError(t, optedOutModel.Insert())
-	require.NoError(t, model.DB.Create(&model.OfficialModelPrice{
-		Provider:        OfficialPricingProviderGemini,
-		ModelName:       "gemini-custom-opt-out-test",
-		SourceURL:       OfficialPricingGeminiURL,
-		ModelRatio:      0.5,
-		CompletionRatio: 3.5,
-		Active:          true,
+	require.NoError(t, model.DB.Create(&model.Ability{
+		Group:     "default",
+		Model:     "gpt-official-metadata-test",
+		ChannelId: 9101,
+		Enabled:   true,
 	}).Error)
 
 	result, err := SyncOfficialModelMetadata(context.Background())
@@ -263,20 +128,194 @@ func TestOfficialModelMetadataSyncPreservesExistingModelOptedOutOfOfficialSync(t
 	require.NotNil(t, result)
 	assert.Equal(t, 0, result.CreatedModels)
 	assert.Equal(t, 0, result.UpdatedModels)
-	assert.Equal(t, 1, result.CreatedVendors)
-	assert.ElementsMatch(t, []string{"gemini-custom-opt-out-test"}, result.SkippedModels)
+	assert.Equal(t, 0, result.CreatedVendors)
 	assert.Empty(t, result.UpdatedList)
 
 	var preserved model.Model
-	require.NoError(t, model.DB.Where("model_name = ?", "gemini-custom-opt-out-test").First(&preserved).Error)
-	assert.Equal(t, customVendor.Id, preserved.VendorID)
-	assert.Equal(t, "custom description", preserved.Description)
-	assert.Equal(t, "Custom.Model.Icon", preserved.Icon)
-	assert.Equal(t, "custom-tag", preserved.Tags)
-	assert.Equal(t, `[{"name":"custom"}]`, preserved.Endpoints)
-	assert.Equal(t, 0, preserved.SyncOfficial)
-	assert.Equal(t, model.NameRuleContains, preserved.NameRule)
-	assert.Equal(t, customPricingConfig, preserved.PricingConfig)
+	require.NoError(t, model.DB.Where("model_name = ?", "gpt-official-metadata-test").First(&preserved).Error)
+	assert.Equal(t, wrongVendor.Id, preserved.VendorID)
+	assert.Equal(t, "stale description", preserved.Description)
+	assert.Equal(t, "Bad.Model.Icon", preserved.Icon)
+	assert.Equal(t, "stale-tag", preserved.Tags)
+	assert.Equal(t, `[{"name":"stale"}]`, preserved.Endpoints)
+	assert.Equal(t, `{"mode":"per-token","ratio":99,"completion_ratio":99}`, preserved.PricingConfig)
+	assert.Equal(t, 1, preserved.Status)
+	assert.Equal(t, 1, preserved.SyncOfficial)
+	assert.Equal(t, model.NameRulePrefix, preserved.NameRule)
+
+	var abilityCount int64
+	require.NoError(t, model.DB.Model(&model.Ability{}).Where("model = ?", "gpt-official-metadata-test").Count(&abilityCount).Error)
+	assert.Equal(t, int64(1), abilityCount)
+
+	// Official vendor must not be auto-created by metadata sync.
+	var openAIVendorCount int64
+	require.NoError(t, model.DB.Model(&model.Vendor{}).Where("name = ?", "OpenAI").Count(&openAIVendorCount).Error)
+	assert.Equal(t, int64(0), openAIVendorCount)
+}
+
+func TestOfficialModelMetadataSyncCreatesMinimalDraftOnly(t *testing.T) {
+	setupOfficialMetadataServiceTestDB(t)
+
+	require.NoError(t, model.DB.Create(&model.OfficialModelPrice{
+		Provider:        OfficialPricingProviderKimi,
+		ModelName:       "kimi-k3",
+		SourceURL:       OfficialPricingKimiURL,
+		ModelRatio:      1.5,
+		CompletionRatio: 5,
+		Active:          true,
+		Lifecycle:       model.OfficialPriceLifecycleFresh,
+	}).Error)
+
+	result, err := SyncOfficialModelMetadata(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 1, result.CreatedModels)
+	assert.Equal(t, 0, result.UpdatedModels)
+	assert.Equal(t, 0, result.CreatedVendors)
+	assert.ElementsMatch(t, []string{"kimi-k3"}, result.CreatedList)
+
+	var draft model.Model
+	require.NoError(t, model.DB.Where("model_name = ?", "kimi-k3").First(&draft).Error)
+	assert.Equal(t, 0, draft.Status)
+	assert.Equal(t, 0, draft.SyncOfficial)
+	assert.Equal(t, 0, draft.VendorID)
+	assert.Empty(t, draft.Description)
+	assert.Empty(t, draft.Icon)
+	assert.Empty(t, draft.Tags)
+	assert.Empty(t, draft.Endpoints)
+	assert.Empty(t, draft.PricingConfig)
+	assert.Equal(t, model.NameRuleExact, draft.NameRule)
+
+	// No vendor side-effect and no ability side-effect.
+	var vendorCount int64
+	require.NoError(t, model.DB.Model(&model.Vendor{}).Where("name = ?", "Moonshot").Count(&vendorCount).Error)
+	assert.Equal(t, int64(0), vendorCount)
+	var abilityCount int64
+	require.NoError(t, model.DB.Model(&model.Ability{}).Where("model = ?", "kimi-k3").Count(&abilityCount).Error)
+	assert.Equal(t, int64(0), abilityCount)
+
+	// Second sync is idempotent: no overwrite, no second draft.
+	result2, err := SyncOfficialModelMetadata(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 0, result2.CreatedModels)
+	assert.Equal(t, 0, result2.UpdatedModels)
+	var count int64
+	require.NoError(t, model.DB.Model(&model.Model{}).Where("model_name = ?", "kimi-k3").Count(&count).Error)
+	assert.Equal(t, int64(1), count)
+}
+
+func TestOfficialModelMetadataSyncSkipsSuppressedNames(t *testing.T) {
+	setupOfficialMetadataServiceTestDB(t)
+
+	require.NoError(t, model.DB.Create(&model.ModelRegistrySuppression{
+		CanonicalModelID: "gpt-suppressed-draft",
+		ModelName:        "gpt-suppressed-draft",
+		Actor:            "admin",
+		Reason:           "deleted",
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.OfficialModelPrice{
+		Provider:        OfficialPricingProviderOpenAI,
+		ModelName:       "gpt-suppressed-draft",
+		SourceURL:       OfficialPricingOpenAIURL,
+		ModelRatio:      1,
+		CompletionRatio: 2,
+		Active:          true,
+	}).Error)
+
+	result, err := SyncOfficialModelMetadata(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 0, result.CreatedModels)
+
+	var count int64
+	require.NoError(t, model.DB.Model(&model.Model{}).Where("model_name = ?", "gpt-suppressed-draft").Count(&count).Error)
+	assert.Equal(t, int64(0), count)
+}
+
+func TestPricingResolverHidesRetiredNonRoutableUnlessIncluded(t *testing.T) {
+	setupOfficialMetadataServiceTestDB(t)
+
+	// Retired non-routable official price.
+	require.NoError(t, model.DB.Create(&model.OfficialModelPrice{
+		Provider:        OfficialPricingProviderOpenAI,
+		ModelName:       "gpt-retired-hidden",
+		SourceURL:       OfficialPricingOpenAIURL,
+		ModelRatio:      9,
+		CompletionRatio: 2,
+		Active:          true,
+		Stale:           true,
+		Lifecycle:       model.OfficialPriceLifecycleRetired,
+		LastConfirmedAt: 55,
+	}).Error)
+	// Fresh official stays visible.
+	require.NoError(t, model.DB.Create(&model.OfficialModelPrice{
+		Provider:        OfficialPricingProviderOpenAI,
+		ModelName:       "gpt-fresh-visible",
+		SourceURL:       OfficialPricingOpenAIURL,
+		ModelRatio:      1,
+		CompletionRatio: 2,
+		Active:          true,
+		Lifecycle:       model.OfficialPriceLifecycleFresh,
+	}).Error)
+	// Local registry draft for the retired model must not force default visibility.
+	require.NoError(t, model.DB.Create(&model.Model{
+		ModelName: "gpt-retired-hidden",
+		Status:    0,
+	}).Error)
+
+	revBefore, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+
+	defaultViews, err := ListModelPricingWithOptions(context.Background(), PricingResolveOptions{IncludeOrphans: true})
+	require.NoError(t, err)
+	defaultNames := map[string]bool{}
+	for _, v := range defaultViews {
+		defaultNames[v.ModelName] = true
+	}
+	assert.False(t, defaultNames["gpt-retired-hidden"], "retired non-routable hidden by default")
+	assert.True(t, defaultNames["gpt-fresh-visible"])
+
+	auditViews, err := ListModelPricingWithOptions(context.Background(), PricingResolveOptions{
+		IncludeOrphans: true,
+		IncludeRetired: true,
+	})
+	require.NoError(t, err)
+	auditNames := map[string]bool{}
+	for _, v := range auditViews {
+		auditNames[v.ModelName] = true
+	}
+	assert.True(t, auditNames["gpt-retired-hidden"], "audit include_retired shows retired row")
+
+	// Enabling ability makes retired model visible without pricing revision bump.
+	require.NoError(t, model.DB.Create(&model.Channel{
+		Id:     9201,
+		Name:   "retired-ability-ch",
+		Type:   1,
+		Status: 1,
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{
+		Group:     "default",
+		Model:     "gpt-retired-hidden",
+		ChannelId: 9201,
+		Enabled:   true,
+	}).Error)
+
+	afterAbility, err := ListModelPricingWithOptions(context.Background(), PricingResolveOptions{IncludeOrphans: true})
+	require.NoError(t, err)
+	visible := false
+	for _, v := range afterAbility {
+		if v.ModelName == "gpt-retired-hidden" {
+			visible = true
+			assert.True(t, v.OfficialRetired)
+			assert.Equal(t, model.OfficialPriceLifecycleRetired, v.OfficialLifecycle)
+			require.NotNil(t, v.OfficialConfig)
+			require.NotNil(t, v.OfficialConfig.Ratio)
+			assert.Equal(t, 9.0, *v.OfficialConfig.Ratio)
+		}
+	}
+	assert.True(t, visible, "routable retired model becomes visible immediately")
+
+	revAfter, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	assert.Equal(t, revBefore, revAfter, "ability toggle must not bump pricing revision")
 }
 
 func TestConvertGeminiOfficialPricingToRatioData(t *testing.T) {
@@ -372,35 +411,6 @@ func TestConvertKimiOfficialPricingToRatioData(t *testing.T) {
 	assert.Equal(t, 1.5, converted["model_ratio"].(map[string]any)["kimi-k3"])
 	assert.Equal(t, 5.0, converted["completion_ratio"].(map[string]any)["kimi-k3"])
 	assert.Equal(t, 0.1, converted["cache_ratio"].(map[string]any)["kimi-k3"])
-}
-
-func TestOfficialModelMetadataSyncCreatesKimiVendor(t *testing.T) {
-	setupOfficialMetadataServiceTestDB(t)
-
-	cacheRatio := 0.1
-	require.NoError(t, model.DB.Create(&model.OfficialModelPrice{
-		Provider:        OfficialPricingProviderKimi,
-		ModelName:       "kimi-k3",
-		SourceURL:       OfficialPricingKimiURL,
-		ModelRatio:      1.5,
-		CompletionRatio: 5,
-		CacheRatio:      &cacheRatio,
-		Active:          true,
-	}).Error)
-
-	result, err := SyncOfficialModelMetadata(context.Background())
-	require.NoError(t, err)
-	assert.Equal(t, 1, result.CreatedModels)
-	assert.Equal(t, 1, result.CreatedVendors)
-
-	var vendor model.Vendor
-	require.NoError(t, model.DB.Where("name = ?", "Moonshot").First(&vendor).Error)
-	assert.Equal(t, "Moonshot", vendor.Icon)
-
-	var synced model.Model
-	require.NoError(t, model.DB.Where("model_name = ?", "kimi-k3").First(&synced).Error)
-	assert.Equal(t, vendor.Id, synced.VendorID)
-	assert.Equal(t, 1, synced.SyncOfficial)
 }
 
 func TestConvertGLMOfficialPricingToRatioData(t *testing.T) {

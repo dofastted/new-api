@@ -257,8 +257,9 @@ func ActivateCatalogGenerationTx(tx *gorm.DB, input CatalogActivationInput) (*Ca
 		return nil, err
 	}
 
-	// 7) Minimal draft creation only (Phase D will fully own metadata). Never
-	// overwrite existing local rows or copy official display/price fields.
+	// 7) Minimal draft creation only. Never overwrite existing local rows or
+	// copy official display/price fields. Local registry metadata is fully
+	// local-owned after Phase D1.
 	draftsCreated := 0
 	if input.CreateDrafts {
 		n, err := createMissingRegistryDraftsTx(tx, prices, now)
@@ -326,7 +327,31 @@ func ActivateCatalogGenerationTx(tx *gorm.DB, input CatalogActivationInput) (*Ca
 		ApprovalsConsumed:  approvalsConsumed,
 	}, nil
 }
+
+// CreateMissingRegistryDrafts inserts minimal local registry drafts for official
+// prices that have no local row and no active suppression. Existing rows are
+// never updated. Official display/vendor/price fields are never copied.
+func CreateMissingRegistryDrafts(prices []OfficialModelPrice) (int, []string, error) {
+	var created int
+	var createdList []string
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		n, names, err := createMissingRegistryDraftsDetailedTx(tx, prices, common.GetTimestamp())
+		if err != nil {
+			return err
+		}
+		created = n
+		createdList = names
+		return nil
+	})
+	return created, createdList, err
+}
+
 func createMissingRegistryDraftsTx(tx *gorm.DB, prices []OfficialModelPrice, now int64) (int, error) {
+	n, _, err := createMissingRegistryDraftsDetailedTx(tx, prices, now)
+	return n, err
+}
+
+func createMissingRegistryDraftsDetailedTx(tx *gorm.DB, prices []OfficialModelPrice, now int64) (int, []string, error) {
 	names := make([]string, 0)
 	seen := map[string]struct{}{}
 	for _, row := range prices {
@@ -341,13 +366,13 @@ func createMissingRegistryDraftsTx(tx *gorm.DB, prices []OfficialModelPrice, now
 		names = append(names, name)
 	}
 	if len(names) == 0 {
-		return 0, nil
+		return 0, nil, nil
 	}
 
 	suppressed := map[string]struct{}{}
 	var suppressions []ModelRegistrySuppression
 	if err := tx.Where("canonical_model_id IN ? OR model_name IN ?", names, names).Find(&suppressions).Error; err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	for _, s := range suppressions {
 		if key := strings.TrimSpace(s.CanonicalModelID); key != "" {
@@ -360,7 +385,7 @@ func createMissingRegistryDraftsTx(tx *gorm.DB, prices []OfficialModelPrice, now
 
 	var existing []Model
 	if err := tx.Select("model_name").Where("model_name IN ?", names).Find(&existing).Error; err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	existingSet := map[string]struct{}{}
 	for _, m := range existing {
@@ -368,6 +393,7 @@ func createMissingRegistryDraftsTx(tx *gorm.DB, prices []OfficialModelPrice, now
 	}
 
 	created := 0
+	createdList := make([]string, 0)
 	for _, name := range names {
 		if _, ok := suppressed[name]; ok {
 			continue
@@ -375,21 +401,23 @@ func createMissingRegistryDraftsTx(tx *gorm.DB, prices []OfficialModelPrice, now
 		if _, ok := existingSet[name]; ok {
 			continue
 		}
+		// Minimal local draft: exact name + status=0 only. No vendor, icon,
+		// description, tags, endpoints, pricing_config, or official ownership.
 		draft := Model{
 			ModelName:    name,
 			Status:       0, // draft
-			SyncOfficial: 1,
+			SyncOfficial: 0, // local-owned; official sync never owns metadata
 			NameRule:     NameRuleExact,
 			CreatedTime:  now,
 			UpdatedTime:  now,
 		}
-		// Preserve status=0 against GORM default tags via InsertTx path.
 		if err := draft.InsertTx(tx); err != nil {
-			return created, err
+			return created, createdList, err
 		}
 		created++
+		createdList = append(createdList, name)
 	}
-	return created, nil
+	return created, createdList, nil
 }
 
 func maybeFailStage(configured, stage string) error {

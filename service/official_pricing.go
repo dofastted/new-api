@@ -168,13 +168,19 @@ func syncOfficialModelMetadata(ctx context.Context, forcePricingRefresh bool) (*
 			Mode:    CatalogSyncModeFull,
 			Trigger: "sync_official_metadata_fresh",
 		})
-		if err == nil && catalogResult != nil && catalogResult.MetadataSync != nil {
-			return catalogResult.MetadataSync, nil
+		if err == nil && catalogResult != nil {
+			if catalogResult.MetadataSync != nil {
+				return catalogResult.MetadataSync, nil
+			}
+			// Full activation already created drafts; report empty overwrite stats.
+			return &OfficialModelMetadataSyncResult{
+				SkippedModels: []string{},
+				CreatedList:   []string{},
+				UpdatedList:   []string{},
+				Source:        officialMetadataSource(catalogResult.EntriesCount),
+			}, nil
 		}
-		// Full activation creates drafts only; fall through to active projection.
-		if err != nil {
-			// Fall back to active snapshot when live fetch/activation fails.
-		}
+		// Fall through to active snapshot drafts when live fetch/activation fails.
 	}
 
 	rows, err := model.GetActiveOfficialPricingRows()
@@ -194,16 +200,38 @@ func syncOfficialModelMetadata(ctx context.Context, forcePricingRefresh bool) (*
 			return nil, err
 		}
 	}
-	// Compatibility metadata projection path (Phase D will stop overwrites).
-	// This is not a second official price writer.
-	metadataResult, err := syncOfficialModelMetadataRows(rows)
+	// Phase D1: local registry metadata is fully local-owned. Official sync may
+	// only create missing minimal drafts; never overwrite existing rows.
+	return createMissingLocalRegistryDrafts(rows)
+}
+
+// createMissingLocalRegistryDrafts creates only missing non-suppressed drafts.
+// It never updates existing models, vendors, status, or pricing_config.
+func createMissingLocalRegistryDrafts(rows []model.OfficialModelPrice) (*OfficialModelMetadataSyncResult, error) {
+	if len(rows) == 0 {
+		return &OfficialModelMetadataSyncResult{
+			SkippedModels: []string{},
+			CreatedList:   []string{},
+			UpdatedList:   []string{},
+			Source:        officialMetadataSource(0),
+		}, nil
+	}
+	created, createdList, err := model.CreateMissingRegistryDrafts(rows)
 	if err != nil {
 		return nil, err
 	}
-	if err := model.RefreshPricingRuntime(); err != nil {
-		return nil, err
+	if createdList == nil {
+		createdList = []string{}
 	}
-	return metadataResult, nil
+	return &OfficialModelMetadataSyncResult{
+		CreatedModels:  created,
+		UpdatedModels:  0,
+		CreatedVendors: 0,
+		SkippedModels:  []string{},
+		CreatedList:    createdList,
+		UpdatedList:    []string{},
+		Source:         officialMetadataSource(len(rows)),
+	}, nil
 }
 
 func PreviewOfficialModelMetadata(ctx context.Context) (*OfficialModelMetadataPreview, error) {
@@ -472,113 +500,11 @@ func officialPricingRowsFromEntries(snapshotID string, entries []OfficialTokenPr
 	return rows
 }
 
+// syncOfficialModelMetadataRows is the draft-only local registry path. Existing
+// local metadata is never updated; official vendor/display/price fields are never
+// copied into models.
 func syncOfficialModelMetadataRows(rows []model.OfficialModelPrice) (*OfficialModelMetadataSyncResult, error) {
-	entries, err := officialModelMetadataEntries(rows)
-	if err != nil {
-		return nil, err
-	}
-	if len(entries) == 0 {
-		return nil, fmt.Errorf("official model metadata sync has no model entries")
-	}
-
-	result := &OfficialModelMetadataSyncResult{
-		SkippedModels: []string{},
-		CreatedList:   []string{},
-		UpdatedList:   []string{},
-		Source:        officialMetadataSource(len(entries)),
-	}
-	err = model.DB.Transaction(func(tx *gorm.DB) error {
-		vendorIDs, createdVendors, err := ensureOfficialMetadataVendors(tx, entries)
-		if err != nil {
-			return err
-		}
-		result.CreatedVendors = createdVendors
-
-		existing, err := loadOfficialMetadataModels(tx, entries)
-		if err != nil {
-			return err
-		}
-		now := common.GetTimestamp()
-		for _, entry := range entries {
-			vendorID := vendorIDs[entry.VendorName]
-			current, ok := existing[entry.ModelName]
-			if !ok {
-				item := model.Model{
-					ModelName:     entry.ModelName,
-					VendorID:      vendorID,
-					PricingConfig: entry.PricingConfig,
-					Status:        1,
-					SyncOfficial:  1,
-					NameRule:      model.NameRuleExact,
-					CreatedTime:   now,
-					UpdatedTime:   now,
-				}
-				if err := tx.Create(&item).Error; err != nil {
-					return err
-				}
-				result.CreatedModels++
-				result.CreatedList = append(result.CreatedList, entry.ModelName)
-				continue
-			}
-			if current.SyncOfficial == 0 {
-				result.SkippedModels = append(result.SkippedModels, entry.ModelName)
-				continue
-			}
-			updates := officialMetadataModelUpdates(current, entry, vendorID, now)
-			if len(updates) == 0 {
-				continue
-			}
-			if err := tx.Model(&model.Model{}).Where("id = ?", current.Id).Updates(updates).Error; err != nil {
-				return err
-			}
-			result.UpdatedModels++
-			result.UpdatedList = append(result.UpdatedList, entry.ModelName)
-		}
-		staleResult := tx.Model(&model.Model{}).
-			Where("vendor_id IN ?", officialMetadataVendorIDs(vendorIDs)).
-			Where("sync_official = ?", 1).
-			Where("model_name NOT IN ?", officialMetadataModelNames(entries)).
-			Where("icon <> ? OR description <> ? OR tags <> ? OR endpoints <> ? OR pricing_config <> ?", "", "", "", "", "").
-			Updates(map[string]any{
-				"icon":           "",
-				"description":    "",
-				"tags":           "",
-				"endpoints":      "",
-				"pricing_config": "",
-				"updated_time":   now,
-			})
-		if staleResult.Error != nil {
-			return staleResult.Error
-		}
-		if staleResult.RowsAffected > 0 {
-			result.UpdatedModels += int(staleResult.RowsAffected)
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return result, nil
-}
-
-func officialMetadataVendorIDs(vendorIDs map[string]int) []int {
-	ids := make([]int, 0, len(vendorIDs))
-	for _, id := range vendorIDs {
-		if id != 0 {
-			ids = append(ids, id)
-		}
-	}
-	return ids
-}
-
-func officialMetadataModelNames(entries []officialModelMetadataEntry) []string {
-	names := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		if entry.ModelName != "" {
-			names = append(names, entry.ModelName)
-		}
-	}
-	return names
+	return createMissingLocalRegistryDrafts(rows)
 }
 
 func previewOfficialModelMetadataEntries(entries []officialModelMetadataEntry) (*OfficialModelMetadataPreview, error) {
@@ -594,10 +520,11 @@ func previewOfficialModelMetadataEntries(entries []officialModelMetadataEntry) (
 		if _, ok := existing[entry.ModelName]; ok {
 			continue
 		}
+		// Preview lists missing names for the wizard only. Do not recommend
+		// writing official pricing_config into local models.pricing_config.
 		missing = append(missing, OfficialModelMetadataItem{
-			ModelName:     entry.ModelName,
-			Vendor:        entry.VendorName,
-			PricingConfig: entry.PricingConfig,
+			ModelName: entry.ModelName,
+			Vendor:    entry.VendorName,
 		})
 	}
 	return &OfficialModelMetadataPreview{
@@ -620,18 +547,14 @@ func officialModelMetadataEntries(rows []model.OfficialModelPrice) ([]officialMo
 		}
 		vendor, ok := officialPricingProviderVendor(row.Provider)
 		if !ok {
-			continue
-		}
-		pricingConfig, err := officialModelPricingConfig(row)
-		if err != nil {
-			return nil, err
+			// Still surface the model as missing without vendor decoration.
+			vendor = officialVendorMetadata{}
 		}
 		seen[modelName] = struct{}{}
 		entries = append(entries, officialModelMetadataEntry{
-			ModelName:     modelName,
-			VendorName:    vendor.Name,
-			VendorIcon:    vendor.Icon,
-			PricingConfig: pricingConfig,
+			ModelName:  modelName,
+			VendorName: vendor.Name,
+			VendorIcon: vendor.Icon,
 		})
 	}
 	sort.Slice(entries, func(i, j int) bool {
@@ -640,28 +563,6 @@ func officialModelMetadataEntries(rows []model.OfficialModelPrice) ([]officialMo
 	return entries, nil
 }
 
-func officialModelPricingConfig(row model.OfficialModelPrice) (string, error) {
-	cfg := model.ModelPricingConfig{
-		Mode:            model.ModelPricingModePerToken,
-		Ratio:           float64Pointer(row.ModelRatio),
-		CompletionRatio: float64Pointer(row.CompletionRatio),
-	}
-	if row.CacheRatio != nil {
-		cfg.CacheRatio = float64Pointer(*row.CacheRatio)
-	}
-	if row.CreateCacheRatio != nil {
-		cfg.CreateCacheRatio = float64Pointer(*row.CreateCacheRatio)
-	}
-	payload, err := common.Marshal(cfg)
-	if err != nil {
-		return "", fmt.Errorf("marshal official pricing config for %s: %w", row.ModelName, err)
-	}
-	return string(payload), nil
-}
-
-func float64Pointer(value float64) *float64 {
-	return &value
-}
 
 func officialPricingProviderVendor(provider string) (officialVendorMetadata, bool) {
 	switch provider {
@@ -692,47 +593,6 @@ func officialMetadataSource(modelCount int) OfficialMetadataSource {
 	}
 }
 
-func ensureOfficialMetadataVendors(tx *gorm.DB, entries []officialModelMetadataEntry) (map[string]int, int, error) {
-	vendorNames := make([]string, 0)
-	vendorByName := make(map[string]officialVendorMetadata)
-	for _, entry := range entries {
-		if _, ok := vendorByName[entry.VendorName]; ok {
-			continue
-		}
-		vendorByName[entry.VendorName] = officialVendorMetadata{Name: entry.VendorName, Icon: entry.VendorIcon}
-		vendorNames = append(vendorNames, entry.VendorName)
-	}
-	var existing []model.Vendor
-	if err := tx.Where("name IN ?", vendorNames).Find(&existing).Error; err != nil {
-		return nil, 0, err
-	}
-	vendorIDs := make(map[string]int, len(vendorNames))
-	for _, item := range existing {
-		vendorIDs[item.Name] = item.Id
-	}
-	created := 0
-	now := common.GetTimestamp()
-	for _, name := range vendorNames {
-		if _, ok := vendorIDs[name]; ok {
-			continue
-		}
-		metadata := vendorByName[name]
-		vendor := model.Vendor{
-			Name:        metadata.Name,
-			Icon:        metadata.Icon,
-			Status:      1,
-			CreatedTime: now,
-			UpdatedTime: now,
-		}
-		if err := tx.Create(&vendor).Error; err != nil {
-			return nil, created, err
-		}
-		vendorIDs[name] = vendor.Id
-		created++
-	}
-	return vendorIDs, created, nil
-}
-
 func loadOfficialMetadataModels(tx *gorm.DB, entries []officialModelMetadataEntry) (map[string]model.Model, error) {
 	names := make([]string, 0, len(entries))
 	for _, entry := range entries {
@@ -747,36 +607,6 @@ func loadOfficialMetadataModels(tx *gorm.DB, entries []officialModelMetadataEntr
 		byName[item.ModelName] = item
 	}
 	return byName, nil
-}
-
-func officialMetadataModelUpdates(current model.Model, entry officialModelMetadataEntry, vendorID int, now int64) map[string]any {
-	updates := make(map[string]any)
-	if current.VendorID != vendorID {
-		updates["vendor_id"] = vendorID
-	}
-	if current.Icon != "" {
-		updates["icon"] = ""
-	}
-	if current.Description != "" {
-		updates["description"] = ""
-	}
-	if current.Tags != "" {
-		updates["tags"] = ""
-	}
-	if current.Endpoints != "" {
-		updates["endpoints"] = ""
-	}
-	if current.PricingConfig != entry.PricingConfig {
-		updates["pricing_config"] = entry.PricingConfig
-	}
-	if current.NameRule != model.NameRuleExact {
-		updates["name_rule"] = model.NameRuleExact
-	}
-	if len(updates) > 0 {
-		updates["sync_official"] = 1
-		updates["updated_time"] = now
-	}
-	return updates
 }
 
 func dedupeOfficialPricing(entries []OfficialTokenPricing) []OfficialTokenPricing {

@@ -181,6 +181,16 @@ func runCatalogSyncFull(ctx context.Context, req CatalogSyncRequest) (*CatalogSy
 		result.RuntimeRevision = publishResult.Activation.CommittedRevision
 		result.EntriesCount = len(manifest.Rows)
 		result.Diff = manifest.Diff
+		// Draft-only metadata projection: activation never overwrites local rows.
+		result.MetadataSync = &OfficialModelMetadataSyncResult{
+			CreatedModels:  publishResult.Activation.DraftsCreated,
+			UpdatedModels:  0,
+			CreatedVendors: 0,
+			SkippedModels:  []string{},
+			CreatedList:    []string{},
+			UpdatedList:    []string{},
+			Source:         officialMetadataSource(len(manifest.Rows)),
+		}
 	}
 
 	if publishResult != nil && publishResult.PublishPending {

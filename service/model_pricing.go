@@ -23,6 +23,8 @@ type ModelPricingView struct {
 	OfficialConfig          *model.ModelPricingConfig `json:"official_config,omitempty"`
 	OfficialConfigHash      string                    `json:"official_config_hash,omitempty"`
 	OfficialStale           bool                      `json:"official_stale"`
+	OfficialRetired         bool                      `json:"official_retired,omitempty"`
+	OfficialLifecycle       string                    `json:"official_lifecycle,omitempty"`
 	OfficialLastConfirmedAt int64                     `json:"official_last_confirmed_at"`
 	PricingConflict         bool                      `json:"pricing_conflict"`
 }
