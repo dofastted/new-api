@@ -54,8 +54,15 @@ func TestMain(m *testing.M) {
 		&SystemInstance{},
 		&SystemTask{},
 		&SystemTaskLock{},
+		&Option{},
+		&OfficialPricingSnapshot{},
+		&OfficialModelPrice{},
+		&ModelPricingOverride{},
 	); err != nil {
 		panic("failed to migrate: " + err.Error())
+	}
+	if err := EnsureCatalogFoundation(); err != nil {
+		panic("failed to migrate catalog foundation: " + err.Error())
 	}
 
 	os.Exit(m.Run())

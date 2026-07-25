@@ -24,7 +24,10 @@ func setupOfficialMetadataServiceTestDB(t *testing.T) {
 		&model.Option{},
 		&model.Ability{},
 		&model.Channel{},
+		&model.SystemTask{},
+		&model.SystemTaskLock{},
 	))
+	require.NoError(t, model.EnsureCatalogFoundation())
 	clear := func() {
 		model.DB.Exec("DELETE FROM official_model_prices")
 		model.DB.Exec("DELETE FROM official_pricing_snapshots")
@@ -34,9 +37,18 @@ func setupOfficialMetadataServiceTestDB(t *testing.T) {
 		model.DB.Exec("DELETE FROM abilities")
 		model.DB.Exec("DELETE FROM options")
 		model.DB.Exec("DELETE FROM channels")
+		model.DB.Exec("DELETE FROM system_task_locks")
+		model.DB.Exec("DELETE FROM system_tasks")
+		model.DB.Exec("DELETE FROM catalog_sync_runs")
+		model.DB.Exec("DELETE FROM catalog_model_aliases")
+		model.DB.Exec("DELETE FROM model_pricing_revisions")
+		model.DB.Exec("DELETE FROM pricing_runtime_state")
+		model.DB.Exec("DELETE FROM catalog_source_states")
 		ratio_setting.ReplaceModelMetadataPricing(nil)
 		ratio_setting.ReplaceOfficialPricing(nil, false)
 		model.InvalidatePricingCache()
+		// Re-apply production foundation seed after wipe.
+		require.NoError(t, model.EnsureCatalogFoundation())
 	}
 	clear()
 	t.Cleanup(clear)

@@ -22,6 +22,7 @@ func prepareModelPricingConfigTest(t *testing.T) {
 		&OfficialPricingSnapshot{},
 		&OfficialModelPrice{},
 	))
+	require.NoError(t, EnsureCatalogFoundation())
 	clear := func() {
 		DB.Exec("DELETE FROM abilities")
 		DB.Exec("DELETE FROM channels")
@@ -31,9 +32,15 @@ func prepareModelPricingConfigTest(t *testing.T) {
 		DB.Exec("DELETE FROM official_model_prices")
 		DB.Exec("DELETE FROM official_pricing_snapshots")
 		DB.Exec("DELETE FROM options")
+		DB.Exec("DELETE FROM catalog_sync_runs")
+		DB.Exec("DELETE FROM catalog_model_aliases")
+		DB.Exec("DELETE FROM model_pricing_revisions")
+		DB.Exec("DELETE FROM pricing_runtime_state")
+		DB.Exec("DELETE FROM catalog_source_states")
 		ratio_setting.ReplaceModelMetadataPricing(nil)
 		ratio_setting.ReplaceOfficialPricing(nil, false)
 		InvalidatePricingCache()
+		require.NoError(t, EnsureCatalogFoundation())
 	}
 	clear()
 	t.Cleanup(clear)

@@ -37,7 +37,10 @@ func setupModelPricingControllerTestDB(t *testing.T) *gorm.DB {
 		&model.OfficialPricingSnapshot{},
 		&model.OfficialModelPrice{},
 		&model.Option{},
+		&model.SystemTask{},
+		&model.SystemTaskLock{},
 	))
+	require.NoError(t, model.EnsureCatalogFoundation())
 	t.Cleanup(func() {
 		ratio_setting.ReplaceModelMetadataPricing(nil)
 		ratio_setting.ReplaceOfficialPricing(nil, false)

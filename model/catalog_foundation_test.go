@@ -279,3 +279,49 @@ func TestCatalogFoundation_RevisionNotWallClock(t *testing.T) {
 	// Wall-clock UnixNano is ~1e18; atomic increments from zero stay small.
 	assert.Less(t, second, int64(1_000_000))
 }
+
+func TestCatalogFoundation_IsolatedDBWithoutMigrationFailsClosed(t *testing.T) {
+	// Isolated DB with only pre-B tables must fail closed on revision access.
+	// Do not swallow missing-table errors or fall back to legacy Option revision.
+	dsn := fmt.Sprintf("file:catalog_foundation_missing_%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+
+	oldDB := DB
+	oldLogDB := LOG_DB
+	DB = db
+	LOG_DB = db
+	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	t.Cleanup(func() {
+		DB = oldDB
+		LOG_DB = oldLogDB
+		_ = sqlDB.Close()
+	})
+
+	require.NoError(t, db.AutoMigrate(
+		&Option{},
+		&OfficialPricingSnapshot{},
+		&OfficialModelPrice{},
+		&ModelPricingOverride{},
+	))
+
+	_, err = GetPricingRuntimeRevision()
+	require.Error(t, err)
+	assert.Contains(t, strings.ToLower(err.Error()), "no such table")
+
+	// Production-consistent additive migration repairs the isolated DB.
+	require.NoError(t, EnsureCatalogFoundation())
+	rev, err := GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), rev)
+
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		_, bumpErr := BumpPricingRuntimeRevisionTx(tx)
+		return bumpErr
+	}))
+	rev, err = GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), rev)
+}

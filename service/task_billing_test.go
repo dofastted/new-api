@@ -51,8 +51,15 @@ func TestMain(m *testing.M) {
 		&model.ProviderGroupChannel{},
 		&model.ProviderGroupAutoRule{},
 		&model.RiskEvent{},
+		&model.Option{},
+		&model.OfficialPricingSnapshot{},
+		&model.OfficialModelPrice{},
+		&model.ModelPricingOverride{},
 	); err != nil {
 		panic("failed to migrate: " + err.Error())
+	}
+	if err := model.EnsureCatalogFoundation(); err != nil {
+		panic("failed to migrate catalog foundation: " + err.Error())
 	}
 
 	os.Exit(m.Run())

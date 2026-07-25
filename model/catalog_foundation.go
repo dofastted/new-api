@@ -358,6 +358,14 @@ func EnsureCatalogFoundation() error {
 	return migrateCatalogFoundationData()
 }
 
+// RequireCatalogFoundation runs the production additive foundation migration on
+// the current global DB. Isolated tests that exercise pricing/catalog paths must
+// call this after AutoMigrate of legacy tables so they match production schema.
+// It fails closed: missing DB or migrate errors surface to the caller/test.
+func RequireCatalogFoundation() error {
+	return EnsureCatalogFoundation()
+}
+
 func migrateCatalogFoundationData() error {
 	return DB.Transaction(func(tx *gorm.DB) error {
 		if err := seedCatalogSourceStatesTx(tx); err != nil {
