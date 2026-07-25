@@ -379,7 +379,12 @@ func EnsureCatalogFoundation() error {
 	if err := DB.AutoMigrate(&OfficialPricingSnapshot{}, &ModelPricingOverride{}); err != nil {
 		return fmt.Errorf("automigrate additive pricing columns: %w", err)
 	}
-	return migrateCatalogFoundationData()
+	if err := migrateCatalogFoundationData(); err != nil {
+		return err
+	}
+	// Seed migration-template billing modifier policy for shadow parity. Does not
+	// cut runtime readers over; skips if operator already has a default policy.
+	return EnsureDefaultBillingModifierPolicyTemplate()
 }
 
 // RequireCatalogFoundation runs the production additive foundation migration on
@@ -512,6 +517,14 @@ func ensurePricingRuntimeStateRowTx(tx *gorm.DB) (*PricingRuntimeState, error) {
 }
 
 func getActiveOfficialPricingSnapshotIDTx(tx *gorm.DB) (string, error) {
+	var state PricingRuntimeState
+	if err := tx.First(&state, PricingRuntimeStateSingletonID).Error; err == nil {
+		if id := strings.TrimSpace(state.ActiveOfficialSnapshotID); id != "" {
+			return id, nil
+		}
+	} else if err != gorm.ErrRecordNotFound {
+		return "", err
+	}
 	var snapshotID string
 	err := tx.Model(&OfficialModelPrice{}).
 		Select("snapshot_id").

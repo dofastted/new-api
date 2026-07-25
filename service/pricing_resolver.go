@@ -209,11 +209,10 @@ func (r *PricingResolver) List() []ModelPricingView {
 }
 
 // ListModelPricing builds the management pricing list via PricingResolver.
-// IncludeOrphans defaults to true for compatibility with existing admin views and
-// fallback-only rows. Retired non-routable models are hidden by default; pass
-// IncludeRetired via ListModelPricingWithOptions for audit.
+// Ordinary list defaults to IncludeOrphans=false; audit callers must pass
+// IncludeOrphans=true explicitly.
 func ListModelPricing(ctx context.Context) ([]ModelPricingView, error) {
-	return ListModelPricingWithOptions(ctx, PricingResolveOptions{IncludeOrphans: true})
+	return ListModelPricingWithOptions(ctx, PricingResolveOptions{IncludeOrphans: false})
 }
 
 // ListModelPricingWithOptions allows audit callers to include orphans and/or

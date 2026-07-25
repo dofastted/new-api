@@ -10,7 +10,6 @@ import (
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 const (
@@ -19,10 +18,21 @@ const (
 	ModelPricingOverrideOriginModelMetadata = "model_metadata"
 	ModelPricingOverrideOriginChannelImport = "channel_import"
 
+	ModelPricingRevisionReasonUpsert  = "upsert"
+	ModelPricingRevisionReasonRestore = "restore"
+	ModelPricingRevisionReasonMigrate = "migrate"
+
 	modelPricingOverrideMigrationVersionKey = "ModelPricingOverrideMigrationVersion"
 	modelPricingOverrideMigrationVersion    = 1
 	PricingRuntimeRevisionOptionKey         = "PricingRuntimeRevision"
 )
+
+// ErrLocalPriceVersionConflict is returned when expected hash/version CAS fails.
+var ErrLocalPriceVersionConflict = fmt.Errorf("local price version conflict")
+
+// ErrAliasSpecificLocalPrice is returned when a write would create a new
+// alias-specific current row instead of the canonical family snapshot.
+var ErrAliasSpecificLocalPrice = fmt.Errorf("alias-specific local price rows are not allowed")
 
 var loadedPricingRuntimeRevision atomic.Int64
 
@@ -86,38 +96,266 @@ func GetModelPricingOverridesByNames(modelNames []string) (map[string]ModelPrici
 	return result, nil
 }
 
+// LocalPriceWriteOptions controls CAS, provenance, and audit for one family write.
+type LocalPriceWriteOptions struct {
+	CanonicalModelID   string
+	Config             ModelPricingConfig
+	Origin             string
+	Actor              string
+	ChannelID          *int
+	CandidateHash      string
+	ExpectedConfigHash string
+	ExpectedVersion    int64
+	Reason             string
+	// AllowSparse is only for legacy migration/test fixtures. Admin edit path
+	// must leave this false so complete validation is enforced.
+	AllowSparse bool
+}
+
+// UpsertModelPricingOverrideTx writes a local price under modelName.
+// Prefer WriteLocalCompletePriceTx for admin edit flow (canonical + complete + CAS + audit).
+// This helper remains for migration/tests; it records config_hash/version but does not
+// enforce complete schema (AllowSparse) so legacy fixtures keep working until E3.
 func UpsertModelPricingOverrideTx(tx *gorm.DB, modelName string, cfg ModelPricingConfig, origin string) error {
-	modelName = strings.TrimSpace(modelName)
-	if modelName == "" {
-		return fmt.Errorf("model name is required")
+	_, err := WriteLocalCompletePriceTx(tx, LocalPriceWriteOptions{
+		CanonicalModelID: modelName,
+		Config:           cfg,
+		Origin:           origin,
+		Reason:           ModelPricingRevisionReasonUpsert,
+		AllowSparse:      true,
+	})
+	return err
+}
+
+// WriteLocalCompletePriceTx persists one current local price for a canonical family
+// with immutable old/new audit and atomic pricing revision bump in the same tx.
+func WriteLocalCompletePriceTx(tx *gorm.DB, opts LocalPriceWriteOptions) (*ModelPricingOverride, error) {
+	if tx == nil {
+		return nil, fmt.Errorf("transaction is required")
 	}
+	canonical := strings.TrimSpace(opts.CanonicalModelID)
+	if canonical == "" {
+		return nil, fmt.Errorf("canonical model id is required")
+	}
+	origin := strings.TrimSpace(opts.Origin)
 	if origin == "" {
 		origin = ModelPricingOverrideOriginAdmin
 	}
+	reason := strings.TrimSpace(opts.Reason)
+	if reason == "" {
+		reason = ModelPricingRevisionReasonUpsert
+	}
+
+	cfg := opts.Config
+	var err error
+	if opts.AllowSparse {
+		if err := ValidateModelPricingConfigValue(cfg); err != nil {
+			return nil, err
+		}
+		cfg = normalizeModelPricingConfig(cfg)
+	} else {
+		cfg, err = NormalizeCompleteModelPricingConfig(cfg)
+		if err != nil {
+			return nil, fmt.Errorf("incomplete local pricing for %s: %w", canonical, err)
+		}
+	}
+
+	newHash, err := ModelPricingConfigHash(cfg)
+	if err != nil {
+		return nil, err
+	}
 	payload, err := common.Marshal(cfg)
 	if err != nil {
-		return err
+		return nil, err
 	}
+
+	var existing ModelPricingOverride
+	err = tx.Where("model_name = ?", canonical).First(&existing).Error
+	if err != nil && err != gorm.ErrRecordNotFound {
+		return nil, err
+	}
+	found := err == nil
+
+	if found {
+		if opts.ExpectedVersion > 0 && existing.Version != opts.ExpectedVersion {
+			return nil, ErrLocalPriceVersionConflict
+		}
+		if hash := strings.TrimSpace(opts.ExpectedConfigHash); hash != "" {
+			currentHash := strings.TrimSpace(existing.ConfigHash)
+			if currentHash == "" {
+				oldCfg, ok, parseErr := ParseModelPricingConfig(existing.PricingConfig)
+				if parseErr != nil {
+					return nil, parseErr
+				}
+				if ok {
+					currentHash, parseErr = ModelPricingConfigHash(oldCfg)
+					if parseErr != nil {
+						return nil, parseErr
+					}
+				}
+			}
+			if currentHash != hash {
+				return nil, ErrLocalPriceVersionConflict
+			}
+		}
+	} else if opts.ExpectedVersion > 0 || strings.TrimSpace(opts.ExpectedConfigHash) != "" {
+		return nil, ErrLocalPriceVersionConflict
+	}
+
 	now := common.GetTimestamp()
-	item := ModelPricingOverride{
-		ModelName:            modelName,
-		PricingConfig:        string(payload),
-		Origin:               origin,
-		ReviewedOfficialHash: "",
-		ReviewedOfficialAt:   0,
-		CreatedAt:            now,
-		UpdatedAt:            now,
+	oldConfig := ""
+	oldHash := ""
+	version := int64(1)
+	if found {
+		oldConfig = existing.PricingConfig
+		oldHash = strings.TrimSpace(existing.ConfigHash)
+		if oldHash == "" {
+			if oldCfg, ok, parseErr := ParseModelPricingConfig(oldConfig); parseErr == nil && ok {
+				if h, hashErr := ModelPricingConfigHash(oldCfg); hashErr == nil {
+					oldHash = h
+				}
+			}
+		}
+		version = existing.Version + 1
 	}
-	return tx.Clauses(clause.OnConflict{
-		Columns: []clause.Column{{Name: "model_name"}},
-		DoUpdates: clause.Assignments(map[string]any{
-			"pricing_config":         item.PricingConfig,
-			"origin":                 item.Origin,
-			"reviewed_official_hash": "",
-			"reviewed_official_at":   0,
-			"updated_at":             now,
-		}),
-	}).Create(&item).Error
+
+	item := ModelPricingOverride{
+		ModelName:     canonical,
+		PricingConfig: string(payload),
+		ConfigHash:    newHash,
+		Origin:        origin,
+		Actor:         strings.TrimSpace(opts.Actor),
+		ChannelID:     opts.ChannelID,
+		CandidateHash: strings.TrimSpace(opts.CandidateHash),
+		Version:       version,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if found {
+		item.ID = existing.ID
+		item.CreatedAt = existing.CreatedAt
+		item.ReviewedOfficialHash = existing.ReviewedOfficialHash
+		item.ReviewedOfficialAt = existing.ReviewedOfficialAt
+		result := tx.Model(&ModelPricingOverride{}).
+			Where("id = ? AND version = ?", existing.ID, existing.Version).
+			Updates(map[string]any{
+				"pricing_config": item.PricingConfig,
+				"config_hash":    item.ConfigHash,
+				"origin":         item.Origin,
+				"actor":          item.Actor,
+				"channel_id":     item.ChannelID,
+				"candidate_hash": item.CandidateHash,
+				"version":        item.Version,
+				"updated_at":     now,
+			})
+		if result.Error != nil {
+			return nil, result.Error
+		}
+		if result.RowsAffected == 0 {
+			return nil, ErrLocalPriceVersionConflict
+		}
+		var after ModelPricingOverride
+		if err := tx.Where("id = ?", existing.ID).First(&after).Error; err != nil {
+			return nil, err
+		}
+		item = after
+	} else {
+		if err := tx.Create(&item).Error; err != nil {
+			return nil, err
+		}
+	}
+
+	revision, err := BumpPricingRuntimeRevisionTx(tx)
+	if err != nil {
+		return nil, err
+	}
+	audit := ModelPricingRevision{
+		CanonicalModelID: canonical,
+		PricingRevision:  revision,
+		OldConfig:        oldConfig,
+		NewConfig:        string(payload),
+		OldConfigHash:    oldHash,
+		NewConfigHash:    newHash,
+		Origin:           origin,
+		Actor:            strings.TrimSpace(opts.Actor),
+		ChannelID:        opts.ChannelID,
+		CandidateHash:    strings.TrimSpace(opts.CandidateHash),
+		Reason:           reason,
+		CreatedAt:        now,
+	}
+	if err := tx.Create(&audit).Error; err != nil {
+		return nil, err
+	}
+	return &item, nil
+}
+
+// DeleteLocalCompletePriceTx deletes the canonical family local price, writes an
+// immutable restore audit row, and bumps the pricing revision in the same tx.
+func DeleteLocalCompletePriceTx(tx *gorm.DB, canonicalModelID string, actor string, expectedConfigHash string, expectedVersion int64) (int64, error) {
+	if tx == nil {
+		return 0, fmt.Errorf("transaction is required")
+	}
+	canonical := strings.TrimSpace(canonicalModelID)
+	if canonical == "" {
+		return 0, fmt.Errorf("canonical model id is required")
+	}
+	var existing ModelPricingOverride
+	err := tx.Where("model_name = ?", canonical).First(&existing).Error
+	if err == gorm.ErrRecordNotFound {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if expectedVersion > 0 && existing.Version != expectedVersion {
+		return 0, ErrLocalPriceVersionConflict
+	}
+	if hash := strings.TrimSpace(expectedConfigHash); hash != "" {
+		currentHash := strings.TrimSpace(existing.ConfigHash)
+		if currentHash == "" {
+			if cfg, ok, parseErr := ParseModelPricingConfig(existing.PricingConfig); parseErr == nil && ok {
+				currentHash, _ = ModelPricingConfigHash(cfg)
+			}
+		}
+		if currentHash != hash {
+			return 0, ErrLocalPriceVersionConflict
+		}
+	}
+
+	result := tx.Where("id = ? AND version = ?", existing.ID, existing.Version).Delete(&ModelPricingOverride{})
+	if result.Error != nil {
+		return 0, result.Error
+	}
+	if result.RowsAffected == 0 {
+		return 0, ErrLocalPriceVersionConflict
+	}
+
+	revision, err := BumpPricingRuntimeRevisionTx(tx)
+	if err != nil {
+		return 0, err
+	}
+	oldHash := strings.TrimSpace(existing.ConfigHash)
+	if oldHash == "" {
+		if cfg, ok, parseErr := ParseModelPricingConfig(existing.PricingConfig); parseErr == nil && ok {
+			oldHash, _ = ModelPricingConfigHash(cfg)
+		}
+	}
+	audit := ModelPricingRevision{
+		CanonicalModelID: canonical,
+		PricingRevision:  revision,
+		OldConfig:        existing.PricingConfig,
+		NewConfig:        "",
+		OldConfigHash:    oldHash,
+		NewConfigHash:    "",
+		Origin:           existing.Origin,
+		Actor:            strings.TrimSpace(actor),
+		Reason:           ModelPricingRevisionReasonRestore,
+		CreatedAt:        common.GetTimestamp(),
+	}
+	if err := tx.Create(&audit).Error; err != nil {
+		return 0, err
+	}
+	return result.RowsAffected, nil
 }
 
 func ReviewModelPricingOverrideTx(tx *gorm.DB, modelName string, officialHash string) error {
@@ -140,6 +378,8 @@ func DeleteModelPricingOverridesTx(tx *gorm.DB, modelNames []string) (int64, err
 	if len(modelNames) == 0 {
 		return 0, nil
 	}
+	// Bulk path used by cleanup/tests: no per-row CAS. Family restore with audit
+	// uses DeleteLocalCompletePriceTx from the admin Save path.
 	result := tx.Where("model_name IN ?", modelNames).Delete(&ModelPricingOverride{})
 	return result.RowsAffected, result.Error
 }

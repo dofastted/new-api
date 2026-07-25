@@ -143,4 +143,4 @@ func TestRefreshPricingRuntime_DoesNotRequireShadowForBilling(t *testing.T) {
 	assert.Equal(t, rev, loadedPricingRuntimeRevision.Load())
 }
 
-func floatPtr(v float64) *float64 { return &v }
+// floatPtr is defined in model_pricing_config.go for package-wide use.

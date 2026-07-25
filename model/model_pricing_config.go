@@ -18,15 +18,29 @@ const (
 	ModelPricingModePerToken   = "per-token"
 	ModelPricingModePerRequest = "per-request"
 	ModelPricingModeTieredExpr = "tiered_expr"
+
+	// ModelPricingConfigSchemaV1 is the first complete mode-specific local price schema.
+	// Writes must persist complete configs at this schema version.
+	ModelPricingConfigSchemaV1 = 1
 )
 
+// ModelPricingConfig is a mode-specific pricing snapshot.
+//
+// Legacy sparse rows may still be read until Phase E3/F cutover. New local writes
+// must go through NormalizeCompleteModelPricingConfig / ValidateCompleteModelPricingConfig
+// so every runtime-required field is explicit (including local zero). Missing and
+// zero are distinct for sparse/legacy hashes; complete configs always materialize
+// required fields so runtime never merges defaults.
 type ModelPricingConfig struct {
+	SchemaVersion        int      `json:"schema_version,omitempty"`
 	Mode                 string   `json:"mode,omitempty"`
 	Price                *float64 `json:"price,omitempty"`
-	Ratio                *float64 `json:"ratio,omitempty"`
-	CompletionRatio      *float64 `json:"completion_ratio,omitempty"`
-	CacheRatio           *float64 `json:"cache_ratio,omitempty"`
-	CreateCacheRatio     *float64 `json:"create_cache_ratio,omitempty"`
+	Ratio                *float64 `json:"ratio,omitempty"`                // input / model ratio
+	CompletionRatio      *float64 `json:"completion_ratio,omitempty"`     // output ratio
+	CacheRatio           *float64 `json:"cache_ratio,omitempty"`          // cache read
+	CreateCacheRatio     *float64 `json:"create_cache_ratio,omitempty"`   // legacy compat = 5m write
+	CreateCache5mRatio   *float64 `json:"create_cache_5m_ratio,omitempty"` // 5-minute cache write
+	CreateCache1hRatio   *float64 `json:"create_cache_1h_ratio,omitempty"` // 1-hour cache write
 	ImageRatio           *float64 `json:"image_ratio,omitempty"`
 	AudioRatio           *float64 `json:"audio_ratio,omitempty"`
 	AudioCompletionRatio *float64 `json:"audio_completion_ratio,omitempty"`
@@ -77,7 +91,7 @@ func inferModelPricingMode(cfg ModelPricingConfig) string {
 	if strings.TrimSpace(cfg.BillingExpr) != "" {
 		return ModelPricingModeTieredExpr
 	}
-	if cfg.Ratio != nil || cfg.CompletionRatio != nil || cfg.CacheRatio != nil || cfg.CreateCacheRatio != nil || cfg.ImageRatio != nil || cfg.AudioRatio != nil || cfg.AudioCompletionRatio != nil {
+	if cfg.Ratio != nil || cfg.CompletionRatio != nil || cfg.CacheRatio != nil || cfg.CreateCacheRatio != nil || cfg.CreateCache5mRatio != nil || cfg.CreateCache1hRatio != nil || cfg.ImageRatio != nil || cfg.AudioRatio != nil || cfg.AudioCompletionRatio != nil {
 		return ModelPricingModePerToken
 	}
 	return ""
@@ -93,7 +107,17 @@ func isSupportedModelPricingMode(mode string) bool {
 }
 
 func (cfg ModelPricingConfig) isEmpty() bool {
-	return cfg.Price == nil && cfg.Ratio == nil && cfg.CompletionRatio == nil && cfg.CacheRatio == nil && cfg.CreateCacheRatio == nil && cfg.ImageRatio == nil && cfg.AudioRatio == nil && cfg.AudioCompletionRatio == nil && strings.TrimSpace(cfg.BillingExpr) == ""
+	return cfg.Price == nil &&
+		cfg.Ratio == nil &&
+		cfg.CompletionRatio == nil &&
+		cfg.CacheRatio == nil &&
+		cfg.CreateCacheRatio == nil &&
+		cfg.CreateCache5mRatio == nil &&
+		cfg.CreateCache1hRatio == nil &&
+		cfg.ImageRatio == nil &&
+		cfg.AudioRatio == nil &&
+		cfg.AudioCompletionRatio == nil &&
+		strings.TrimSpace(cfg.BillingExpr) == ""
 }
 
 func normalizeModelPricingConfig(cfg ModelPricingConfig) ModelPricingConfig {
@@ -102,18 +126,150 @@ func normalizeModelPricingConfig(cfg ModelPricingConfig) ModelPricingConfig {
 		cfg.Mode = inferModelPricingMode(cfg)
 	}
 	cfg.BillingExpr = strings.TrimSpace(cfg.BillingExpr)
+	// Legacy create_cache_ratio is the 5m write path when 5m is absent.
+	if cfg.CreateCache5mRatio == nil && cfg.CreateCacheRatio != nil {
+		cfg.CreateCache5mRatio = cloneFloatPointer(cfg.CreateCacheRatio)
+	}
+	if cfg.CreateCacheRatio == nil && cfg.CreateCache5mRatio != nil {
+		cfg.CreateCacheRatio = cloneFloatPointer(cfg.CreateCache5mRatio)
+	}
 	return cfg
+}
+
+// NormalizeCompleteModelPricingConfig materializes every runtime-required field
+// for the mode. Missing required numeric fields become explicit zeros. This is
+// the only normalize path allowed before local price persistence.
+func NormalizeCompleteModelPricingConfig(cfg ModelPricingConfig) (ModelPricingConfig, error) {
+	cfg = normalizeModelPricingConfig(cfg)
+	if cfg.Mode == "" {
+		return ModelPricingConfig{}, fmt.Errorf("model pricing mode is required")
+	}
+	if !isSupportedModelPricingMode(cfg.Mode) {
+		return ModelPricingConfig{}, fmt.Errorf("unsupported model pricing mode: %s", cfg.Mode)
+	}
+	cfg.SchemaVersion = ModelPricingConfigSchemaV1
+	switch cfg.Mode {
+	case ModelPricingModePerRequest:
+		if cfg.Price == nil {
+			cfg.Price = floatPtr(0)
+		}
+		// Per-call modes store only price; strip token/cache fields so hashes stay mode-pure.
+		cfg.Ratio = nil
+		cfg.CompletionRatio = nil
+		cfg.CacheRatio = nil
+		cfg.CreateCacheRatio = nil
+		cfg.CreateCache5mRatio = nil
+		cfg.CreateCache1hRatio = nil
+		cfg.ImageRatio = nil
+		cfg.AudioRatio = nil
+		cfg.AudioCompletionRatio = nil
+		cfg.BillingExpr = ""
+	case ModelPricingModeTieredExpr:
+		cfg.BillingExpr = strings.TrimSpace(cfg.BillingExpr)
+		// Tiered expression is the complete bill formula; optional token fields stay explicit when present.
+		// Required: non-empty billing_expr only. No sparse merge of defaults into the expression.
+		cfg.Price = nil
+	case ModelPricingModePerToken:
+		cfg.Price = nil
+		cfg.BillingExpr = ""
+		cfg.Ratio = ensureExplicitFloat(cfg.Ratio)
+		cfg.CompletionRatio = ensureExplicitFloat(cfg.CompletionRatio)
+		cfg.CacheRatio = ensureExplicitFloat(cfg.CacheRatio)
+		// 5m/1h cache write are always explicit; legacy create_cache maps to 5m.
+		if cfg.CreateCache5mRatio == nil {
+			cfg.CreateCache5mRatio = ensureExplicitFloat(cfg.CreateCacheRatio)
+		} else {
+			cfg.CreateCache5mRatio = ensureExplicitFloat(cfg.CreateCache5mRatio)
+		}
+		cfg.CreateCache1hRatio = ensureExplicitFloat(cfg.CreateCache1hRatio)
+		cfg.CreateCacheRatio = cloneFloatPointer(cfg.CreateCache5mRatio)
+		cfg.ImageRatio = ensureExplicitFloat(cfg.ImageRatio)
+		cfg.AudioRatio = ensureExplicitFloat(cfg.AudioRatio)
+		cfg.AudioCompletionRatio = ensureExplicitFloat(cfg.AudioCompletionRatio)
+	}
+	if err := validateModelPricingNumbers(cfg); err != nil {
+		return ModelPricingConfig{}, err
+	}
+	if err := ValidateCompleteModelPricingConfig(cfg); err != nil {
+		return ModelPricingConfig{}, err
+	}
+	return cfg, nil
+}
+
+// ValidateCompleteModelPricingConfig rejects sparse/incomplete mode configs.
+// Local zero is valid; nil (missing) is not for required fields.
+func ValidateCompleteModelPricingConfig(cfg ModelPricingConfig) error {
+	cfg = normalizeModelPricingConfig(cfg)
+	if cfg.SchemaVersion != 0 && cfg.SchemaVersion != ModelPricingConfigSchemaV1 {
+		return fmt.Errorf("unsupported model pricing schema version: %d", cfg.SchemaVersion)
+	}
+	if !isSupportedModelPricingMode(cfg.Mode) {
+		return fmt.Errorf("unsupported model pricing mode: %s", cfg.Mode)
+	}
+	if err := validateModelPricingNumbers(cfg); err != nil {
+		return err
+	}
+	switch cfg.Mode {
+	case ModelPricingModePerRequest:
+		if cfg.Price == nil {
+			return fmt.Errorf("per-request complete pricing requires price")
+		}
+		if cfg.Ratio != nil || cfg.CompletionRatio != nil || cfg.CacheRatio != nil ||
+			cfg.CreateCacheRatio != nil || cfg.CreateCache5mRatio != nil || cfg.CreateCache1hRatio != nil ||
+			cfg.ImageRatio != nil || cfg.AudioRatio != nil || cfg.AudioCompletionRatio != nil ||
+			strings.TrimSpace(cfg.BillingExpr) != "" {
+			return fmt.Errorf("per-request complete pricing only allows price")
+		}
+	case ModelPricingModeTieredExpr:
+		if strings.TrimSpace(cfg.BillingExpr) == "" {
+			return fmt.Errorf("tiered_expr complete pricing requires billing_expr")
+		}
+		if cfg.Price != nil {
+			return fmt.Errorf("tiered_expr complete pricing does not allow price")
+		}
+	case ModelPricingModePerToken:
+		required := map[string]*float64{
+			"ratio":                   cfg.Ratio,
+			"completion_ratio":        cfg.CompletionRatio,
+			"cache_ratio":             cfg.CacheRatio,
+			"create_cache_5m_ratio":   cfg.CreateCache5mRatio,
+			"create_cache_1h_ratio":   cfg.CreateCache1hRatio,
+			"image_ratio":             cfg.ImageRatio,
+			"audio_ratio":             cfg.AudioRatio,
+			"audio_completion_ratio":  cfg.AudioCompletionRatio,
+		}
+		for field, value := range required {
+			if value == nil {
+				return fmt.Errorf("per-token complete pricing requires %s (use explicit 0)", field)
+			}
+		}
+		if cfg.Price != nil {
+			return fmt.Errorf("per-token complete pricing does not allow price")
+		}
+		if strings.TrimSpace(cfg.BillingExpr) != "" {
+			return fmt.Errorf("per-token complete pricing does not allow billing_expr")
+		}
+	}
+	return nil
+}
+
+// IsCompleteModelPricingConfig reports whether cfg already satisfies the complete schema.
+func IsCompleteModelPricingConfig(cfg ModelPricingConfig) bool {
+	return ValidateCompleteModelPricingConfig(cfg) == nil
 }
 
 func ModelPricingConfigsEqual(left ModelPricingConfig, right ModelPricingConfig) bool {
 	left = normalizeModelPricingConfig(left)
 	right = normalizeModelPricingConfig(right)
-	return left.Mode == right.Mode &&
+	return left.SchemaVersion == right.SchemaVersion &&
+		left.Mode == right.Mode &&
 		equalModelPricingFloat(left.Price, right.Price) &&
 		equalModelPricingFloat(left.Ratio, right.Ratio) &&
 		equalModelPricingFloat(left.CompletionRatio, right.CompletionRatio) &&
 		equalModelPricingFloat(left.CacheRatio, right.CacheRatio) &&
 		equalModelPricingFloat(left.CreateCacheRatio, right.CreateCacheRatio) &&
+		equalModelPricingFloat(left.CreateCache5mRatio, right.CreateCache5mRatio) &&
+		equalModelPricingFloat(left.CreateCache1hRatio, right.CreateCache1hRatio) &&
 		equalModelPricingFloat(left.ImageRatio, right.ImageRatio) &&
 		equalModelPricingFloat(left.AudioRatio, right.AudioRatio) &&
 		equalModelPricingFloat(left.AudioCompletionRatio, right.AudioCompletionRatio) &&
@@ -136,16 +292,30 @@ func equalModelPricingFloat(left *float64, right *float64) bool {
 	return *left == *right
 }
 
+func ensureExplicitFloat(value *float64) *float64 {
+	if value != nil {
+		return cloneFloatPointer(value)
+	}
+	return floatPtr(0)
+}
+
+func floatPtr(value float64) *float64 {
+	v := value
+	return &v
+}
+
 func validateModelPricingNumbers(cfg ModelPricingConfig) error {
 	fields := map[string]*float64{
-		"price":                  cfg.Price,
-		"ratio":                  cfg.Ratio,
-		"completion_ratio":       cfg.CompletionRatio,
-		"cache_ratio":            cfg.CacheRatio,
-		"create_cache_ratio":     cfg.CreateCacheRatio,
-		"image_ratio":            cfg.ImageRatio,
-		"audio_ratio":            cfg.AudioRatio,
-		"audio_completion_ratio": cfg.AudioCompletionRatio,
+		"price":                   cfg.Price,
+		"ratio":                   cfg.Ratio,
+		"completion_ratio":        cfg.CompletionRatio,
+		"cache_ratio":             cfg.CacheRatio,
+		"create_cache_ratio":      cfg.CreateCacheRatio,
+		"create_cache_5m_ratio":   cfg.CreateCache5mRatio,
+		"create_cache_1h_ratio":   cfg.CreateCache1hRatio,
+		"image_ratio":             cfg.ImageRatio,
+		"audio_ratio":             cfg.AudioRatio,
+		"audio_completion_ratio":  cfg.AudioCompletionRatio,
 	}
 	for field, value := range fields {
 		if value == nil {
@@ -166,7 +336,7 @@ func (cfg ModelPricingConfig) metadataValues() (ratio_setting.ModelMetadataPrici
 		ModelRatio:           cfg.Ratio,
 		CompletionRatio:      cfg.CompletionRatio,
 		CacheRatio:           cfg.CacheRatio,
-		CreateCacheRatio:     cfg.CreateCacheRatio,
+		CreateCacheRatio:     firstNonNilFloat(cfg.CreateCacheRatio, cfg.CreateCache5mRatio),
 		ImageRatio:           cfg.ImageRatio,
 		AudioRatio:           cfg.AudioRatio,
 		AudioCompletionRatio: cfg.AudioCompletionRatio,
@@ -274,23 +444,35 @@ func MigrateModelPricingOverridesFromLegacy() error {
 }
 
 func ModelPricingConfigFromOfficialPrice(row OfficialModelPrice) ModelPricingConfig {
-	ratio := row.ModelRatio
-	completionRatio := row.CompletionRatio
-	return ModelPricingConfig{
-		Mode:             ModelPricingModePerToken,
-		Ratio:            &ratio,
-		CompletionRatio:  &completionRatio,
-		CacheRatio:       cloneFloatPointer(row.CacheRatio),
-		CreateCacheRatio: cloneFloatPointer(row.CreateCacheRatio),
+	cfg := ModelPricingConfig{
+		SchemaVersion:        ModelPricingConfigSchemaV1,
+		Mode:                 ModelPricingModePerToken,
+		Ratio:                floatPtr(row.ModelRatio),
+		CompletionRatio:      floatPtr(row.CompletionRatio),
+		CacheRatio:           ensureExplicitFloat(row.CacheRatio),
+		CreateCache5mRatio:   firstNonNilFloat(row.CreateCache5mRatio, row.CreateCacheRatio),
+		CreateCache1hRatio:   ensureExplicitFloat(row.CreateCache1hRatio),
+		ImageRatio:           floatPtr(0),
+		AudioRatio:           floatPtr(0),
+		AudioCompletionRatio: floatPtr(0),
 	}
+	cfg.CreateCache5mRatio = ensureExplicitFloat(cfg.CreateCache5mRatio)
+	cfg.CreateCacheRatio = cloneFloatPointer(cfg.CreateCache5mRatio)
+	return cfg
 }
 
 func MergeModelPricingConfig(base ModelPricingConfig, patch ModelPricingConfig) ModelPricingConfig {
 	if patch.Mode == ModelPricingModePerRequest {
-		return patch
+		return ModelPricingConfig{
+			Mode:  ModelPricingModePerRequest,
+			Price: cloneFloatPointer(patch.Price),
+		}
 	}
 	if patch.Mode != "" && patch.Mode != base.Mode {
 		base = ModelPricingConfig{Mode: patch.Mode}
+	}
+	if patch.SchemaVersion != 0 {
+		base.SchemaVersion = patch.SchemaVersion
 	}
 	if patch.Price != nil {
 		base.Price = cloneFloatPointer(patch.Price)
@@ -306,6 +488,12 @@ func MergeModelPricingConfig(base ModelPricingConfig, patch ModelPricingConfig) 
 	}
 	if patch.CreateCacheRatio != nil {
 		base.CreateCacheRatio = cloneFloatPointer(patch.CreateCacheRatio)
+	}
+	if patch.CreateCache5mRatio != nil {
+		base.CreateCache5mRatio = cloneFloatPointer(patch.CreateCache5mRatio)
+	}
+	if patch.CreateCache1hRatio != nil {
+		base.CreateCache1hRatio = cloneFloatPointer(patch.CreateCache1hRatio)
 	}
 	if patch.ImageRatio != nil {
 		base.ImageRatio = cloneFloatPointer(patch.ImageRatio)
@@ -330,6 +518,8 @@ func pricingConfigMatchesDefinedFields(expected ModelPricingConfig, actual Model
 		equalOptionalFloat(expected.CompletionRatio, actual.CompletionRatio) &&
 		equalOptionalFloat(expected.CacheRatio, actual.CacheRatio) &&
 		equalOptionalFloat(expected.CreateCacheRatio, actual.CreateCacheRatio) &&
+		equalOptionalFloat(expected.CreateCache5mRatio, actual.CreateCache5mRatio) &&
+		equalOptionalFloat(expected.CreateCache1hRatio, actual.CreateCache1hRatio) &&
 		equalOptionalFloat(expected.ImageRatio, actual.ImageRatio) &&
 		equalOptionalFloat(expected.AudioRatio, actual.AudioRatio) &&
 		equalOptionalFloat(expected.AudioCompletionRatio, actual.AudioCompletionRatio)
@@ -345,6 +535,15 @@ func cloneFloatPointer(value *float64) *float64 {
 	}
 	copy := *value
 	return &copy
+}
+
+func firstNonNilFloat(values ...*float64) *float64 {
+	for _, value := range values {
+		if value != nil {
+			return cloneFloatPointer(value)
+		}
+	}
+	return nil
 }
 
 type legacyModelPricingOptions struct {

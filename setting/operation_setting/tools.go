@@ -144,6 +144,16 @@ func GetToolPrice(toolName string) float64 {
 	return GetToolPriceForModel(toolName, "")
 }
 
+// GetToolPriceSettingPricesCopy returns a copy of the admin-configured tool price map.
+// Used by billing-modifier migration inventory; runtime lookup still uses the index.
+func GetToolPriceSettingPricesCopy() map[string]float64 {
+	out := make(map[string]float64, len(toolPriceSetting.Prices))
+	for k, v := range toolPriceSetting.Prices {
+		out[k] = v
+	}
+	return out
+}
+
 // ---------------------------------------------------------------------------
 // GPT Image 1 per-call pricing (special: depends on quality + size)
 // ---------------------------------------------------------------------------

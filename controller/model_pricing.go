@@ -8,7 +8,10 @@ import (
 )
 
 func ListModelPricing(c *gin.Context) {
-	opts := service.PricingResolveOptions{IncludeOrphans: true}
+	opts := service.PricingResolveOptions{IncludeOrphans: false}
+	if v := c.Query("include_orphans"); v == "1" || v == "true" {
+		opts.IncludeOrphans = true
+	}
 	if v := c.Query("include_retired"); v == "1" || v == "true" {
 		opts.IncludeRetired = true
 	}

@@ -51,11 +51,21 @@ func lockModelRegistryAuthorityTx(tx *gorm.DB, op string) error {
 // family ID using the active catalog alias generation. Local-only names resolve
 // to themselves (self-canonical).
 func ResolveCanonicalModelID(name string) (string, error) {
+	return ResolveCanonicalModelIDTx(DB, name)
+}
+
+// ResolveCanonicalModelIDTx is the transaction-safe form used by local price
+// writers that already hold a primary-DB transaction (SQLite would deadlock if
+// we opened a second connection via the global DB handle).
+func ResolveCanonicalModelIDTx(tx *gorm.DB, name string) (string, error) {
+	if tx == nil {
+		return "", fmt.Errorf("transaction is required")
+	}
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return "", fmt.Errorf("model name is required")
 	}
-	snapshotID, err := GetActiveOfficialPricingSnapshotID()
+	snapshotID, err := getActiveOfficialPricingSnapshotIDTx(tx)
 	if err != nil {
 		return "", err
 	}
@@ -63,7 +73,7 @@ func ResolveCanonicalModelID(name string) (string, error) {
 		return name, nil
 	}
 	var alias CatalogModelAlias
-	err = DB.Where(
+	err = tx.Where(
 		"snapshot_id = ? AND normalized_expression = ? AND match_kind = ?",
 		snapshotID, strings.ToLower(name), CatalogAliasMatchExact,
 	).First(&alias).Error

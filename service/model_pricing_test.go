@@ -63,8 +63,14 @@ func TestSaveModelPricingBatchReplacesManualSnapshotAndRestoreResolvesAuthority(
 	require.NotNil(t, views[0].ManualConfig)
 	require.NotNil(t, views[0].ManualConfig.Ratio)
 	assert.Equal(t, 7.0, *views[0].ManualConfig.Ratio)
-	assert.Nil(t, views[0].ManualConfig.CompletionRatio)
-	assert.Nil(t, views[0].ManualConfig.CacheRatio)
+	// E1 complete edit merges from current effective then materializes all
+	// runtime-required fields (zeros explicit). Prior completion/cache survive.
+	require.NotNil(t, views[0].ManualConfig.CompletionRatio)
+	assert.Equal(t, 8.0, *views[0].ManualConfig.CompletionRatio)
+	require.NotNil(t, views[0].ManualConfig.CacheRatio)
+	assert.Equal(t, 0.5, *views[0].ManualConfig.CacheRatio)
+	require.NotNil(t, views[0].ManualConfig.CreateCache5mRatio)
+	require.NotNil(t, views[0].ManualConfig.CreateCache1hRatio)
 
 	_, err = SaveModelPricingBatch(context.Background(), ModelPricingBatchRequest{Restore: []string{"gpt-manual-snapshot"}})
 	require.NoError(t, err)
@@ -117,7 +123,7 @@ func TestSaveModelPricingBatchRestoreWithoutOfficialReturnsFallbackOrUnconfigure
 	}})
 	require.NoError(t, err)
 
-	views, err := ListModelPricing(context.Background())
+	views, err := ListModelPricingWithOptions(context.Background(), PricingResolveOptions{IncludeOrphans: true})
 	require.NoError(t, err)
 	require.Len(t, views, 1)
 	assert.Equal(t, "fallback-after-restore", views[0].ModelName)
@@ -189,7 +195,7 @@ func TestResetFallbackModelPricingPreservesManualOverride(t *testing.T) {
 	ratio, found, _ := ratio_setting.GetModelRatio("gpt-reset-manual")
 	require.True(t, found)
 	assert.Equal(t, 6.0, ratio)
-	views, err := ListModelPricing(context.Background())
+	views, err := ListModelPricingWithOptions(context.Background(), PricingResolveOptions{IncludeOrphans: true})
 	require.NoError(t, err)
 	var manualView *ModelPricingView
 	for i := range views {
@@ -295,7 +301,7 @@ func TestResetFallbackModelPricingResetsCompletedLegacyFallbackWithoutPersisting
 	require.True(t, found)
 	assert.Equal(t, 6.0, manualRatio)
 
-	views, err := ListModelPricing(context.Background())
+	views, err := ListModelPricingWithOptions(context.Background(), PricingResolveOptions{IncludeOrphans: true})
 	require.NoError(t, err)
 	viewsByName := make(map[string]ModelPricingView, len(views))
 	for _, view := range views {
@@ -502,7 +508,7 @@ func TestListModelPricingAliasesMatchRuntimeAuthorityAndEffectiveConfig(t *testi
 			setupOfficialMetadataServiceTestDB(t)
 			tc.setup(t)
 
-			views, err := ListModelPricing(context.Background())
+			views, err := ListModelPricingWithOptions(context.Background(), PricingResolveOptions{IncludeOrphans: true})
 			require.NoError(t, err)
 			var view *ModelPricingView
 			for i := range views {
@@ -547,6 +553,8 @@ func TestSaveModelPricingBatchReportsCommittedOverrideWhenRuntimeRefreshFails(t 
 		AudioRatio:           pricingFloat(4),
 		AudioCompletionRatio: pricingFloat(8),
 	}
+	expectedComplete, err := model.NormalizeCompleteModelPricingConfig(committedConfig)
+	require.NoError(t, err)
 
 	result, err := SaveModelPricingBatch(context.Background(), ModelPricingBatchRequest{Upserts: []ModelPricingMutation{{
 		ModelName: "valid-pricing-despite-refresh-failure",
@@ -567,7 +575,7 @@ func TestSaveModelPricingBatchReportsCommittedOverrideWhenRuntimeRefreshFails(t 
 	savedConfig, valid, err := model.ParseModelPricingConfig(committed.PricingConfig)
 	require.NoError(t, err)
 	require.True(t, valid)
-	assert.Equal(t, committedConfig, savedConfig)
+	assert.True(t, model.ModelPricingConfigsEqual(expectedComplete, savedConfig))
 }
 
 func TestModelPricingConflictAcknowledgementFlow(t *testing.T) {

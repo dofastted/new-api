@@ -171,21 +171,7 @@ func GetActiveOfficialPricingRows() ([]OfficialModelPrice, error) {
 
 // GetActiveOfficialPricingSnapshotID returns the snapshot id of current active rows.
 func GetActiveOfficialPricingSnapshotID() (string, error) {
-	if state, err := GetPricingRuntimeState(); err == nil && state != nil {
-		if id := strings.TrimSpace(state.ActiveOfficialSnapshotID); id != "" {
-			return id, nil
-		}
-	}
-	var snapshotID string
-	err := DB.Model(&OfficialModelPrice{}).
-		Select("snapshot_id").
-		Where("active = ?", true).
-		Limit(1).
-		Scan(&snapshotID).Error
-	if err != nil {
-		return "", err
-	}
-	return snapshotID, nil
+	return getActiveOfficialPricingSnapshotIDTx(DB)
 }
 
 // GetLatestOfficialPricingSnapshotByStatus returns the newest snapshot with the given status.
