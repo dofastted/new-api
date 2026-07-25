@@ -600,6 +600,51 @@ func SetCatalogSourceEnabled(provider string, enabled bool, expectedVersion int6
 	})
 }
 
+// UpsertCatalogSyncRun inserts or updates a run row by run_id.
+func UpsertCatalogSyncRun(run *CatalogSyncRun) error {
+	if run == nil || strings.TrimSpace(run.RunID) == "" {
+		return fmt.Errorf("catalog sync run_id is required")
+	}
+	now := common.GetTimestamp()
+	if run.CreatedAt == 0 {
+		run.CreatedAt = now
+	}
+	run.UpdatedAt = now
+	if run.Status == "" {
+		run.Status = CatalogSyncRunStatusPending
+	}
+	return DB.Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "run_id"}},
+		DoUpdates: clause.Assignments(map[string]any{
+			"request_hash": run.RequestHash,
+			"mode":         run.Mode,
+			"trigger":      run.Trigger,
+			"requested_by": run.RequestedBy,
+			"status":       run.Status,
+			"updated_at":   run.UpdatedAt,
+		}),
+	}).Create(run).Error
+}
+
+// UpdateCatalogSyncRunStatus updates lifecycle fields for a run_id.
+func UpdateCatalogSyncRunStatus(runID string, status string, fields map[string]any) error {
+	runID = strings.TrimSpace(runID)
+	if runID == "" {
+		return fmt.Errorf("run_id is required")
+	}
+	if fields == nil {
+		fields = map[string]any{}
+	}
+	fields["status"] = status
+	fields["updated_at"] = common.GetTimestamp()
+	if status == CatalogSyncRunStatusSucceeded || status == CatalogSyncRunStatusFailed {
+		if _, ok := fields["completed_at"]; !ok {
+			fields["completed_at"] = common.GetTimestamp()
+		}
+	}
+	return DB.Model(&CatalogSyncRun{}).Where("run_id = ?", runID).Updates(fields).Error
+}
+
 func backfillLocalPricingProvenanceTx(tx *gorm.DB) error {
 	var overrides []ModelPricingOverride
 	if err := tx.Find(&overrides).Error; err != nil {

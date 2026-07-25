@@ -36,9 +36,10 @@ func CreateLogCleanupSystemTask(c *gin.Context) {
 
 func CreateOfficialPricingSyncSystemTask(c *gin.Context) {
 	setCatalogDeprecationHeaders(c)
-	task, _, err := service.EnqueueSystemTask(model.SystemTaskTypeOfficialPricingSync, officialPricingSyncTaskPayload{
-		Mode:    service.CatalogSyncModeFull,
-		Trigger: "legacy_system_task_official_pricing_sync",
+	enqueue, err := service.EnqueueCatalogSync(service.CatalogSyncRequest{
+		Mode:        service.CatalogSyncModeFull,
+		Trigger:     "legacy_system_task_official_pricing_sync",
+		RequestedBy: catalogRequestedBy(c),
 	})
 	if err != nil {
 		common.ApiError(c, err)
@@ -48,7 +49,7 @@ func CreateOfficialPricingSyncSystemTask(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    task.ToResponse(),
+		"data":    enqueue.Task.ToResponse(),
 	})
 }
 

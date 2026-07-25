@@ -8,35 +8,28 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// SyncUpstreamModels syncs model metadata from official provider pricing sources.
-// Compatibility proxy for the catalog SyncService full mode.
+// SyncUpstreamModels enqueues catalog full sync (legacy compatibility proxy).
+// Direct write execution is removed; only catalog_sync may write.
 func SyncUpstreamModels(c *gin.Context) {
 	setCatalogDeprecationHeaders(c)
-	result, err := service.RunCatalogSync(c.Request.Context(), service.CatalogSyncRequest{
+	enqueue, err := service.EnqueueCatalogSync(service.CatalogSyncRequest{
 		Mode:        service.CatalogSyncModeFull,
 		Trigger:     "legacy_models_sync_upstream",
 		RequestedBy: catalogRequestedBy(c),
 	})
 	if err != nil {
-		// Compatibility: offline / total source failure still reconciles active snapshot metadata.
-		fallback, fallbackErr := service.RunCatalogSync(c.Request.Context(), service.CatalogSyncRequest{
-			Mode:        service.CatalogSyncModeMetadataOnly,
-			Trigger:     "legacy_models_sync_upstream_fallback",
-			RequestedBy: catalogRequestedBy(c),
-		})
-		if fallbackErr == nil && fallback != nil && fallback.MetadataSync != nil {
-			c.JSON(http.StatusOK, gin.H{"success": true, "data": fallback.MetadataSync})
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{"success": false, "message": err.Error(), "data": result})
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": err.Error()})
 		return
 	}
-	// Preserve historical response shape expected by the models wizard.
-	if result != nil && result.MetadataSync != nil {
-		c.JSON(http.StatusOK, gin.H{"success": true, "data": result.MetadataSync})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"success": true, "data": result})
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"data": gin.H{
+			"task":    enqueue.Task.ToResponse(),
+			"run":     enqueue.Run,
+			"created": enqueue.Created,
+			"resumed": enqueue.Resumed,
+		},
+	})
 }
 
 // SyncUpstreamPreview exposes the official-source model set to the existing

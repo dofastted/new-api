@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
@@ -21,6 +20,7 @@ type catalogSyncHTTPRequest struct {
 	DryRun    bool   `json:"dry_run"`
 	Calibrate bool   `json:"calibrate"`
 	Async     *bool  `json:"async"`
+	RunID     string `json:"run_id"`
 }
 
 func setCatalogDeprecationHeaders(c *gin.Context) {
@@ -36,8 +36,9 @@ func catalogRequestedBy(c *gin.Context) string {
 	return "unknown"
 }
 
-// CreateCatalogSync enqueues or runs the unified catalog sync.
-// Canonical write entry for official pricing + model registry reconcile.
+// CreateCatalogSync enqueues the unified catalog sync write path.
+// Preview/dry-run remains synchronous and read-only. Non-preview writes always
+// enqueue catalog_sync and never run async=false direct writes.
 func CreateCatalogSync(c *gin.Context) {
 	var req catalogSyncHTTPRequest
 	if c.Request.ContentLength > 0 {
@@ -55,6 +56,9 @@ func CreateCatalogSync(c *gin.Context) {
 	if c.Query("calibrate") == "1" || c.Query("calibrate") == "true" {
 		req.Calibrate = true
 	}
+	if runID := strings.TrimSpace(c.Query("run_id")); runID != "" && req.RunID == "" {
+		req.RunID = runID
+	}
 
 	mode := req.Mode
 	if req.DryRun {
@@ -70,6 +74,7 @@ func CreateCatalogSync(c *gin.Context) {
 			Mode:        service.CatalogSyncModeDryRun,
 			Trigger:     "api_catalog_sync",
 			RequestedBy: catalogRequestedBy(c),
+			RunID:       req.RunID,
 		})
 		if err != nil {
 			c.JSON(http.StatusOK, gin.H{"success": false, "message": err.Error(), "data": result})
@@ -79,40 +84,29 @@ func CreateCatalogSync(c *gin.Context) {
 		return
 	}
 
-	async := true
-	if req.Async != nil {
-		async = *req.Async
-	}
-
-	payload := officialPricingSyncTaskPayload{
-		Calibrate: req.Calibrate,
-		Mode:      mode,
-		Trigger:   "api_catalog_sync",
-	}
-	if async {
-		task, _, err := service.EnqueueSystemTask(model.SystemTaskTypeOfficialPricingSync, payload)
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
-		common.ApiSuccess(c, gin.H{
-			"task": task.ToResponse(),
-			"mode": mode,
-		})
+	if req.Async != nil && !*req.Async {
+		common.ApiError(c, service.ErrCatalogSyncAsyncRequired)
 		return
 	}
 
-	result, err := service.RunCatalogSync(c.Request.Context(), service.CatalogSyncRequest{
+	enqueue, err := service.EnqueueCatalogSync(service.CatalogSyncRequest{
 		Mode:        mode,
 		Calibrate:   req.Calibrate,
-		Trigger:     "api_catalog_sync_sync",
+		Trigger:     "api_catalog_sync",
 		RequestedBy: catalogRequestedBy(c),
+		RunID:       req.RunID,
 	})
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{"success": false, "message": err.Error(), "data": result})
+		common.ApiError(c, err)
 		return
 	}
-	common.ApiSuccess(c, result)
+	common.ApiSuccess(c, gin.H{
+		"task":    enqueue.Task.ToResponse(),
+		"run":     enqueue.Run,
+		"mode":    mode,
+		"created": enqueue.Created,
+		"resumed": enqueue.Resumed,
+	})
 }
 
 // GetCatalogDiff runs a dry-run catalog sync and returns the candidate diff.

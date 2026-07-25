@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -12,12 +13,13 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 )
 
-// Compile-time contract checks: official pricing sync must be both a runnable
-// handler and a schedulable one. Missing NewPayload previously made the daily
-// job invisible to runSystemTaskScheduler.
+// Compile-time contract checks: catalog sync must be both a runnable handler
+// and a schedulable one. Legacy official_pricing_sync remains registered only
+// to deterministically drain pre-cutover active rows.
 var (
-	_ service.SystemTaskHandler          = officialPricingSyncHandler{}
-	_ service.ScheduledSystemTaskHandler = officialPricingSyncHandler{}
+	_ service.SystemTaskHandler          = catalogSyncHandler{}
+	_ service.ScheduledSystemTaskHandler = catalogSyncHandler{}
+	_ service.SystemTaskHandler          = legacyOfficialPricingSyncDrainHandler{}
 )
 
 // RegisterScheduledSystemTasks wires the periodic channel test, upstream model
@@ -28,7 +30,8 @@ var (
 func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(channelTestHandler{})
 	service.RegisterSystemTaskHandler(modelUpdateHandler{})
-	service.RegisterSystemTaskHandler(officialPricingSyncHandler{})
+	service.RegisterSystemTaskHandler(catalogSyncHandler{})
+	service.RegisterSystemTaskHandler(legacyOfficialPricingSyncDrainHandler{})
 	service.RegisterSystemTaskHandler(midjourneyPollHandler{})
 	service.RegisterSystemTaskHandler(asyncTaskPollHandler{})
 }
@@ -161,21 +164,17 @@ func (asyncTaskPollHandler) Run(ctx context.Context, task *model.SystemTask, run
 	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, summary, nil)
 }
 
-type officialPricingSyncTaskPayload struct {
-	Calibrate bool   `json:"calibrate"`
-	Mode      string `json:"mode,omitempty"`
-	Trigger   string `json:"trigger,omitempty"`
-}
+type catalogSyncTaskPayload = service.CatalogSyncTaskPayload
 
-type officialPricingSyncHandler struct{}
+type catalogSyncHandler struct{}
 
-func (officialPricingSyncHandler) Type() string { return model.SystemTaskTypeOfficialPricingSync }
+func (catalogSyncHandler) Type() string { return model.SystemTaskTypeCatalogSync }
 
-func (officialPricingSyncHandler) Enabled() bool {
+func (catalogSyncHandler) Enabled() bool {
 	return common.GetEnvOrDefaultBool("OFFICIAL_PRICING_SYNC_TASK_ENABLED", true)
 }
 
-func (officialPricingSyncHandler) Interval() time.Duration {
+func (catalogSyncHandler) Interval() time.Duration {
 	intervalMinutes := common.GetEnvOrDefault("OFFICIAL_PRICING_SYNC_TASK_INTERVAL_MINUTES", 24*60)
 	if intervalMinutes < 1 {
 		intervalMinutes = 24 * 60
@@ -183,15 +182,17 @@ func (officialPricingSyncHandler) Interval() time.Duration {
 	return time.Duration(intervalMinutes) * time.Minute
 }
 
-func (officialPricingSyncHandler) NewPayload() any {
-	return officialPricingSyncTaskPayload{
-		Mode:    service.CatalogSyncModeFull,
-		Trigger: "scheduled",
+func (catalogSyncHandler) NewPayload() any {
+	return service.CatalogSyncTaskPayload{
+		Mode:        service.CatalogSyncModeFull,
+		Trigger:     "scheduled",
+		RequestedBy: "system",
+		RequestHash: service.CatalogSyncRequestHash(service.CatalogSyncModeFull, false),
 	}
 }
 
-func (officialPricingSyncHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
-	payload := officialPricingSyncTaskPayload{}
+func (catalogSyncHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	payload := service.CatalogSyncTaskPayload{}
 	if err := task.DecodePayload(&payload); err != nil {
 		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
 		return
@@ -200,36 +201,65 @@ func (officialPricingSyncHandler) Run(ctx context.Context, task *model.SystemTas
 	if mode == "" {
 		mode = service.CatalogSyncModeFull
 	}
-	trigger := payload.Trigger
-	if trigger == "" {
-		trigger = "system_task"
+	// Scheduled rows may omit run_id; generate a durable one for this execution.
+	if strings.TrimSpace(payload.RunID) == "" {
+		payload.RunID = model.NewCatalogRunID()
 	}
+	if strings.TrimSpace(payload.RequestHash) == "" {
+		payload.RequestHash = service.CatalogSyncRequestHash(mode, payload.Calibrate)
+	}
+	if strings.TrimSpace(payload.Trigger) == "" {
+		payload.Trigger = "system_task"
+	}
+	if strings.TrimSpace(payload.RequestedBy) == "" {
+		payload.RequestedBy = "system"
+	}
+	_ = model.UpsertCatalogSyncRun(&model.CatalogSyncRun{
+		RunID:       payload.RunID,
+		RequestHash: payload.RequestHash,
+		Mode:        mode,
+		Trigger:     payload.Trigger,
+		RequestedBy: payload.RequestedBy,
+		Status:      model.CatalogSyncRunStatusFetching,
+	})
 
-	if service.CatalogSyncV2Enabled() {
-		result, err := service.RunCatalogSync(ctx, service.CatalogSyncRequest{
-			Mode:      mode,
-			Calibrate: payload.Calibrate,
-			Trigger:   trigger,
-			RunID:     task.TaskID,
-		})
-		if err != nil {
-			finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, result, err)
-			return
-		}
-		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, result, nil)
-		return
-	}
-
-	// Legacy orchestrator path (flag off). Only one write path is active.
-	result, err := service.SyncOfficialPricing(ctx)
-	if err == nil && payload.Calibrate {
-		err = service.ResetFallbackModelPricing()
-	}
+	result, err := service.RunCatalogSync(ctx, service.CatalogSyncRequest{
+		Mode:        mode,
+		Calibrate:   payload.Calibrate,
+		Trigger:     payload.Trigger,
+		RequestedBy: payload.RequestedBy,
+		RunID:       payload.RunID,
+	})
 	if err != nil {
+		_ = model.UpdateCatalogSyncRunStatus(payload.RunID, model.CatalogSyncRunStatusFailed, map[string]any{
+			"error_details": err.Error(),
+		})
 		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, result, err)
 		return
 	}
+	fields := map[string]any{}
+	if result != nil {
+		fields["committed_snapshot_id"] = result.SnapshotID
+		fields["previous_snapshot_id"] = result.PreviousSnapshotID
+		fields["committed_pricing_revision"] = result.RuntimeRevision
+		fields["entries_count"] = result.EntriesCount
+	}
+	_ = model.UpdateCatalogSyncRunStatus(payload.RunID, model.CatalogSyncRunStatusSucceeded, fields)
 	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, result, nil)
+}
+
+// legacyOfficialPricingSyncDrainHandler keeps the legacy type readable and
+// deterministically fails any still-active pre-cutover rows.
+type legacyOfficialPricingSyncDrainHandler struct{}
+
+func (legacyOfficialPricingSyncDrainHandler) Type() string {
+	return model.SystemTaskTypeOfficialPricingSync
+}
+
+func (legacyOfficialPricingSyncDrainHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	_ = ctx
+	err := fmt.Errorf("legacy official_pricing_sync is retired; use catalog_sync")
+	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
 }
 
 func finishSystemTaskHandler(task *model.SystemTask, runnerID string, status model.SystemTaskStatus, result any, runErr error) {

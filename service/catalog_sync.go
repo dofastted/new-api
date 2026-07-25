@@ -425,7 +425,10 @@ func GetCatalogSyncStatus(ctx context.Context) (*CatalogSyncStatus, error) {
 	if snap, err := model.GetLatestOfficialPricingSnapshotByStatus(model.OfficialPricingSnapshotStatusFailed); err == nil {
 		status.LatestFailed = snap
 	}
-	if task, err := model.GetLatestSystemTask(model.SystemTaskTypeOfficialPricingSync); err == nil && task != nil {
+	if task, err := model.GetLatestSystemTask(model.SystemTaskTypeCatalogSync); err == nil && task != nil {
+		status.LatestTask = task.ToResponse()
+	} else if task, err := model.GetLatestSystemTask(model.SystemTaskTypeOfficialPricingSync); err == nil && task != nil {
+		// History-only fallback for pre-cutover rows.
 		status.LatestTask = task.ToResponse()
 	}
 	if rev, err := model.GetPricingRuntimeRevision(); err == nil {

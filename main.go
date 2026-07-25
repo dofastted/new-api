@@ -139,9 +139,18 @@ func main() {
 	// switch are enforced inside the runner and each handler's Enabled().
 	controller.RegisterScheduledSystemTasks()
 	service.StartSystemTaskRunner()
-	if common.IsMasterNode && common.GetEnvOrDefaultBool("OFFICIAL_PRICING_SYNC_TASK_ENABLED", true) {
-		if _, _, err := service.EnqueueSystemTask(model.SystemTaskTypeOfficialPricingSync, nil); err != nil {
-			common.SysError("failed to enqueue startup official pricing sync: " + err.Error())
+	if common.IsMasterNode {
+		if err := service.DrainLegacyOfficialPricingSyncTasks(); err != nil {
+			common.SysError("failed to drain legacy official pricing sync tasks: " + err.Error())
+		}
+		if common.GetEnvOrDefaultBool("OFFICIAL_PRICING_SYNC_TASK_ENABLED", true) {
+			if _, err := service.EnqueueCatalogSync(service.CatalogSyncRequest{
+				Mode:        service.CatalogSyncModeFull,
+				Trigger:     "startup",
+				RequestedBy: "system",
+			}); err != nil {
+				common.SysError("failed to enqueue startup catalog sync: " + err.Error())
+			}
 		}
 	}
 

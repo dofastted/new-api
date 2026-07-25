@@ -1,0 +1,166 @@
+package service
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+)
+
+func setupCatalogSyncRunTestDB(t *testing.T) {
+	t.Helper()
+	dsn := fmt.Sprintf("file:catalog_sync_run_%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(4)
+
+	oldDB := model.DB
+	oldLogDB := model.LOG_DB
+	model.DB = db
+	model.LOG_DB = db
+	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	t.Cleanup(func() {
+		model.DB = oldDB
+		model.LOG_DB = oldLogDB
+		_ = sqlDB.Close()
+	})
+
+	require.NoError(t, db.AutoMigrate(
+		&model.Option{},
+		&model.SystemTask{},
+		&model.SystemTaskLock{},
+		&model.OfficialPricingSnapshot{},
+		&model.OfficialModelPrice{},
+		&model.ModelPricingOverride{},
+	))
+	require.NoError(t, model.EnsureCatalogFoundation())
+}
+
+func TestCatalogSyncRequestHashDiffersByModeAndCalibrate(t *testing.T) {
+	full := CatalogSyncRequestHash(CatalogSyncModeFull, false)
+	calibrate := CatalogSyncRequestHash(CatalogSyncModeFull, true)
+	assert.NotEqual(t, full, calibrate)
+	assert.Equal(t, full, CatalogSyncRequestHash("", false))
+}
+
+func TestNormalizeCatalogWriteModeRejectsDeprecated(t *testing.T) {
+	mode, err := NormalizeCatalogWriteMode(CatalogSyncModeFull)
+	require.NoError(t, err)
+	assert.Equal(t, CatalogSyncModeFull, mode)
+
+	_, err = NormalizeCatalogWriteMode(CatalogSyncModeMetadataOnly)
+	require.ErrorIs(t, err, ErrCatalogSyncInvalidMode)
+	_, err = NormalizeCatalogWriteMode(CatalogSyncModePricingOnly)
+	require.ErrorIs(t, err, ErrCatalogSyncInvalidMode)
+	_, err = NormalizeCatalogWriteMode(CatalogSyncModeDryRun)
+	require.ErrorIs(t, err, ErrCatalogSyncInvalidMode)
+}
+
+func TestEnqueueCatalogSync_IdempotentResumeAndMismatch(t *testing.T) {
+	setupCatalogSyncRunTestDB(t)
+
+	first, err := EnqueueCatalogSync(CatalogSyncRequest{
+		Mode:        CatalogSyncModeFull,
+		Trigger:     "test",
+		RequestedBy: "alice",
+		RunID:       "cr_idempotent_1",
+	})
+	require.NoError(t, err)
+	require.True(t, first.Created)
+	require.NotNil(t, first.Task)
+	require.NotNil(t, first.Run)
+	assert.Equal(t, model.SystemTaskTypeCatalogSync, first.Task.Type)
+	assert.Equal(t, "alice", first.Run.RequestedBy)
+	assert.Equal(t, CatalogSyncRequestHash(CatalogSyncModeFull, false), first.Run.RequestHash)
+
+	// Identical retry resumes.
+	second, err := EnqueueCatalogSync(CatalogSyncRequest{
+		Mode:        CatalogSyncModeFull,
+		Trigger:     "test-retry",
+		RequestedBy: "alice",
+		RunID:       "cr_idempotent_1",
+	})
+	require.NoError(t, err)
+	assert.True(t, second.Resumed)
+	assert.False(t, second.Created)
+	assert.Equal(t, first.Task.TaskID, second.Task.TaskID)
+
+	// Different request hash with same run_id is rejected.
+	_, err = EnqueueCatalogSync(CatalogSyncRequest{
+		Mode:        CatalogSyncModeFull,
+		Calibrate:   true,
+		Trigger:     "test",
+		RequestedBy: "alice",
+		RunID:       "cr_idempotent_1",
+	})
+	require.ErrorIs(t, err, ErrCatalogSyncRunRequestMismatch)
+}
+
+func TestEnqueueCatalogSync_CoalesceSameHashOnly(t *testing.T) {
+	setupCatalogSyncRunTestDB(t)
+
+	first, err := EnqueueCatalogSync(CatalogSyncRequest{
+		Mode:        CatalogSyncModeFull,
+		Trigger:     "a",
+		RequestedBy: "root",
+	})
+	require.NoError(t, err)
+	require.True(t, first.Created)
+
+	// Same hash coalesces to active task even with new run_id request.
+	same, err := EnqueueCatalogSync(CatalogSyncRequest{
+		Mode:        CatalogSyncModeFull,
+		Trigger:     "b",
+		RequestedBy: "root",
+		RunID:       "cr_other",
+	})
+	require.NoError(t, err)
+	assert.True(t, same.Resumed)
+	assert.Equal(t, first.Task.TaskID, same.Task.TaskID)
+
+	// Different hash is rejected while active.
+	_, err = EnqueueCatalogSync(CatalogSyncRequest{
+		Mode:        CatalogSyncModeFull,
+		Calibrate:   true,
+		Trigger:     "c",
+		RequestedBy: "root",
+		RunID:       "cr_calibrate",
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "different request hash")
+}
+
+func TestEnqueueCatalogSync_InvalidModeCreatesNoTask(t *testing.T) {
+	setupCatalogSyncRunTestDB(t)
+	_, err := EnqueueCatalogSync(CatalogSyncRequest{Mode: CatalogSyncModeMetadataOnly})
+	require.ErrorIs(t, err, ErrCatalogSyncInvalidMode)
+
+	var count int64
+	require.NoError(t, model.DB.Model(&model.SystemTask{}).Count(&count).Error)
+	assert.Equal(t, int64(0), count)
+}
+
+func TestDrainLegacyOfficialPricingSyncTasks(t *testing.T) {
+	setupCatalogSyncRunTestDB(t)
+	legacy, err := model.CreateSystemTask(model.SystemTaskTypeOfficialPricingSync, map[string]string{"mode": "full"}, nil)
+	require.NoError(t, err)
+	require.NoError(t, DrainLegacyOfficialPricingSyncTasks())
+
+	reloaded, err := model.GetSystemTaskByTaskID(legacy.TaskID)
+	require.NoError(t, err)
+	require.NotNil(t, reloaded)
+	assert.Equal(t, model.SystemTaskStatusFailed, reloaded.Status)
+	assert.Nil(t, reloaded.ActiveKey)
+
+	active, err := model.GetActiveSystemTask(model.SystemTaskTypeOfficialPricingSync)
+	require.NoError(t, err)
+	assert.Nil(t, active)
+}

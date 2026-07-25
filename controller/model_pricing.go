@@ -2,7 +2,6 @@ package controller
 
 import (
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
@@ -33,14 +32,15 @@ func SaveModelPricing(c *gin.Context) {
 
 func CalibrateModelPricing(c *gin.Context) {
 	setCatalogDeprecationHeaders(c)
-	task, _, err := service.EnqueueSystemTask(model.SystemTaskTypeOfficialPricingSync, officialPricingSyncTaskPayload{
-		Calibrate: true,
-		Mode:      service.CatalogSyncModeFull,
-		Trigger:   "legacy_model_pricing_calibrate",
+	enqueue, err := service.EnqueueCatalogSync(service.CatalogSyncRequest{
+		Mode:        service.CatalogSyncModeFull,
+		Calibrate:   true,
+		Trigger:     "legacy_model_pricing_calibrate",
+		RequestedBy: catalogRequestedBy(c),
 	})
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	common.ApiSuccess(c, task.ToResponse())
+	common.ApiSuccess(c, enqueue.Task.ToResponse())
 }

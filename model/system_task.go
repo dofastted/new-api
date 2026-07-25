@@ -21,7 +21,8 @@ const (
 	SystemTaskTypeModelUpdate         = "model_update"
 	SystemTaskTypeMidjourneyPoll      = "midjourney_poll"
 	SystemTaskTypeAsyncTaskPoll       = "async_task_poll"
-	SystemTaskTypeOfficialPricingSync = "official_pricing_sync"
+	SystemTaskTypeOfficialPricingSync = "official_pricing_sync" // legacy history only
+	SystemTaskTypeCatalogSync         = "catalog_sync"
 	SystemTaskTypeQuotaDataRebuild    = "quota_data_rebuild"
 )
 
@@ -405,6 +406,29 @@ func FinishSystemTask(taskID string, lockedBy string, status SystemTaskStatus, r
 		return ErrSystemTaskLockLost
 	}
 	return ReleaseSystemTaskLock(taskID, lockedBy)
+}
+
+// ForceFailSystemTask terminates a pending/running task without requiring the
+// lease holder. Used only for deterministic legacy-task drain during cutover.
+func ForceFailSystemTask(taskID string, errorMessage string) error {
+	now := common.GetTimestamp()
+	return DB.Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&SystemTask{}).
+			Where("task_id = ? AND status IN ?", taskID, activeSystemTaskStatuses()).
+			Updates(map[string]any{
+				"status":     SystemTaskStatusFailed,
+				"active_key": nil,
+				"error":      errorMessage,
+				"updated_at": now,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return nil
+		}
+		return tx.Where("task_id = ?", taskID).Delete(&SystemTaskLock{}).Error
+	})
 }
 
 func (task *SystemTask) DecodePayload(v any) error {

@@ -116,23 +116,27 @@ func (h *stubNonScheduledHandler) Type() string { return h.taskType }
 func (h *stubNonScheduledHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
 }
 
-// officialPricingSyncLikePayload mirrors controller.officialPricingSyncTaskPayload
-// for scheduler payload contract coverage without importing controller.
-type officialPricingSyncLikePayload struct {
-	Calibrate bool   `json:"calibrate"`
-	Mode      string `json:"mode,omitempty"`
-	Trigger   string `json:"trigger,omitempty"`
+// catalogSyncLikePayload mirrors service.CatalogSyncTaskPayload fields used by
+// the scheduler contract tests without requiring full run_id generation.
+type catalogSyncLikePayload struct {
+	Calibrate   bool   `json:"calibrate"`
+	Mode        string `json:"mode,omitempty"`
+	Trigger     string `json:"trigger,omitempty"`
+	RequestedBy string `json:"requested_by,omitempty"`
+	RequestHash string `json:"request_hash,omitempty"`
 }
 
-func TestSystemTaskSchedulerCreatesOfficialPricingPayloadWhenDue(t *testing.T) {
+func TestSystemTaskSchedulerCreatesCatalogSyncPayloadWhenDue(t *testing.T) {
 	truncate(t)
 
-	wantPayload := officialPricingSyncLikePayload{
-		Mode:    CatalogSyncModeFull,
-		Trigger: "scheduled",
+	wantPayload := catalogSyncLikePayload{
+		Mode:        CatalogSyncModeFull,
+		Trigger:     "scheduled",
+		RequestedBy: "system",
+		RequestHash: CatalogSyncRequestHash(CatalogSyncModeFull, false),
 	}
 	handler := &stubScheduledHandler{
-		taskType: model.SystemTaskTypeOfficialPricingSync,
+		taskType: model.SystemTaskTypeCatalogSync,
 		enabled:  true,
 		interval: 24 * time.Hour, // production default cadence; do not shorten
 		payload:  wantPayload,
@@ -145,10 +149,10 @@ func TestSystemTaskSchedulerCreatesOfficialPricingPayloadWhenDue(t *testing.T) {
 	latest, err := model.GetLatestSystemTask(handler.taskType)
 	require.NoError(t, err)
 	require.NotNil(t, latest)
-	assert.Equal(t, model.SystemTaskTypeOfficialPricingSync, latest.Type)
+	assert.Equal(t, model.SystemTaskTypeCatalogSync, latest.Type)
 	assert.Equal(t, model.SystemTaskStatusPending, latest.Status)
 
-	var got officialPricingSyncLikePayload
+	var got catalogSyncLikePayload
 	require.NoError(t, latest.DecodePayload(&got))
 	assert.Equal(t, wantPayload, got)
 }
@@ -166,12 +170,14 @@ func TestSystemTaskSchedulerIgnoresHandlersMissingScheduledContract(t *testing.T
 
 	// Mixed registry: only the full scheduled contract is enqueued.
 	scheduled := &stubScheduledHandler{
-		taskType: model.SystemTaskTypeOfficialPricingSync,
+		taskType: model.SystemTaskTypeCatalogSync,
 		enabled:  true,
 		interval: 24 * time.Hour,
-		payload: officialPricingSyncLikePayload{
-			Mode:    CatalogSyncModeFull,
-			Trigger: "scheduled",
+		payload: catalogSyncLikePayload{
+			Mode:        CatalogSyncModeFull,
+			Trigger:     "scheduled",
+			RequestedBy: "system",
+			RequestHash: CatalogSyncRequestHash(CatalogSyncModeFull, false),
 		},
 	}
 	withSystemTaskRegistry(t, nonScheduled, scheduled)
