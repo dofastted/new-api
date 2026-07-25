@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery } from '@tanstack/react-query'
 import { CheckSquare, RefreshCcw } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -24,15 +24,9 @@ import { toast } from 'sonner'
 
 import { Button } from '@/components/ui/button'
 
-import {
-  fetchUpstreamRatios,
-  getUpstreamChannels,
-  saveModelPricing,
-} from '../api'
+import { fetchUpstreamRatios, getUpstreamChannels } from '../api'
 import type {
   DifferencesMap,
-  ModelPricingBatchRequest,
-  ModelPricingConfig,
   RatioType,
   UpstreamChannel,
   UpstreamConfig,
@@ -195,19 +189,17 @@ function buildPricingConfigPatch(
 
 export function UpstreamRatioSync({ modelRatios }: UpstreamRatioSyncProps) {
   const { t } = useTranslation()
-  const queryClient = useQueryClient()
+  void modelRatios
 
   const [channelDialogOpen, setChannelDialogOpen] = useState(false)
-  const [conflictDialogOpen, setConflictDialogOpen] = useState(false)
   const [selectedChannelIds, setSelectedChannelIds] = useState<number[]>([])
   const [channelEndpoints, setChannelEndpoints] = useState<
     Record<number, string>
   >({})
   const [differences, setDifferences] = useState<DifferencesMap>({})
   const [resolutions, setResolutions] = useState<ResolutionsMap>({})
+  const [conflictDialogOpen, setConflictDialogOpen] = useState(false)
   const [conflictItems, setConflictItems] = useState<ConflictItem[]>([])
-  const [confirmLoading, setConfirmLoading] = useState(false)
-
   const { data: channelsData } = useQuery({
     queryKey: ['upstream-channels'],
     queryFn: getUpstreamChannels,
@@ -266,39 +258,6 @@ export function UpstreamRatioSync({ modelRatios }: UpstreamRatioSyncProps) {
     },
   })
 
-  const { mutate: syncMutate, isPending: isSyncPending } = useMutation({
-    mutationFn: async (request: ModelPricingBatchRequest) => {
-      const response = await saveModelPricing(request)
-      if (!response.success) {
-        throw new Error(response.message || t('Failed to sync prices'))
-      }
-      return response
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['model-pricing'] })
-      queryClient.invalidateQueries({ queryKey: ['system-options'] })
-
-      setDifferences((prevDiffs) => {
-        const newDiffs = { ...prevDiffs }
-        Object.entries(resolutions).forEach(([model, ratios]) => {
-          Object.keys(ratios).forEach((ratioType) => {
-            if (newDiffs[model]?.[ratioType as RatioType]) {
-              delete newDiffs[model][ratioType as RatioType]
-              if (Object.keys(newDiffs[model]).length === 0) {
-                delete newDiffs[model]
-              }
-            }
-          })
-        })
-        return newDiffs
-      })
-
-      setResolutions({})
-    },
-    onError: (error: Error) => {
-      toast.error(error.message || t('Failed to sync prices'))
-    },
-  })
 
   const handleOpenChannelDialog = () => {
     setChannelDialogOpen(true)
@@ -389,209 +348,56 @@ export function UpstreamRatioSync({ modelRatios }: UpstreamRatioSyncProps) {
     []
   )
 
-  const parsedRatios = useMemo(() => {
-    return {
-      ModelRatio: parseJsonRecord<number>(modelRatios.ModelRatio),
-      CompletionRatio: parseJsonRecord<number>(modelRatios.CompletionRatio),
-      CacheRatio: parseJsonRecord<number>(modelRatios.CacheRatio),
-      CreateCacheRatio: parseJsonRecord<number>(modelRatios.CreateCacheRatio),
-      ImageRatio: parseJsonRecord<number>(modelRatios.ImageRatio),
-      AudioRatio: parseJsonRecord<number>(modelRatios.AudioRatio),
-      AudioCompletionRatio: parseJsonRecord<number>(
-        modelRatios.AudioCompletionRatio
-      ),
-      ModelPrice: parseJsonRecord<number>(modelRatios.ModelPrice),
-      'billing_setting.billing_mode': parseJsonRecord<string>(
-        modelRatios['billing_setting.billing_mode']
-      ),
-      'billing_setting.billing_expr': parseJsonRecord<string>(
-        modelRatios['billing_setting.billing_expr']
-      ),
-    }
-  }, [modelRatios])
 
-  type ParsedRatios = typeof parsedRatios
 
-  const getLocalBillingCategory = (
-    model: string,
-    currentRatios: ParsedRatios
-  ): 'price' | 'ratio' | null => {
-    if (currentRatios.ModelPrice[model] !== undefined) {
-      return 'price'
-    }
-    if (
-      currentRatios.ModelRatio[model] !== undefined ||
-      currentRatios.CompletionRatio[model] !== undefined ||
-      currentRatios.CacheRatio[model] !== undefined ||
-      currentRatios.CreateCacheRatio[model] !== undefined ||
-      currentRatios.ImageRatio[model] !== undefined ||
-      currentRatios.AudioRatio[model] !== undefined ||
-      currentRatios.AudioCompletionRatio[model] !== undefined
-    ) {
-      return 'ratio'
-    }
-    return null
-  }
 
-  const performSync = useCallback(
-    async (currentRatios: ParsedRatios): Promise<boolean> => {
-      const upserts = Object.entries(resolutions).map(([modelName, ratios]) => {
-        let currentConfig: ModelPricingConfig
-        if (
-          currentRatios['billing_setting.billing_mode'][modelName] ===
-          'tiered_expr'
-        ) {
-          currentConfig = {
-            mode: 'tiered_expr',
-            billing_expr:
-              currentRatios['billing_setting.billing_expr'][modelName] ?? '',
-          }
-        } else if (currentRatios.ModelPrice[modelName] !== undefined) {
-          currentConfig = {
-            mode: 'per-request',
-            price: currentRatios.ModelPrice[modelName],
-          }
-        } else {
-          currentConfig = {
-            mode: 'per-token',
-            ratio: currentRatios.ModelRatio[modelName],
-            completion_ratio: currentRatios.CompletionRatio[modelName],
-            cache_ratio: currentRatios.CacheRatio[modelName],
-            create_cache_ratio: currentRatios.CreateCacheRatio[modelName],
-            image_ratio: currentRatios.ImageRatio[modelName],
-            audio_ratio: currentRatios.AudioRatio[modelName],
-            audio_completion_ratio:
-              currentRatios.AudioCompletionRatio[modelName],
-          }
-        }
 
-        const patch = buildPricingConfigPatch(ratios)
-        const config =
-          patch.mode !== currentConfig.mode
-            ? patch
-            : ({
-                ...currentConfig,
-                ...Object.fromEntries(
-                  Object.entries(patch).filter(
-                    ([, value]) => value !== undefined
-                  )
-                ),
-              } as ModelPricingConfig)
-        return { model_name: modelName, config }
-      })
-
-      return new Promise<boolean>((resolve) => {
-        syncMutate(
-          { upserts, restore: [] },
-          {
-            onSuccess: () => resolve(true),
-            onError: () => resolve(false),
-          }
-        )
-      })
-    },
-    [resolutions, syncMutate]
-  )
-
-  const findSourceChannel = (
-    model: string,
-    ratioType: RatioType,
-    value: number | string
-  ): string => {
-    const upMap = differences[model]?.[ratioType]?.upstreams
-    if (!upMap) return 'Unknown'
-    const entry = Object.entries(upMap).find(([, v]) => v === value)
-    return entry ? entry[0] : 'Unknown'
-  }
 
   const handleApplySync = () => {
-    const currentRatios = parsedRatios
-    const conflicts: ConflictItem[] = []
-
-    const fixedPriceLabel = t('Fixed price')
-    const modelRatioLabel = t('Model ratio')
-    const completionRatioLabel = t('Completion ratio')
-
-    Object.entries(resolutions).forEach(([model, ratios]) => {
-      const localCat = getLocalBillingCategory(model, currentRatios)
-      const selectedTypes = Object.keys(ratios)
-      let newCat: 'price' | 'ratio' | 'tiered'
-      if ('model_price' in ratios) {
-        newCat = 'price'
-      } else if (RATIO_SYNC_FIELDS.some((rt) => selectedTypes.includes(rt))) {
-        newCat = 'ratio'
-      } else {
-        newCat = 'tiered'
-      }
-
-      if (localCat && newCat !== 'tiered' && localCat !== newCat) {
-        const currentDesc =
-          localCat === 'price'
-            ? `${fixedPriceLabel}: ${currentRatios.ModelPrice[model]}`
-            : `${modelRatioLabel}: ${currentRatios.ModelRatio[model] ?? '-'}\n${completionRatioLabel}: ${currentRatios.CompletionRatio[model] ?? '-'}`
-
-        const newDesc =
-          newCat === 'price'
-            ? `${fixedPriceLabel}: ${ratios.model_price}`
-            : `${modelRatioLabel}: ${ratios.model_ratio ?? '-'}\n${completionRatioLabel}: ${ratios.completion_ratio ?? '-'}`
-
-        const channelNames = selectedTypes
-          .map((rt) => findSourceChannel(model, rt as RatioType, ratios[rt]))
-          .filter((v, idx, arr) => arr.indexOf(v) === idx)
-          .join(', ')
-
-        conflicts.push({
-          channel: channelNames,
-          model,
-          current: currentDesc,
-          newVal: newDesc,
-        })
-      }
-    })
-
-    if (conflicts.length > 0) {
-      setConflictItems(conflicts)
-      setConflictDialogOpen(true)
-      return
-    }
-
-    toast.info(t('Syncing prices, please wait...'))
-    performSync(currentRatios)
+    toast.message(
+      t(
+        'Compare only: applying upstream ratios as catalog prices is disabled. Use official catalog sync or manual model pricing.'
+      )
+    )
+    return
   }
+
+  // Legacy apply path intentionally removed: ratio compare is read-only.
 
   const handleConfirmConflict = async () => {
-    setConfirmLoading(true)
-    try {
-      const success = await performSync(parsedRatios)
-      if (success) {
-        setConflictDialogOpen(false)
-      }
-    } finally {
-      setConfirmLoading(false)
-    }
+    setConflictDialogOpen(false)
+    toast.message(
+      t(
+        'Compare only: applying upstream ratios as catalog prices is disabled. Use official catalog sync or manual model pricing.'
+      )
+    )
   }
 
-  const hasSelections = Object.keys(resolutions).length > 0
-  const isLoading = fetchMutation.isPending || isSyncPending || confirmLoading
+  const isLoading = fetchMutation.isPending
 
   return (
     <div className='space-y-4'>
+      <p className='text-muted-foreground text-sm'>
+        {t(
+          'Compare only: this panel fetches upstream/official prices for review. It no longer writes catalog or manual prices. Use official catalog sync or model pricing editors to change prices.'
+        )}
+      </p>
       <div className='flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between'>
         <div className='flex flex-col gap-2 sm:flex-row'>
           <Button onClick={handleOpenChannelDialog} disabled={isLoading}>
             <RefreshCcw className='mr-2 h-4 w-4' />
-            {t('Select Sync Channels')}
+            {t('Select Compare Channels')}
           </Button>
           <Button
             variant='secondary'
             onClick={handleApplySync}
-            disabled={!hasSelections || isLoading}
-          >
-            {(isSyncPending || confirmLoading) && (
-              <span className='mr-2 h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent' />
+            disabled
+            title={t(
+              'Compare only: applying upstream ratios as catalog prices is disabled. Use official catalog sync or manual model pricing.'
             )}
+          >
             <CheckSquare className='mr-2 h-4 w-4' />
-            {t('Apply Sync')}
+            {t('Apply Sync Disabled')}
           </Button>
         </div>
       </div>

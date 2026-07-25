@@ -139,3 +139,44 @@ func GetCatalogStatus(c *gin.Context) {
 func GetCatalogSources(c *gin.Context) {
 	common.ApiSuccess(c, service.DefaultOfficialPricingSources())
 }
+
+type orphanCleanupHTTPRequest struct {
+	ConfirmToken      string `json:"confirm_token"`
+	IncludeAllOrigins bool   `json:"include_all_origins"`
+	Apply             bool   `json:"apply"`
+}
+
+// PlanOrphanOverrideCleanup dry-runs orphan manual override cleanup.
+func PlanOrphanOverrideCleanup(c *gin.Context) {
+	report, err := service.PlanOrphanOverrideCleanup(c.Query("include_all_origins") == "true")
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, report)
+}
+
+// ApplyOrphanOverrideCleanup applies orphan cleanup with an explicit confirm token.
+func ApplyOrphanOverrideCleanup(c *gin.Context) {
+	var req orphanCleanupHTTPRequest
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if !req.Apply {
+		report, err := service.PlanOrphanOverrideCleanup(req.IncludeAllOrigins)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		common.ApiSuccess(c, report)
+		return
+	}
+	report, err := service.ApplyOrphanOverrideCleanup(req.ConfirmToken, req.IncludeAllOrigins)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": err.Error(), "data": report})
+		return
+	}
+	common.ApiSuccess(c, report)
+}
+

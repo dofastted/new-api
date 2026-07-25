@@ -167,6 +167,18 @@ func GetLatestOfficialPricingSnapshotByStatus(status string) (*OfficialPricingSn
 	return &snapshot, nil
 }
 
+
+// ListEnabledAbilityModelNames returns distinct enabled model names bound to enabled channels.
+func ListEnabledAbilityModelNames() ([]string, error) {
+	var names []string
+	err := DB.Table("abilities").
+		Select("DISTINCT abilities.model").
+		Joins("JOIN channels ON channels.id = abilities.channel_id").
+		Where("abilities.enabled = ? AND channels.status = ?", true, common.ChannelStatusEnabled).
+		Pluck("abilities.model", &names).Error
+	return names, err
+}
+
 func GetEnabledAbilityModelNames(modelNames []string) (map[string]struct{}, error) {
 	result := make(map[string]struct{})
 	modelNames = normalizeLookupValues(modelNames)

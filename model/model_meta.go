@@ -144,6 +144,14 @@ func GetAllModels(offset int, limit int) ([]*Model, error) {
 	return models, err
 }
 
+// ListModelNames returns all non-deleted registry model names.
+func ListModelNames() ([]string, error) {
+	var names []string
+	err := DB.Model(&Model{}).Distinct("model_name").Pluck("model_name", &names).Error
+	return names, err
+}
+
+
 func GetBoundChannelsByModelsMap(modelNames []string) (map[string][]BoundChannel, error) {
 	result := make(map[string][]BoundChannel)
 	if len(modelNames) == 0 {

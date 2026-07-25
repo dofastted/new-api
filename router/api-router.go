@@ -211,6 +211,8 @@ func SetApiRouter(router *gin.Engine) {
 			catalogRoute.GET("/sources", middleware.AdminAuth(), controller.GetCatalogSources)
 			catalogRoute.POST("/diff", middleware.AdminAuth(), controller.GetCatalogDiff)
 			catalogRoute.POST("/sync", middleware.RootAuth(), controller.CreateCatalogSync)
+			catalogRoute.GET("/orphan-overrides", middleware.RootAuth(), controller.PlanOrphanOverrideCleanup)
+			catalogRoute.POST("/orphan-overrides/cleanup", middleware.RootAuth(), controller.ApplyOrphanOverrideCleanup)
 		}
 
 		// Custom OAuth provider management (root only)

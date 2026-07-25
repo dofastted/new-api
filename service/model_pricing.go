@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/QuantumNous/new-api/model"
@@ -81,83 +80,6 @@ func lookupPricingValue[T any](name string, values map[string]T) (T, bool) {
 	return zero, false
 }
 
-func ListModelPricing(_ context.Context) ([]ModelPricingView, error) {
-	overrides, err := model.GetAllModelPricingOverrides()
-	if err != nil {
-		return nil, err
-	}
-	officialRows, err := model.GetActiveOfficialPricingRows()
-	if err != nil {
-		return nil, err
-	}
-	fallbackConfigs, err := model.GetLegacyModelPricingConfigs()
-	if err != nil {
-		return nil, err
-	}
-
-	overrideByName := make(map[string]model.ModelPricingOverride, len(overrides))
-	names := make(map[string]struct{}, len(overrides)+len(officialRows)+len(fallbackConfigs))
-	for _, item := range overrides {
-		overrideByName[item.ModelName] = item
-		names[item.ModelName] = struct{}{}
-	}
-	officialByName := make(map[string]model.OfficialModelPrice, len(officialRows))
-	for _, row := range officialRows {
-		officialByName[row.ModelName] = row
-		names[row.ModelName] = struct{}{}
-	}
-	for modelName := range fallbackConfigs {
-		names[modelName] = struct{}{}
-	}
-	expandPricingAliases(overrideByName, names)
-	expandPricingAliases(officialByName, names)
-
-	modelNames := make([]string, 0, len(names))
-	for modelName := range names {
-		modelNames = append(modelNames, modelName)
-	}
-	sort.Strings(modelNames)
-
-	views := make([]ModelPricingView, 0, len(modelNames))
-	for _, modelName := range modelNames {
-		view := ModelPricingView{ModelName: modelName, Authority: model.AuthorityLevelFallback, AuthorityModelName: modelName}
-		if row, ok := lookupPricingValue(modelName, officialByName); ok {
-			cfg := model.ModelPricingConfigFromOfficialPrice(row)
-			officialHash, err := model.ModelPricingConfigHash(cfg)
-			if err != nil {
-				return nil, fmt.Errorf("hash official pricing for %s: %w", row.ModelName, err)
-			}
-			view.Authority = model.AuthorityLevelOfficial
-			view.AuthorityModelName = row.ModelName
-			view.EffectiveConfig = cfg
-			view.OfficialConfig = &cfg
-			view.OfficialConfigHash = officialHash
-			view.OfficialStale = row.Stale
-			view.OfficialLastConfirmedAt = row.LastConfirmedAt
-		} else if cfg, ok := lookupPricingValue(modelName, fallbackConfigs); ok {
-			view.EffectiveConfig = cfg
-		}
-		if item, ok := lookupPricingValue(modelName, overrideByName); ok {
-			cfg, valid, err := model.ParseModelPricingConfig(item.PricingConfig)
-			if err != nil {
-				return nil, fmt.Errorf("parse manual pricing override for %s: %w", modelName, err)
-			}
-			if valid {
-				view.Authority = model.AuthorityLevelManual
-				view.EffectiveConfig = cfg
-				view.AuthorityModelName = item.ModelName
-				view.ManualConfig = &cfg
-				view.ManualOrigin = item.Origin
-				view.PricingConflict = item.ModelName == modelName &&
-					view.OfficialConfig != nil &&
-					!model.ModelPricingConfigsEqual(cfg, *view.OfficialConfig) &&
-					item.ReviewedOfficialHash != view.OfficialConfigHash
-			}
-		}
-		views = append(views, view)
-	}
-	return views, nil
-}
 
 func SaveModelPricingBatch(_ context.Context, request ModelPricingBatchRequest) (*ModelPricingBatchResult, error) {
 	var result *ModelPricingBatchResult

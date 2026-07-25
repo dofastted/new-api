@@ -123,8 +123,10 @@ export function SyncWizardDialog({
     <Dialog
       open={open}
       onOpenChange={onOpenChange}
-      title={t('Sync Upstream Models')}
-      description={t('Synchronize models and vendors from an upstream source')}
+      title={t('Sync Official Catalog')}
+      description={t(
+        'Refresh official model prices and registry metadata from provider pricing sources'
+      )}
       initialFocus={!isMobile}
       contentHeight='auto'
       bodyClassName='flex flex-col gap-6'
@@ -147,9 +149,11 @@ export function SyncWizardDialog({
     >
       <div className='space-y-3'>
         <div>
-          <Label className='text-base'>{t('Select Sync Source')}</Label>
+          <Label className='text-base'>{t('Official Catalog Source')}</Label>
           <p className='text-muted-foreground text-sm'>
-            {t('Choose where to fetch upstream metadata.')}
+            {t(
+              'One-click sync now always refreshes the official pricing catalog, then reconciles model metadata.'
+            )}
           </p>
         </div>
         <RadioGroup

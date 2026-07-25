@@ -135,6 +135,12 @@ func DeleteModelPricingOverridesTx(tx *gorm.DB, modelNames []string) (int64, err
 	return result.RowsAffected, result.Error
 }
 
+// DeleteModelPricingOverridesByNames deletes overrides outside a transaction.
+func DeleteModelPricingOverridesByNames(modelNames []string) (int64, error) {
+	return DeleteModelPricingOverridesTx(DB, modelNames)
+}
+
+
 func LoadManualPricingOverridesIntoRuntime() error {
 	overrides, err := GetAllModelPricingOverrides()
 	if err != nil {
