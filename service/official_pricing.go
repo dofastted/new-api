@@ -3,7 +3,6 @@ package service
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -129,62 +128,11 @@ type OfficialTokenPricing struct {
 
 
 func SyncOfficialPricing(ctx context.Context) (*OfficialPricingSyncResult, error) {
-	if CatalogSyncV2Enabled() {
-		catalogResult, err := RunCatalogSync(ctx, CatalogSyncRequest{
-			Mode:    CatalogSyncModeFull,
-			Trigger: "sync_official_pricing",
-		})
-		return catalogResultToOfficialPricingResult(catalogResult), err
-	}
-	return syncOfficialPricingLegacy(ctx)
-}
-
-func syncOfficialPricingLegacy(ctx context.Context) (*OfficialPricingSyncResult, error) {
-	sources, err := EnabledOfficialPricingSources()
-	if err != nil {
-		return nil, err
-	}
-	snapshotID := model.NewOfficialPricingSnapshotID()
-	entries, result, err := FetchOfficialPricing(ctx, snapshotID, sources)
-	if err != nil {
-		_ = model.RecordFailedOfficialPricingSnapshot(snapshotID, officialPricingSourcesText(sources), err)
-		return result, err
-	}
-	rows := officialPricingRowsFromEntries(snapshotID, entries)
-	rows, err = mergeOfficialPricingRows(snapshotID, rows, result.Errors, result)
-	if err != nil {
-		_ = model.RecordFailedOfficialPricingSnapshot(snapshotID, officialPricingSourcesText(sources), err)
-		return result, err
-	}
-	if len(rows) == 0 {
-		err = fmt.Errorf("official pricing sync produced no rows")
-		_ = model.RecordFailedOfficialPricingSnapshot(snapshotID, officialPricingSourcesText(sources), err)
-		return result, err
-	}
-	if err := model.ReplaceActiveOfficialPricing(snapshotID, officialPricingSourcesText(sources), rows); err != nil {
-		return result, err
-	}
-	var reconciliationErrors []error
-	metadataResult, metadataErr := syncOfficialModelMetadataRows(rows)
-	if metadataErr != nil {
-		result.Errors["metadata"] = metadataErr.Error()
-		reconciliationErrors = append(reconciliationErrors, fmt.Errorf("metadata sync: %w", metadataErr))
-	} else {
-		result.MetadataSync = metadataResult
-	}
-	if migrationErr := model.MigrateModelPricingOverridesFromLegacy(); migrationErr != nil {
-		result.Errors["migration"] = migrationErr.Error()
-		reconciliationErrors = append(reconciliationErrors, fmt.Errorf("legacy pricing migration: %w", migrationErr))
-	}
-	if refreshErr := model.RefreshPricingRuntime(); refreshErr != nil {
-		result.Errors["runtime"] = refreshErr.Error()
-		reconciliationErrors = append(reconciliationErrors, fmt.Errorf("runtime refresh: %w", refreshErr))
-	}
-	result.EntriesCount = len(rows)
-	if len(reconciliationErrors) > 0 {
-		return result, fmt.Errorf("official pricing snapshot %s was committed, but reconciliation failed; automatic retry is pending: %w", snapshotID, errors.Join(reconciliationErrors...))
-	}
-	return result, nil
+	catalogResult, err := RunCatalogSync(ctx, CatalogSyncRequest{
+		Mode:    CatalogSyncModeFull,
+		Trigger: "sync_official_pricing",
+	})
+	return catalogResultToOfficialPricingResult(catalogResult), err
 }
 
 func catalogResultToOfficialPricingResult(catalogResult *CatalogSyncResult) *OfficialPricingSyncResult {
@@ -209,15 +157,13 @@ func SyncOfficialModelMetadata(ctx context.Context) (*OfficialModelMetadataSyncR
 	return syncOfficialModelMetadata(ctx, false)
 }
 
-// SyncOfficialModelMetadataFresh re-fetches official pricing sources before applying
-// model metadata. One-click upstream sync must use this path; otherwise newly published
-// official models never appear while an older active snapshot still exists.
+// SyncOfficialModelMetadataFresh re-fetches via the single catalog_sync full path.
 func SyncOfficialModelMetadataFresh(ctx context.Context) (*OfficialModelMetadataSyncResult, error) {
 	return syncOfficialModelMetadata(ctx, true)
 }
 
 func syncOfficialModelMetadata(ctx context.Context, forcePricingRefresh bool) (*OfficialModelMetadataSyncResult, error) {
-	if forcePricingRefresh && CatalogSyncV2Enabled() {
+	if forcePricingRefresh {
 		catalogResult, err := RunCatalogSync(ctx, CatalogSyncRequest{
 			Mode:    CatalogSyncModeFull,
 			Trigger: "sync_official_metadata_fresh",
@@ -225,28 +171,9 @@ func syncOfficialModelMetadata(ctx context.Context, forcePricingRefresh bool) (*
 		if err == nil && catalogResult != nil && catalogResult.MetadataSync != nil {
 			return catalogResult.MetadataSync, nil
 		}
-		if err == nil && catalogResult != nil {
-			// Full sync succeeded without metadata payload; fall through to active rows.
-		} else if err != nil {
-			// Fall back to the active snapshot when live fetch fails.
-		}
-	} else if forcePricingRefresh {
-		pricingResult, err := SyncOfficialPricing(ctx)
-		if err == nil && pricingResult != nil && pricingResult.MetadataSync != nil {
-			return pricingResult.MetadataSync, nil
-		}
-	}
-
-	if !forcePricingRefresh && CatalogSyncV2Enabled() {
-		catalogResult, err := RunCatalogSync(ctx, CatalogSyncRequest{
-			Mode:    CatalogSyncModeMetadataOnly,
-			Trigger: "sync_official_metadata",
-		})
+		// Full activation creates drafts only; fall through to active projection.
 		if err != nil {
-			return nil, err
-		}
-		if catalogResult != nil {
-			return catalogResult.MetadataSync, nil
+			// Fall back to active snapshot when live fetch/activation fails.
 		}
 	}
 
@@ -267,6 +194,8 @@ func syncOfficialModelMetadata(ctx context.Context, forcePricingRefresh bool) (*
 			return nil, err
 		}
 	}
+	// Compatibility metadata projection path (Phase D will stop overwrites).
+	// This is not a second official price writer.
 	metadataResult, err := syncOfficialModelMetadataRows(rows)
 	if err != nil {
 		return nil, err

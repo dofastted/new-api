@@ -12,16 +12,14 @@ import (
 
 const (
 	CatalogSyncModeFull         = "full"
-	CatalogSyncModePricingOnly  = "pricing-only"
-	CatalogSyncModeMetadataOnly = "metadata-only"
+	CatalogSyncModePricingOnly  = "pricing-only"  // deprecated: normalized to full
+	CatalogSyncModeMetadataOnly = "metadata-only" // deprecated: normalized to full
 	CatalogSyncModeDryRun       = "dry-run"
 
 	CatalogSyncStatusSucceeded                   = "succeeded"
 	CatalogSyncStatusDryRun                      = "dry_run"
 	CatalogSyncStatusCommittedReconciliationPend = "committed_reconciliation_pending"
 	CatalogSyncStatusFailed                      = "failed"
-
-	catalogSyncV2EnvKey = "CATALOG_SYNC_V2_ENABLED"
 )
 
 // CatalogSyncRequest is the unified write-path request for official catalog sync.
@@ -76,22 +74,17 @@ type CatalogSyncResult struct {
 }
 
 // CatalogSyncStatus is the read model for GET /api/catalog/status.
+// Canonical coordinator is always catalog_sync (no dual-track switch).
 type CatalogSyncStatus struct {
-	V2Enabled            bool                     `json:"v2_enabled"`
-	ActiveSnapshotID     string                   `json:"active_snapshot_id,omitempty"`
-	ActiveEntriesCount   int                      `json:"active_entries_count"`
+	Coordinator          string                         `json:"coordinator"`
+	ActiveSnapshotID     string                         `json:"active_snapshot_id,omitempty"`
+	ActiveEntriesCount   int                            `json:"active_entries_count"`
 	LatestSucceeded      *model.OfficialPricingSnapshot `json:"latest_succeeded,omitempty"`
 	LatestFailed         *model.OfficialPricingSnapshot `json:"latest_failed,omitempty"`
-	LatestTask           any                      `json:"latest_task,omitempty"`
-	RuntimeRevision      int64                    `json:"runtime_revision"`
-	ProviderCounts       map[string]int           `json:"provider_counts,omitempty"`
-	Sources              []OfficialPricingSource  `json:"sources"`
-}
-
-// CatalogSyncV2Enabled selects the unified orchestrator. When false, legacy
-// SyncOfficialPricing path is used by wrappers. Only one path may write.
-func CatalogSyncV2Enabled() bool {
-	return common.GetEnvOrDefaultBool(catalogSyncV2EnvKey, true)
+	LatestTask           any                            `json:"latest_task,omitempty"`
+	RuntimeRevision      int64                          `json:"runtime_revision"`
+	ProviderCounts       map[string]int                 `json:"provider_counts,omitempty"`
+	Sources              []OfficialPricingSource        `json:"sources"`
 }
 
 func normalizeCatalogSyncMode(mode string, dryRun bool) (string, error) {
@@ -103,89 +96,34 @@ func normalizeCatalogSyncMode(mode string, dryRun bool) (string, error) {
 	case "", CatalogSyncModeFull:
 		return CatalogSyncModeFull, nil
 	case CatalogSyncModePricingOnly, CatalogSyncModeMetadataOnly:
-		return mode, nil
+		// Deprecated split modes collapse into the single full Candidate Catalog activation.
+		return CatalogSyncModeFull, nil
 	default:
 		return "", fmt.Errorf("unsupported catalog sync mode: %s", mode)
 	}
 }
 
 // RunCatalogSync is the single write orchestrator for official catalog sync.
+// Preview (dry-run) shares fetch/normalize/validate/diff and never commits.
 func RunCatalogSync(ctx context.Context, req CatalogSyncRequest) (*CatalogSyncResult, error) {
 	mode, err := normalizeCatalogSyncMode(req.Mode, req.DryRun)
 	if err != nil {
 		return nil, err
 	}
 	req.Mode = mode
+	// Calibrate is ignored: no double-refresh / ResetFallback side path.
+	req.Calibrate = false
 	if req.RunID == "" {
 		req.RunID = model.NewOfficialPricingSnapshotID()
 	}
 
-	switch mode {
-	case CatalogSyncModeDryRun:
+	if mode == CatalogSyncModeDryRun {
 		return runCatalogSyncDryRun(ctx, req)
-	case CatalogSyncModeMetadataOnly:
-		return runCatalogSyncMetadataOnly(ctx, req)
-	case CatalogSyncModePricingOnly:
-		return runCatalogSyncPricing(ctx, req, false)
-	default:
-		return runCatalogSyncPricing(ctx, req, true)
 	}
+	return runCatalogSyncFull(ctx, req)
 }
 
-func runCatalogSyncMetadataOnly(ctx context.Context, req CatalogSyncRequest) (*CatalogSyncResult, error) {
-	_ = ctx
-	result := &CatalogSyncResult{
-		Mode:                   CatalogSyncModeMetadataOnly,
-		Trigger:                req.Trigger,
-		RequestedBy:            req.RequestedBy,
-		RunID:                  req.RunID,
-		LegacyMigrationSkipped: true,
-		Sources:                DefaultOfficialPricingSources(),
-		Errors:                 map[string]string{},
-	}
-
-	previousID, _ := model.GetActiveOfficialPricingSnapshotID()
-	result.PreviousSnapshotID = previousID
-	result.SnapshotID = previousID
-
-	rows, err := model.GetActiveOfficialPricingRows()
-	if err != nil {
-		result.Status = CatalogSyncStatusFailed
-		return result, err
-	}
-	result.EntriesCount = len(rows)
-	result.ProviderCountsFill(rows)
-
-	metadataResult, err := syncOfficialModelMetadataRows(rows)
-	if err != nil {
-		result.Status = CatalogSyncStatusFailed
-		result.Errors["metadata"] = err.Error()
-		return result, err
-	}
-	result.MetadataSync = metadataResult
-
-	if err := model.RefreshPricingRuntime(); err != nil {
-		result.Status = CatalogSyncStatusCommittedReconciliationPend
-		result.Errors["runtime"] = err.Error()
-		revision, _ := model.GetPricingRuntimeRevision()
-		result.RuntimeRevision = revision
-		return result, fmt.Errorf("catalog metadata reconciled, but runtime refresh failed; automatic retry is pending: %w", err)
-	}
-	if req.Calibrate {
-		if err := ResetFallbackModelPricing(); err != nil {
-			result.Status = CatalogSyncStatusCommittedReconciliationPend
-			result.Errors["calibrate"] = err.Error()
-			return result, err
-		}
-		result.Calibrated = true
-	}
-	revision, _ := model.GetPricingRuntimeRevision()
-	result.RuntimeRevision = revision
-	result.Status = CatalogSyncStatusSucceeded
-	return result, nil
-}
-
-func runCatalogSyncPricing(ctx context.Context, req CatalogSyncRequest, reconcileMetadata bool) (*CatalogSyncResult, error) {
+func runCatalogSyncFull(ctx context.Context, req CatalogSyncRequest) (*CatalogSyncResult, error) {
 	sources, err := EnabledOfficialPricingSources()
 	if err != nil {
 		return nil, err
@@ -196,7 +134,7 @@ func runCatalogSyncPricing(ctx context.Context, req CatalogSyncRequest, reconcil
 	}
 
 	result := &CatalogSyncResult{
-		Mode:                   req.Mode,
+		Mode:                   CatalogSyncModeFull,
 		Trigger:                req.Trigger,
 		RequestedBy:            req.RequestedBy,
 		RunID:                  req.RunID,
@@ -225,7 +163,7 @@ func runCatalogSyncPricing(ctx context.Context, req CatalogSyncRequest, reconcil
 	}
 
 	// Atomic activation: CAS pointer/revision + prices/aliases/baselines/drafts/run.
-	// Metadata overwrite is NOT done here (Phase D); only minimal drafts inside tx.
+	// No second metadata overwrite writer (Phase D owns local metadata).
 	publishResult, actErr := ActivateAndPublishCatalogGeneration(manifest, req, sources)
 	if actErr != nil {
 		result.Status = CatalogSyncStatusFailed
@@ -241,11 +179,8 @@ func runCatalogSyncPricing(ctx context.Context, req CatalogSyncRequest, reconcil
 		result.Diff = manifest.Diff
 	}
 
-	// Keep legacy billing maps in sync until Phase F cutover. Prefer exact
-	// committed generation load; do not re-fetch sources.
 	if refreshErr := model.LoadActiveOfficialPricingIntoRuntime(); refreshErr != nil {
 		result.Errors["runtime"] = refreshErr.Error()
-		// If shadow publish already pending, surface committed_publish_pending.
 		if publishResult != nil && publishResult.PublishPending {
 			result.Status = CatalogSyncStatusCommittedReconciliationPend
 			return result, fmt.Errorf("catalog generation committed but runtime load failed: %w", refreshErr)
@@ -259,14 +194,8 @@ func runCatalogSyncPricing(ctx context.Context, req CatalogSyncRequest, reconcil
 		return result, fmt.Errorf("catalog generation %s committed; shadow publish pending recovery", result.SnapshotID)
 	}
 
-	// Calibrate remains a no-op double-refresh candidate for C3 removal.
-	if req.Calibrate {
-		if calibrateErr := ResetFallbackModelPricing(); calibrateErr != nil {
-			result.Errors["calibrate"] = calibrateErr.Error()
-			result.Status = CatalogSyncStatusCommittedReconciliationPend
-			return result, calibrateErr
-		}
-		result.Calibrated = true
+	if _, recErr := RecoverCommittedCatalogPublications(ctx); recErr != nil {
+		common.SysLog(fmt.Sprintf("catalog publish recovery after sync: %v", recErr))
 	}
 
 	result.Status = CatalogSyncStatusSucceeded
@@ -425,8 +354,8 @@ func cloneStringMap(in map[string]string) map[string]string {
 func GetCatalogSyncStatus(ctx context.Context) (*CatalogSyncStatus, error) {
 	_ = ctx
 	status := &CatalogSyncStatus{
-		V2Enabled: CatalogSyncV2Enabled(),
-		Sources:   DefaultOfficialPricingSources(),
+		Coordinator: model.SystemTaskTypeCatalogSync,
+		Sources:     DefaultOfficialPricingSources(),
 	}
 	rows, err := model.GetActiveOfficialPricingRows()
 	if err != nil {

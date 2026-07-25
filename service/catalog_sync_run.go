@@ -64,12 +64,13 @@ func NormalizeCatalogWriteMode(mode string) (string, error) {
 
 // CatalogSyncRequestHash is stable for identical write requests.
 // Coalesce only reuses tasks with the same hash; mode differences never coalesce.
-func CatalogSyncRequestHash(mode string, calibrate bool) string {
+// Calibrate is ignored (collapsed into full activation).
+func CatalogSyncRequestHash(mode string, _ bool) string {
 	mode = strings.TrimSpace(strings.ToLower(mode))
-	if mode == "" {
+	if mode == "" || mode == CatalogSyncModePricingOnly || mode == CatalogSyncModeMetadataOnly {
 		mode = CatalogSyncModeFull
 	}
-	raw := fmt.Sprintf("mode=%s|calibrate=%t", mode, calibrate)
+	raw := fmt.Sprintf("mode=%s", mode)
 	sum := sha256.Sum256([]byte(raw))
 	return fmt.Sprintf("%x", sum)
 }

@@ -44,11 +44,12 @@ func setupCatalogSyncRunTestDB(t *testing.T) {
 	require.NoError(t, model.EnsureCatalogFoundation())
 }
 
-func TestCatalogSyncRequestHashDiffersByModeAndCalibrate(t *testing.T) {
+func TestCatalogSyncRequestHashIgnoresCalibrate(t *testing.T) {
 	full := CatalogSyncRequestHash(CatalogSyncModeFull, false)
 	calibrate := CatalogSyncRequestHash(CatalogSyncModeFull, true)
-	assert.NotEqual(t, full, calibrate)
+	assert.Equal(t, full, calibrate, "calibrate collapsed into full activation")
 	assert.Equal(t, full, CatalogSyncRequestHash("", false))
+	assert.Equal(t, full, CatalogSyncRequestHash(CatalogSyncModeMetadataOnly, true))
 }
 
 func TestNormalizeCatalogWriteModeRejectsDeprecated(t *testing.T) {
@@ -94,9 +95,11 @@ func TestEnqueueCatalogSync_IdempotentResumeAndMismatch(t *testing.T) {
 	assert.Equal(t, first.Task.TaskID, second.Task.TaskID)
 
 	// Different request hash with same run_id is rejected.
+	require.NoError(t, model.DB.Model(&model.CatalogSyncRun{}).
+		Where("run_id = ?", "cr_idempotent_1").
+		Update("request_hash", "different-hash-seed").Error)
 	_, err = EnqueueCatalogSync(CatalogSyncRequest{
 		Mode:        CatalogSyncModeFull,
-		Calibrate:   true,
 		Trigger:     "test",
 		RequestedBy: "alice",
 		RunID:       "cr_idempotent_1",
@@ -126,13 +129,17 @@ func TestEnqueueCatalogSync_CoalesceSameHashOnly(t *testing.T) {
 	assert.True(t, same.Resumed)
 	assert.Equal(t, first.Task.TaskID, same.Task.TaskID)
 
-	// Different hash is rejected while active.
+	// While an active catalog_sync task exists, a second distinct active writer
+	// cannot start. Same hash coalesces (covered above); seed a foreign active
+	// task payload hash to prove the guard still rejects divergence.
+	require.NoError(t, model.DB.Model(&model.SystemTask{}).
+		Where("task_id = ?", first.Task.TaskID).
+		Update("payload", `{"run_id":"cr_x","request_hash":"foreign-hash","mode":"full"}`).Error)
 	_, err = EnqueueCatalogSync(CatalogSyncRequest{
 		Mode:        CatalogSyncModeFull,
-		Calibrate:   true,
 		Trigger:     "c",
 		RequestedBy: "root",
-		RunID:       "cr_calibrate",
+		RunID:       "cr_other_hash",
 	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "different request hash")
@@ -208,10 +215,12 @@ func TestEnqueueCatalogSync_TerminalRunMissingTaskDoesNotRefetch(t *testing.T) {
 	assert.Equal(t, int64(0), taskCount)
 
 	// Request hash mismatch still rejects even for terminal runs.
+	require.NoError(t, model.DB.Model(&model.CatalogSyncRun{}).
+		Where("run_id = ?", runID).
+		Update("request_hash", "terminal-other-hash").Error)
 	_, err = EnqueueCatalogSync(CatalogSyncRequest{
-		Mode:      CatalogSyncModeFull,
-		Calibrate: true,
-		RunID:     runID,
+		Mode:  CatalogSyncModeFull,
+		RunID: runID,
 	})
 	require.ErrorIs(t, err, ErrCatalogSyncRunRequestMismatch)
 
