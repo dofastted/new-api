@@ -218,8 +218,9 @@ func ApplyOrphanOverrideCleanup(c *gin.Context) {
 	common.ApiSuccess(c, report)
 }
 
-// ListCatalogSuppressions returns registry suppression tombstones for audit UI.
-// These are intentionally excluded from the ordinary active model list.
+// ListCatalogSuppressions returns registry suppression rows for audit UI
+// (active + restored history). These are intentionally excluded from the
+// ordinary active model list.
 func ListCatalogSuppressions(c *gin.Context) {
 	items, err := model.ListModelRegistrySuppressions()
 	if err != nil {
@@ -237,9 +238,9 @@ type catalogRestoreRequest struct {
 	ModelName        string `json:"model_name"`
 }
 
-// RestoreCatalogSuppression clears a suppression and creates a fresh status=0
-// draft only. Root-only route. Does not restore old metadata/status/ability/
-// routing or mutate official price generations.
+// RestoreCatalogSuppression marks a suppression restored (retaining delete
+// evidence) and creates a fresh status=0 draft only. Root-only route. Does not
+// restore old metadata/status/ability/routing or mutate official price generations.
 func RestoreCatalogSuppression(c *gin.Context) {
 	var req catalogRestoreRequest
 	if c.Request.ContentLength > 0 {
@@ -264,15 +265,18 @@ func RestoreCatalogSuppression(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	draft, err := model.RestoreModelRegistryDraft(canonical, catalogRequestedBy(c))
+	actor := catalogRequestedBy(c)
+	draft, err := model.RestoreModelRegistryDraft(canonical, actor)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	common.ApiSuccess(c, gin.H{
-		"draft":              draft,
-		"canonical_model_id": canonical,
-		"suppression_cleared": true,
+		"draft":               draft,
+		"canonical_model_id":  canonical,
+		"suppression_cleared": true, // compat: active tombstone no longer blocks sync
+		"suppression_status":  model.ModelRegistrySuppressionStatusRestored,
+		"restored_by":         actor,
 	})
 }
 

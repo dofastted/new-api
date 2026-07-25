@@ -115,11 +115,14 @@ export type ModelRegistrySuppression = {
   id: number
   canonical_model_id: string
   model_name: string
+  status?: 'active' | 'restored' | string
   actor?: string
   reason?: string
   source_snapshot_id?: string
   source_candidate_hash?: string
   source_revision?: number
+  restored_by?: string
+  restored_at?: number
   created_at?: number
   updated_at?: number
 }

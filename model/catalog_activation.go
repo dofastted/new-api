@@ -352,6 +352,14 @@ func createMissingRegistryDraftsTx(tx *gorm.DB, prices []OfficialModelPrice, now
 }
 
 func createMissingRegistryDraftsDetailedTx(tx *gorm.DB, prices []OfficialModelPrice, now int64) (int, []string, error) {
+	// Serialize against concurrent official delete+suppress / restore using the
+	// pricing_runtime_state singleton. Under this lock, active-suppression reads
+	// are current across MySQL RR / Postgres / SQLite — plain snapshot Count is
+	// not relied upon as a cross-transaction race fence.
+	if err := lockModelRegistryAuthorityTx(tx, "create_drafts"); err != nil {
+		return 0, nil, err
+	}
+
 	names := make([]string, 0)
 	seen := map[string]struct{}{}
 	for _, row := range prices {
@@ -371,7 +379,12 @@ func createMissingRegistryDraftsDetailedTx(tx *gorm.DB, prices []OfficialModelPr
 
 	suppressed := map[string]struct{}{}
 	var suppressions []ModelRegistrySuppression
-	if err := tx.Where("canonical_model_id IN ? OR model_name IN ?", names, names).Find(&suppressions).Error; err != nil {
+	// Activation only skips active (or legacy-empty) suppressions; restored
+	// history rows must not block fresh draft creation after restore.
+	if err := tx.Where(
+		"(status = ? OR status = '' OR status IS NULL) AND (canonical_model_id IN ? OR model_name IN ?)",
+		ModelRegistrySuppressionStatusActive, names, names,
+	).Find(&suppressions).Error; err != nil {
 		return 0, nil, err
 	}
 	for _, s := range suppressions {
@@ -399,18 +412,6 @@ func createMissingRegistryDraftsDetailedTx(tx *gorm.DB, prices []OfficialModelPr
 			continue
 		}
 		if _, ok := existingSet[name]; ok {
-			continue
-		}
-		// Re-check suppression inside the loop to close the delete/sync race:
-		// a concurrent admin delete may upsert the tombstone after the initial
-		// bulk load but before this insert.
-		var suppressionCount int64
-		if err := tx.Model(&ModelRegistrySuppression{}).
-			Where("canonical_model_id = ? OR model_name = ?", name, name).
-			Count(&suppressionCount).Error; err != nil {
-			return created, createdList, err
-		}
-		if suppressionCount > 0 {
 			continue
 		}
 		// Minimal local draft: exact name + status=0 only. No vendor, icon,

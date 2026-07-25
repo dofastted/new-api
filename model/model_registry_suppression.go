@@ -10,6 +10,43 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+// registryAuthorityLockHook is an optional test hook around the cross-dialect
+// serialization lock used by draft create / official delete+suppress / restore.
+// phase is "before_lock" or "locked"; op is "create_drafts", "delete", or "restore".
+// Production code never sets this.
+var registryAuthorityLockHook func(phase, op string)
+
+// lockModelRegistryAuthorityTx serializes registry suppression lifecycle ops
+// across SQLite/MySQL/Postgres by locking the primary pricing_runtime_state
+// singleton row until the surrounding transaction ends.
+//
+// It does NOT bump pricing revision — metadata-only operations must not move
+// the pricing generation counter. MySQL gap locks alone are insufficient; the
+// existing primary row gives a portable current-read serialization point.
+func lockModelRegistryAuthorityTx(tx *gorm.DB, op string) error {
+	if tx == nil {
+		return fmt.Errorf("transaction is required")
+	}
+	if hook := registryAuthorityLockHook; hook != nil {
+		hook("before_lock", op)
+	}
+	if _, err := ensurePricingRuntimeStateRowTx(tx); err != nil {
+		return err
+	}
+	var state PricingRuntimeState
+	// Prefer GORM clause.Locking (emits SELECT ... FOR UPDATE on MySQL/Postgres).
+	// SQLite accepts/ignores FOR UPDATE while still serializing writers.
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		First(&state, PricingRuntimeStateSingletonID).Error; err != nil {
+		return err
+	}
+	if hook := registryAuthorityLockHook; hook != nil {
+		hook("locked", op)
+	}
+	return nil
+}
+
+
 // ResolveCanonicalModelID maps a requested model/alias name to its canonical
 // family ID using the active catalog alias generation. Local-only names resolve
 // to themselves (self-canonical).
@@ -97,8 +134,10 @@ func LoadOfficialSuppressionEvidence(canonical string) (OfficialSuppressionEvide
 	return out, nil
 }
 
-// UpsertModelRegistrySuppressionTx writes/refreshes a canonical suppression in
-// the same transaction as a soft-delete. Idempotent on canonical key.
+// UpsertModelRegistrySuppressionTx writes/refreshes an active canonical
+// suppression in the same transaction as a soft-delete. Idempotent on
+// canonical key. Re-delete after restore re-activates and records new evidence.
+// Caller must already hold lockModelRegistryAuthorityTx.
 func UpsertModelRegistrySuppressionTx(tx *gorm.DB, suppression *ModelRegistrySuppression) error {
 	if tx == nil {
 		tx = DB
@@ -118,21 +157,30 @@ func UpsertModelRegistrySuppressionTx(tx *gorm.DB, suppression *ModelRegistrySup
 		suppression.CreatedAt = now
 	}
 	suppression.UpdatedAt = now
+	suppression.Status = ModelRegistrySuppressionStatusActive
+	// Fresh delete evidence; clear any prior restore markers.
+	suppression.RestoredBy = ""
+	suppression.RestoredAt = 0
 
-	// Upsert by unique canonical_model_id. Preserve original created_at when
-	// the row already exists by reading first.
 	var existing ModelRegistrySuppression
 	err := tx.Where("canonical_model_id = ?", suppression.CanonicalModelID).First(&existing).Error
 	if err == nil {
 		suppression.ID = existing.ID
 		suppression.CreatedAt = existing.CreatedAt
-		return tx.Model(&existing).Updates(map[string]any{
+		return tx.Model(&existing).Select(
+			"model_name", "status", "actor", "reason",
+			"source_snapshot_id", "source_candidate_hash", "source_revision",
+			"restored_by", "restored_at", "updated_at",
+		).Updates(map[string]any{
 			"model_name":            suppression.ModelName,
+			"status":                ModelRegistrySuppressionStatusActive,
 			"actor":                 suppression.Actor,
 			"reason":                suppression.Reason,
 			"source_snapshot_id":    suppression.SourceSnapshotID,
 			"source_candidate_hash": suppression.SourceCandidateHash,
 			"source_revision":       suppression.SourceRevision,
+			"restored_by":           "",
+			"restored_at":           0,
 			"updated_at":            suppression.UpdatedAt,
 		}).Error
 	}
@@ -142,16 +190,18 @@ func UpsertModelRegistrySuppressionTx(tx *gorm.DB, suppression *ModelRegistrySup
 	return tx.Clauses(clause.OnConflict{
 		Columns: []clause.Column{{Name: "canonical_model_id"}},
 		DoUpdates: clause.AssignmentColumns([]string{
-			"model_name", "actor", "reason",
-			"source_snapshot_id", "source_candidate_hash", "source_revision", "updated_at",
+			"model_name", "status", "actor", "reason",
+			"source_snapshot_id", "source_candidate_hash", "source_revision",
+			"restored_by", "restored_at", "updated_at",
 		}),
 	}).Create(suppression).Error
 }
 
 // DeleteModelRegistryWithOptionalSuppression soft-deletes a registry row and,
-// when the model is official-discovered, upserts a canonical suppression in the
-// same transaction. Does not touch official prices, aliases, abilities, channels,
-// or logs. Local pricing overrides are left to the caller.
+// when the model is official-discovered, upserts an active canonical suppression
+// in the same transaction under the registry authority lock. Does not touch
+// official prices, aliases, abilities, channels, or logs. Local pricing
+// overrides are left to the caller.
 func DeleteModelRegistryWithOptionalSuppression(tx *gorm.DB, item *Model, actor, reason string) (suppressed bool, err error) {
 	if tx == nil {
 		return false, fmt.Errorf("transaction is required")
@@ -159,6 +209,10 @@ func DeleteModelRegistryWithOptionalSuppression(tx *gorm.DB, item *Model, actor,
 	if item == nil || item.Id == 0 {
 		return false, fmt.Errorf("model is required")
 	}
+	// Resolve + evidence reads use the global DB and must run BEFORE the
+	// authority lock. Taking the singleton FOR UPDATE on `tx` then touching
+	// pricing_runtime_state via another connection deadlocks SQLite and can
+	// stall MySQL/Postgres under connection pools.
 	canonical, err := ResolveCanonicalModelID(item.ModelName)
 	if err != nil {
 		return false, err
@@ -167,17 +221,25 @@ func DeleteModelRegistryWithOptionalSuppression(tx *gorm.DB, item *Model, actor,
 	if err != nil {
 		return false, err
 	}
+	var evidence OfficialSuppressionEvidence
 	if official {
-		evidence, evErr := LoadOfficialSuppressionEvidence(canonical)
-		if evErr != nil {
-			return false, evErr
+		evidence, err = LoadOfficialSuppressionEvidence(canonical)
+		if err != nil {
+			return false, err
 		}
 		if reason == "" {
 			reason = "admin_delete"
 		}
+	}
+
+	if err := lockModelRegistryAuthorityTx(tx, "delete"); err != nil {
+		return false, err
+	}
+	if official {
 		suppression := &ModelRegistrySuppression{
 			CanonicalModelID:    canonical,
 			ModelName:           item.ModelName,
+			Status:              ModelRegistrySuppressionStatusActive,
 			Actor:               actor,
 			Reason:              reason,
 			SourceSnapshotID:    evidence.SourceSnapshotID,
@@ -195,7 +257,30 @@ func DeleteModelRegistryWithOptionalSuppression(tx *gorm.DB, item *Model, actor,
 	return suppressed, nil
 }
 
-// ClearModelRegistrySuppressionTx removes a suppression tombstone.
+// MarkModelRegistrySuppressionRestoredTx marks matching active suppressions as
+// restored without discarding delete actor/reason/source evidence.
+func MarkModelRegistrySuppressionRestoredTx(tx *gorm.DB, canonical, actor string) error {
+	if tx == nil {
+		tx = DB
+	}
+	canonical = strings.TrimSpace(canonical)
+	if canonical == "" {
+		return fmt.Errorf("canonical_model_id is required")
+	}
+	now := common.GetTimestamp()
+	return tx.Model(&ModelRegistrySuppression{}).
+		Where("(canonical_model_id = ? OR model_name = ?) AND (status = ? OR status = '' OR status IS NULL)",
+			canonical, canonical, ModelRegistrySuppressionStatusActive).
+		Updates(map[string]any{
+			"status":      ModelRegistrySuppressionStatusRestored,
+			"restored_by": actor,
+			"restored_at": now,
+			"updated_at":  now,
+		}).Error
+}
+
+// ClearModelRegistrySuppressionTx is retained for tests that need a hard wipe.
+// Production restore uses MarkModelRegistrySuppressionRestoredTx.
 func ClearModelRegistrySuppressionTx(tx *gorm.DB, canonical string) error {
 	if tx == nil {
 		tx = DB
@@ -208,7 +293,8 @@ func ClearModelRegistrySuppressionTx(tx *gorm.DB, canonical string) error {
 		Delete(&ModelRegistrySuppression{}).Error
 }
 
-// GetModelRegistrySuppression loads one suppression by canonical or model name.
+// GetModelRegistrySuppression loads one suppression by canonical or model name
+// (any status). Prefer GetActiveModelRegistrySuppression for activation checks.
 func GetModelRegistrySuppression(key string) (*ModelRegistrySuppression, error) {
 	key = strings.TrimSpace(key)
 	if key == "" {
@@ -222,41 +308,79 @@ func GetModelRegistrySuppression(key string) (*ModelRegistrySuppression, error) 
 	return &item, nil
 }
 
-// ListModelRegistrySuppressions returns all suppressions newest first.
+// GetActiveModelRegistrySuppression loads an active (or legacy-empty) suppression.
+func GetActiveModelRegistrySuppression(key string) (*ModelRegistrySuppression, error) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return nil, fmt.Errorf("suppression key is required")
+	}
+	var item ModelRegistrySuppression
+	err := DB.Where(
+		"(canonical_model_id = ? OR model_name = ?) AND (status = ? OR status = '' OR status IS NULL)",
+		key, key, ModelRegistrySuppressionStatusActive,
+	).First(&item).Error
+	if err != nil {
+		return nil, err
+	}
+	return &item, nil
+}
+
+// ListModelRegistrySuppressions returns all suppressions (active + history)
+// newest first for audit UI. Callers distinguish status client-side.
 func ListModelRegistrySuppressions() ([]ModelRegistrySuppression, error) {
 	var items []ModelRegistrySuppression
 	err := DB.Order("updated_at DESC, id DESC").Find(&items).Error
 	return items, err
 }
 
-// RestoreModelRegistryDraft clears the suppression for a canonical family and
-// creates a fresh minimal draft (status=0). It never restores old metadata,
-// status, ability, routing, or price generations.
+// ListActiveModelRegistrySuppressions returns only active suppressions.
+func ListActiveModelRegistrySuppressions() ([]ModelRegistrySuppression, error) {
+	var items []ModelRegistrySuppression
+	err := DB.Where("status = ? OR status = '' OR status IS NULL", ModelRegistrySuppressionStatusActive).
+		Order("updated_at DESC, id DESC").Find(&items).Error
+	return items, err
+}
+
+// RestoreModelRegistryDraft marks the suppression restored (retaining delete
+// evidence), purges any live/soft-deleted registry row for the canonical family,
+// and creates a fresh minimal draft (status=0). It never keeps prior description,
+// icon, pricing_config, SyncOfficial, ability, or routing fields.
 func RestoreModelRegistryDraft(canonical, actor string) (*Model, error) {
 	canonical = strings.TrimSpace(canonical)
 	if canonical == "" {
 		return nil, fmt.Errorf("canonical_model_id is required")
 	}
+	if strings.TrimSpace(actor) == "" {
+		actor = "root"
+	}
 	var restored *Model
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		if err := ClearModelRegistrySuppressionTx(tx, canonical); err != nil {
+		if err := lockModelRegistryAuthorityTx(tx, "restore"); err != nil {
 			return err
 		}
-		// If a non-deleted row already exists, do not overwrite it.
-		var existing Model
-		err := tx.Where("model_name = ?", canonical).First(&existing).Error
-		if err == nil {
-			restored = &existing
-			return nil
+
+		// Capture model_name from any existing suppression row for cleanup.
+		var existingSup ModelRegistrySuppression
+		supErr := tx.Where("canonical_model_id = ? OR model_name = ?", canonical, canonical).
+			First(&existingSup).Error
+		if supErr != nil && supErr != gorm.ErrRecordNotFound {
+			return supErr
 		}
-		if err != gorm.ErrRecordNotFound {
+
+		if err := MarkModelRegistrySuppressionRestoredTx(tx, canonical, actor); err != nil {
 			return err
 		}
-		// Soft-deleted same name: permanently remove the tombstone row so the
-		// unique (model_name, deleted_at) index allows a fresh draft.
-		if err := tx.Unscoped().Where("model_name = ?", canonical).Delete(&Model{}).Error; err != nil {
+
+		// Always purge live and soft-deleted rows for the canonical (and the
+		// originally deleted model_name when it differed, e.g. alias storage).
+		purgeNames := []string{canonical}
+		if name := strings.TrimSpace(existingSup.ModelName); name != "" && name != canonical {
+			purgeNames = append(purgeNames, name)
+		}
+		if err := tx.Unscoped().Where("model_name IN ?", purgeNames).Delete(&Model{}).Error; err != nil {
 			return err
 		}
+
 		now := common.GetTimestamp()
 		draft := &Model{
 			ModelName:    canonical,
@@ -275,7 +399,6 @@ func RestoreModelRegistryDraft(canonical, actor string) (*Model, error) {
 			return err
 		}
 		restored = draft
-		_ = actor // actor retained for future audit log; suppression clear is the durable record
 		return nil
 	})
 	if err != nil {

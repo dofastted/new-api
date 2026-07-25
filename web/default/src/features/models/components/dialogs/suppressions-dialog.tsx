@@ -113,8 +113,15 @@ export function SuppressionsDialog({
               className='flex items-start justify-between gap-3 rounded-md border px-3 py-2'
             >
               <div className='min-w-0 space-y-1'>
-                <div className='truncate font-medium'>
-                  {item.canonical_model_id}
+                <div className='flex items-center gap-2'>
+                  <div className='truncate font-medium'>
+                    {item.canonical_model_id}
+                  </div>
+                  <span className='shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-muted-foreground'>
+                    {!item.status || item.status === 'active'
+                      ? t('Active')
+                      : t('Restored')}
+                  </span>
                 </div>
                 {item.model_name &&
                 item.model_name !== item.canonical_model_id ? (
@@ -128,19 +135,30 @@ export function SuppressionsDialog({
                   {item.source_snapshot_id
                     ? ` · ${item.source_snapshot_id}`
                     : ''}
+                  {item.status &&
+                  item.status !== 'active' &&
+                  item.restored_by
+                    ? ` · ${t('Restored by')} ${item.restored_by}`
+                    : ''}
                 </div>
               </div>
-              <Button
-                size='sm'
-                variant='outline'
-                disabled={restoreMutation.isPending}
-                onClick={() =>
-                  restoreMutation.mutate(item.canonical_model_id)
-                }
-              >
-                <RotateCcw className='h-3.5 w-3.5' />
-                {t('Restore draft')}
-              </Button>
+              {!item.status || item.status === 'active' ? (
+                <Button
+                  size='sm'
+                  variant='outline'
+                  disabled={restoreMutation.isPending}
+                  onClick={() =>
+                    restoreMutation.mutate(item.canonical_model_id)
+                  }
+                >
+                  <RotateCcw className='h-3.5 w-3.5' />
+                  {t('Restore draft')}
+                </Button>
+              ) : (
+                <span className='shrink-0 text-xs text-muted-foreground'>
+                  {t('History')}
+                </span>
+              )}
             </div>
           ))}
         </div>

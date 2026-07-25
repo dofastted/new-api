@@ -61,6 +61,13 @@ const SuppressionsModal = ({ visible, onClose, onRestored, t }) => {
       render: (text) => <Typography.Text strong>{text}</Typography.Text>,
     },
     {
+      title: t('状态'),
+      dataIndex: 'status',
+      width: 100,
+      render: (status) =>
+        !status || status === 'active' ? t('抑制中') : t('已恢复'),
+    },
+    {
       title: t('Actor'),
       dataIndex: 'actor',
       width: 120,
@@ -73,15 +80,20 @@ const SuppressionsModal = ({ visible, onClose, onRestored, t }) => {
     {
       title: t('操作'),
       width: 120,
-      render: (_, row) => (
-        <Button
-          size='small'
-          loading={restoring === row.canonical_model_id}
-          onClick={() => handleRestore(row.canonical_model_id)}
-        >
-          {t('恢复草稿')}
-        </Button>
-      ),
+      render: (_, row) =>
+        !row.status || row.status === 'active' ? (
+          <Button
+            size='small'
+            loading={restoring === row.canonical_model_id}
+            onClick={() => handleRestore(row.canonical_model_id)}
+          >
+            {t('恢复草稿')}
+          </Button>
+        ) : (
+          <Typography.Text type='tertiary'>
+            {row.restored_by || t('历史')}
+          </Typography.Text>
+        ),
     },
   ];
 

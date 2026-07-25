@@ -190,17 +190,26 @@ func (item *CatalogModelAlias) BeforeCreate(_ *gorm.DB) error {
 
 // ModelRegistrySuppression prevents auto-recreation of deleted official drafts.
 // Keyed by canonical model ID. Soft-delete of an official-discovered local
-// registry row upserts this tombstone; later catalog activation never recreates
-// the draft until an explicit restore clears the suppression.
+// registry row upserts an active tombstone; later catalog activation never
+// recreates the draft until an explicit restore marks status=restored (evidence
+// is retained). A later delete may re-activate the same row with fresh evidence.
+const (
+	ModelRegistrySuppressionStatusActive   = "active"
+	ModelRegistrySuppressionStatusRestored = "restored"
+)
+
 type ModelRegistrySuppression struct {
 	ID                  int64  `json:"id" gorm:"primary_key"`
 	CanonicalModelID    string `json:"canonical_model_id" gorm:"type:varchar(191);uniqueIndex"`
 	ModelName           string `json:"model_name" gorm:"type:varchar(191);index"`
-	Actor               string `json:"actor" gorm:"type:varchar(128)"`
+	Status              string `json:"status" gorm:"type:varchar(16);index;default:active"`
+	Actor               string `json:"actor" gorm:"type:varchar(128)"` // delete actor
 	Reason              string `json:"reason" gorm:"type:text"`
 	SourceSnapshotID    string `json:"source_snapshot_id" gorm:"type:varchar(64);index"`
 	SourceCandidateHash string `json:"source_candidate_hash" gorm:"type:varchar(128);index"`
 	SourceRevision      int64  `json:"source_revision" gorm:"bigint;index"`
+	RestoredBy          string `json:"restored_by" gorm:"type:varchar(128)"`
+	RestoredAt          int64  `json:"restored_at" gorm:"bigint;index"`
 	CreatedAt           int64  `json:"created_at" gorm:"bigint;index"`
 	UpdatedAt           int64  `json:"updated_at" gorm:"bigint;index"`
 }
@@ -217,6 +226,9 @@ func (item *ModelRegistrySuppression) BeforeCreate(_ *gorm.DB) error {
 	}
 	if item.ModelName == "" {
 		item.ModelName = item.CanonicalModelID
+	}
+	if strings.TrimSpace(item.Status) == "" {
+		item.Status = ModelRegistrySuppressionStatusActive
 	}
 	return nil
 }
