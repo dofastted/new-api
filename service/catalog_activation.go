@@ -11,37 +11,79 @@ import (
 	"github.com/QuantumNous/new-api/pkg/pricingruntime"
 )
 
+// ErrCatalogPublishPending is returned when the primary DB activation committed
+// successfully but shadow (and legacy map) publication has not finished.
+// Callers MUST leave the catalog run at committed_publish_pending so recovery
+// can publish-only without refetch/recommit. Outer system tasks may surface a
+// retryable failure for the task row without rewriting the catalog run.
+var ErrCatalogPublishPending = errors.New("catalog generation committed; shadow publish pending recovery")
+
+// catalogPublishTestHook injects post-commit publish failures in tests only.
+// Production code never sets this.
+var catalogPublishTestHook func(gen *pricingruntime.PricingGeneration) error
+
 // CatalogActivationPublishResult covers DB commit + optional shadow publish.
 type CatalogActivationPublishResult struct {
-	Activation       *model.CatalogActivationResult `json:"activation"`
-	Published        bool                           `json:"published"`
-	PublishPending   bool                           `json:"publish_pending"`
-	ShadowRevision   int64                          `json:"shadow_revision,omitempty"`
-	PublishError     string                         `json:"publish_error,omitempty"`
+	Activation     *model.CatalogActivationResult `json:"activation"`
+	Published      bool                           `json:"published"`
+	PublishPending bool                           `json:"publish_pending"`
+	ShadowRevision int64                          `json:"shadow_revision,omitempty"`
+	PublishError   string                         `json:"publish_error,omitempty"`
 }
 
-// ActivateAndPublishCatalogGeneration commits the candidate in one primary DB
-// transaction, then builds/publishes the B4 immutable generation from the exact
-// committed identity. Publish failure leaves DB at committed_publish_pending and
-// keeps the previous memory pointer intact.
+// ActivateAndPublishCatalogGeneration builds and fully validates the prospective
+// immutable generation from candidate rows + aliases + current local inputs
+// before the short DB transaction. Only after validation does it CAS-commit
+// pointer/prices/aliases/baselines/approval/drafts/revision/run. After commit it
+// binds the prevalidated payload to the new revision and atomically publishes.
+// Publish failure leaves DB at committed_publish_pending and keeps the previous
+// complete memory generation (shadow + legacy maps) intact.
 func ActivateAndPublishCatalogGeneration(manifest *CatalogCandidateManifest, req CatalogSyncRequest, sources []OfficialPricingSource) (*CatalogActivationPublishResult, error) {
 	if manifest == nil {
 		return nil, fmt.Errorf("candidate manifest is required")
 	}
 	input := catalogActivationInputFromManifest(manifest, req, sources)
+
+	// Prospective revision is the CAS success value for expected N: N+1.
+	// Binding after commit replaces this with the exact committed revision.
+	provisionalRevision := manifest.ExpectedRevision + 1
+	if provisionalRevision < 1 {
+		provisionalRevision = 1
+	}
+	prospective, err := model.BuildProspectiveShadowPricingGeneration(
+		provisionalRevision,
+		manifest.SnapshotID,
+		manifest.Rows,
+		manifest.Aliases,
+	)
+	if err != nil {
+		// Zero DB active pointer / baseline / approval / revision / run writes.
+		return nil, fmt.Errorf("prospective shadow generation invalid: %w", err)
+	}
+
 	activation, err := model.ActivateCatalogGeneration(input)
 	if err != nil {
 		return nil, err
+	}
+
+	if err := model.BindShadowPricingGenerationRevision(prospective, activation.CommittedRevision); err != nil {
+		out := &CatalogActivationPublishResult{
+			Activation:     activation,
+			PublishPending: true,
+			PublishError:   err.Error(),
+		}
+		common.SysLog(fmt.Sprintf("catalog generation %s committed revision=%d but bind failed: %v", activation.SnapshotID, activation.CommittedRevision, err))
+		return out, nil
 	}
 
 	out := &CatalogActivationPublishResult{
 		Activation:     activation,
 		PublishPending: true,
 	}
-	if err := publishCommittedCatalogGeneration(activation.CommittedRevision, activation.SnapshotID, activation.RunID); err != nil {
+	if err := publishPreparedCatalogGeneration(prospective, activation.RunID); err != nil {
 		out.PublishError = err.Error()
 		common.SysLog(fmt.Sprintf("catalog generation %s committed revision=%d but shadow publish failed: %v", activation.SnapshotID, activation.CommittedRevision, err))
-		// Old memory pointer remains; recovery will retry publish-only.
+		// Old memory pointer + legacy maps remain; recovery will publish-only.
 		return out, nil
 	}
 	out.Published = true
@@ -55,10 +97,10 @@ func catalogActivationInputFromManifest(manifest *CatalogCandidateManifest, req 
 	consumeApprovals := make([]string, 0)
 	for _, p := range manifest.Providers {
 		update := model.CatalogProviderBaselineUpdate{
-			Provider:   p.Provider,
-			Count:      p.NormalizedCount,
+			Provider:    p.Provider,
+			Count:       p.NormalizedCount,
 			ContentHash: p.ContentHash,
-			LastError:  p.Error,
+			LastError:   p.Error,
 		}
 		switch p.Status {
 		case CatalogProviderStatusSucceeded:
@@ -104,27 +146,47 @@ func catalogActivationInputFromManifest(manifest *CatalogCandidateManifest, req 
 	}
 }
 
+// publishPreparedCatalogGeneration publishes an already-validated generation,
+// advances loaded revision + legacy official maps only after shadow success, and
+// marks the run succeeded. Used by the post-commit hot path.
+func publishPreparedCatalogGeneration(gen *pricingruntime.PricingGeneration, runID string) error {
+	if gen == nil {
+		return fmt.Errorf("prepared pricing generation is nil")
+	}
+	if catalogPublishTestHook != nil {
+		if err := catalogPublishTestHook(gen); err != nil {
+			return err
+		}
+	}
+	if err := model.PublishOnlyShadowPricingGeneration(gen); err != nil {
+		return err
+	}
+	// Advance legacy loaded revision only after successful shadow publish.
+	if err := model.MarkPricingRuntimeLoadedRevision(gen.Revision); err != nil {
+		common.SysLog(fmt.Sprintf("mark loaded revision %d after publish: %v", gen.Revision, err))
+	}
+	// Compatibility maps (Phase F still required): only after complete new shadow.
+	if err := model.LoadActiveOfficialPricingIntoRuntime(); err != nil {
+		return fmt.Errorf("legacy official maps after shadow publish: %w", err)
+	}
+	if strings.TrimSpace(runID) != "" {
+		if err := model.MarkCatalogSyncRunSucceeded(runID, gen.Revision); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // publishCommittedCatalogGeneration rebuilds the exact committed generation and
-// publishes it. On success, marks the run succeeded and advances loaded revision.
+// publishes it. Startup/publish-only recovery path — no refetch or recommit.
+// Must be deterministically equivalent to the prospective prebuild for the same
+// committed official rows + current local inputs at recovery time.
 func publishCommittedCatalogGeneration(revision int64, snapshotID string, runID string) error {
 	gen, err := model.BuildShadowPricingGenerationExact(revision, snapshotID)
 	if err != nil {
 		return err
 	}
-	if err := model.PublishOnlyShadowPricingGeneration(gen); err != nil {
-		return err
-	}
-	// Advance legacy loaded revision only after successful publish.
-	if err := model.MarkPricingRuntimeLoadedRevision(revision); err != nil {
-		// Non-fatal for shadow; log and continue marking run.
-		common.SysLog(fmt.Sprintf("mark loaded revision %d after publish: %v", revision, err))
-	}
-	if strings.TrimSpace(runID) != "" {
-		if err := model.MarkCatalogSyncRunSucceeded(runID, revision); err != nil {
-			return err
-		}
-	}
-	return nil
+	return publishPreparedCatalogGeneration(gen, runID)
 }
 
 // RecoverCommittedCatalogPublications finds committed_publish_pending runs and
@@ -141,8 +203,12 @@ func RecoverCommittedCatalogPublications(ctx context.Context) (int, error) {
 		if run.CommittedSnapshotID == "" || run.CommittedPricingRevision <= 0 {
 			continue
 		}
-		// Skip if shadow already at this revision.
+		// Skip rebuild if shadow already at this revision; still finish run + maps.
 		if pricingruntime.Global.LoadedRevision() == run.CommittedPricingRevision {
+			if err := model.LoadActiveOfficialPricingIntoRuntime(); err != nil {
+				errs = append(errs, err)
+				continue
+			}
 			if err := model.MarkCatalogSyncRunSucceeded(run.RunID, run.CommittedPricingRevision); err != nil {
 				errs = append(errs, err)
 				continue
@@ -161,6 +227,8 @@ func RecoverCommittedCatalogPublications(ctx context.Context) (int, error) {
 
 // RollbackCatalogGeneration activates previous snapshot data under a new larger revision.
 func RollbackCatalogGeneration(previousSnapshotID string, runID string) (*CatalogActivationPublishResult, error) {
+	// Rollback still commits first (rows already known-good from a prior generation).
+	// Prospective rebuild from the previous snapshot content validates before publish.
 	activation, err := model.RollbackOfficialCatalogGeneration(previousSnapshotID, runID)
 	if err != nil {
 		return nil, err
@@ -174,4 +242,9 @@ func RollbackCatalogGeneration(previousSnapshotID string, runID string) (*Catalo
 	out.PublishPending = false
 	out.ShadowRevision = activation.CommittedRevision
 	return out, nil
+}
+
+// IsCatalogPublishPending reports the typed post-commit publish-pending outcome.
+func IsCatalogPublishPending(err error) bool {
+	return err != nil && errors.Is(err, ErrCatalogPublishPending)
 }

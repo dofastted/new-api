@@ -2,10 +2,12 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/pricingruntime"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -140,4 +142,316 @@ func TestRollbackCatalogGeneration_GreaterRevisionAndAliasSwitch(t *testing.T) {
 	require.Len(t, rows, 1)
 	assert.Equal(t, "gpt-rb-a", rows[0].ModelName)
 	assert.Equal(t, out.Activation.SnapshotID, rows[0].SnapshotID)
+}
+
+func TestActivateAndPublish_ProspectiveBadLocalZeroDBWrites(t *testing.T) {
+	setupOfficialMetadataServiceTestDB(t)
+	pricingruntime.Global.ClearForTest()
+	t.Cleanup(func() { pricingruntime.Global.ClearForTest() })
+
+	// Seed approval that must remain unconsumed on prebuild failure.
+	require.NoError(t, model.DB.Model(&model.CatalogSourceState{}).
+		Where("provider = ?", OfficialPricingProviderClaude).
+		Updates(map[string]any{
+			"approved_suspect_hash":      "keep-me",
+			"approved_suspect_old_count": 10,
+			"approved_suspect_new_count": 3,
+			"approved_suspect_by":        "root",
+			"approved_suspect_at":        12345,
+		}).Error)
+
+	beforeRev, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	var beforeSnapshots int64
+	require.NoError(t, model.DB.Model(&model.OfficialPricingSnapshot{}).Count(&beforeSnapshots).Error)
+	var beforePrices int64
+	require.NoError(t, model.DB.Model(&model.OfficialModelPrice{}).Count(&beforePrices).Error)
+
+	// Unparsable local complete price makes prospective build fail closed.
+	require.NoError(t, model.DB.Create(&model.ModelPricingOverride{
+		ModelName:     "broken-local",
+		PricingConfig: `{"mode":"not-a-real-mode","ratio":1}`,
+		Origin:        model.ModelPricingOverrideOriginAdmin,
+	}).Error)
+
+	manifest := &CatalogCandidateManifest{
+		SnapshotID:       "op_prebuild_bad",
+		RunID:            "cr_prebuild_bad",
+		ExpectedRevision: beforeRev,
+		CandidateHash:    "hash-prebuild-bad",
+		Rows: []model.OfficialModelPrice{{
+			Provider:            OfficialPricingProviderClaude,
+			ModelName:           "claude-prebuild",
+			SourceURL:           OfficialPricingClaudeURL,
+			InputUSDPerMTokens:  3,
+			OutputUSDPerMTokens: 15,
+			ModelRatio:          1.5,
+			CompletionRatio:     5,
+			Lifecycle:           model.OfficialPriceLifecycleFresh,
+		}},
+		Aliases: []model.CatalogModelAlias{{
+			NormalizedExpression: "claude-prebuild",
+			MatchKind:            model.CatalogAliasMatchExact,
+			CanonicalModelID:     "claude-prebuild",
+			Provider:             OfficialPricingProviderClaude,
+			Source:               model.CatalogAliasSourceOfficial,
+		}},
+		Providers: []CatalogProviderCandidate{{
+			Provider:        OfficialPricingProviderClaude,
+			Status:          CatalogProviderStatusSucceeded,
+			NormalizedCount: 1,
+			ContentHash:     "c1",
+			ApprovalMatched: true,
+		}},
+	}
+
+	out, err := ActivateAndPublishCatalogGeneration(manifest, CatalogSyncRequest{RunID: "cr_prebuild_bad"}, nil)
+	require.Error(t, err)
+	assert.Nil(t, out)
+	assert.Contains(t, err.Error(), "prospective shadow generation invalid")
+
+	afterRev, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	assert.Equal(t, beforeRev, afterRev)
+
+	var afterSnapshots int64
+	require.NoError(t, model.DB.Model(&model.OfficialPricingSnapshot{}).Count(&afterSnapshots).Error)
+	assert.Equal(t, beforeSnapshots, afterSnapshots)
+
+	var afterPrices int64
+	require.NoError(t, model.DB.Model(&model.OfficialModelPrice{}).Count(&afterPrices).Error)
+	assert.Equal(t, beforePrices, afterPrices)
+
+	var state model.CatalogSourceState
+	require.NoError(t, model.DB.Where("provider = ?", OfficialPricingProviderClaude).First(&state).Error)
+	assert.Equal(t, "keep-me", state.ApprovedSuspectHash)
+	assert.Equal(t, 10, state.ApprovedSuspectOldCount)
+	assert.Equal(t, 3, state.ApprovedSuspectNewCount)
+	assert.Equal(t, "root", state.ApprovedSuspectBy)
+
+	var runCount int64
+	require.NoError(t, model.DB.Model(&model.CatalogSyncRun{}).Where("run_id = ?", "cr_prebuild_bad").Count(&runCount).Error)
+	assert.Equal(t, int64(0), runCount)
+	assert.Equal(t, int64(0), pricingruntime.Global.LoadedRevision())
+}
+
+func TestActivateAndPublish_PostCommitPublishFailureKeepsPending(t *testing.T) {
+	setupOfficialMetadataServiceTestDB(t)
+	pricingruntime.Global.ClearForTest()
+	t.Cleanup(func() {
+		catalogPublishTestHook = nil
+		pricingruntime.Global.ClearForTest()
+	})
+
+	// Establish complete old generation in shadow + legacy maps.
+	oldPrices := []model.OfficialModelPrice{{
+		Provider: OfficialPricingProviderOpenAI, ModelName: "gpt-old-keep",
+		ModelRatio: 1.0, CompletionRatio: 2.0, Lifecycle: model.OfficialPriceLifecycleFresh,
+		SourceURL: OfficialPricingOpenAIURL,
+	}}
+	oldRev, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	oldAct, err := model.ActivateCatalogGeneration(model.CatalogActivationInput{
+		SnapshotID: "op_old_keep", RunID: "cr_old_keep", ExpectedRevision: oldRev, Prices: oldPrices,
+		Aliases: []model.CatalogModelAlias{{
+			NormalizedExpression: "gpt-old-keep", MatchKind: model.CatalogAliasMatchExact,
+			CanonicalModelID: "gpt-old-keep", Provider: OfficialPricingProviderOpenAI,
+			Source: model.CatalogAliasSourceOfficial,
+		}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, publishCommittedCatalogGeneration(oldAct.CommittedRevision, oldAct.SnapshotID, oldAct.RunID))
+	assert.Equal(t, oldAct.CommittedRevision, pricingruntime.Global.LoadedRevision())
+	_, oldLegacyOK := ratio_setting.GetOfficialModelRatio("gpt-old-keep")
+	require.True(t, oldLegacyOK)
+
+	catalogPublishTestHook = func(gen *pricingruntime.PricingGeneration) error {
+		return fmt.Errorf("injected post-commit publish failure")
+	}
+
+	nextRev, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	manifest := &CatalogCandidateManifest{
+		SnapshotID:       "op_pending_pub",
+		RunID:            "cr_pending_pub",
+		ExpectedRevision: nextRev,
+		PreviousSnapshotID: oldAct.SnapshotID,
+		CandidateHash:    "hash-pending",
+		Rows: []model.OfficialModelPrice{{
+			Provider: OfficialPricingProviderOpenAI, ModelName: "gpt-new-pending",
+			ModelRatio: 9.0, CompletionRatio: 9.0, Lifecycle: model.OfficialPriceLifecycleFresh,
+			SourceURL: OfficialPricingOpenAIURL,
+		}},
+		Aliases: []model.CatalogModelAlias{{
+			NormalizedExpression: "gpt-new-pending", MatchKind: model.CatalogAliasMatchExact,
+			CanonicalModelID: "gpt-new-pending", Provider: OfficialPricingProviderOpenAI,
+			Source: model.CatalogAliasSourceOfficial,
+		}},
+		Providers: []CatalogProviderCandidate{{
+			Provider: OfficialPricingProviderOpenAI, Status: CatalogProviderStatusSucceeded,
+			NormalizedCount: 1, ContentHash: "n1",
+		}},
+	}
+
+	out, err := ActivateAndPublishCatalogGeneration(manifest, CatalogSyncRequest{RunID: "cr_pending_pub"}, nil)
+	require.NoError(t, err) // activation returns pending without hard error
+	require.NotNil(t, out)
+	assert.True(t, out.PublishPending)
+	assert.False(t, out.Published)
+	assert.Contains(t, out.PublishError, "injected post-commit publish failure")
+	require.NotNil(t, out.Activation)
+	assert.Greater(t, out.Activation.CommittedRevision, oldAct.CommittedRevision)
+
+	// Memory readers stay on complete old generation.
+	assert.Equal(t, oldAct.CommittedRevision, pricingruntime.Global.LoadedRevision())
+	loaded := pricingruntime.Global.Load()
+	require.NotNil(t, loaded)
+	assert.Equal(t, "op_old_keep", loaded.OfficialSnapshotID)
+	_, stillOld := loaded.Prices["gpt-old-keep"]
+	assert.True(t, stillOld)
+	_, newInShadow := loaded.Prices["gpt-new-pending"]
+	assert.False(t, newInShadow)
+
+	// Legacy maps also remain old (no LoadActive while pending).
+	_, oldStill := ratio_setting.GetOfficialModelRatio("gpt-old-keep")
+	assert.True(t, oldStill)
+	_, newLegacy := ratio_setting.GetOfficialModelRatio("gpt-new-pending")
+	assert.False(t, newLegacy)
+
+	var run model.CatalogSyncRun
+	require.NoError(t, model.DB.Where("run_id = ?", "cr_pending_pub").First(&run).Error)
+	assert.Equal(t, model.CatalogSyncRunStatusCommittedPublishPending, run.Status)
+	assert.Equal(t, out.Activation.CommittedRevision, run.CommittedPricingRevision)
+	assert.Equal(t, "op_pending_pub", run.CommittedSnapshotID)
+
+	// DB pointer already advanced (committed).
+	activeID, err := model.GetActiveOfficialPricingSnapshotID()
+	require.NoError(t, err)
+	assert.Equal(t, "op_pending_pub", activeID)
+}
+
+func TestRunCatalogSync_PublishPendingIsTypedAndRecoverable(t *testing.T) {
+	setupOfficialMetadataServiceTestDB(t)
+	pricingruntime.Global.ClearForTest()
+	t.Cleanup(func() {
+		catalogPublishTestHook = nil
+		pricingruntime.Global.ClearForTest()
+	})
+
+	disableAllExcept(t, OfficialPricingProviderClaude)
+	claudeBody := officialPricingFixture(t, "claude", "success.md")
+	withFixtureHTTP(t, map[string][]byte{OfficialPricingClaudeURL: claudeBody})
+
+	catalogPublishTestHook = func(gen *pricingruntime.PricingGeneration) error {
+		return fmt.Errorf("sync inject publish fail")
+	}
+
+	result, err := RunCatalogSync(context.Background(), CatalogSyncRequest{
+		Mode:    CatalogSyncModeFull,
+		Trigger: "test_pending_typed",
+		RunID:   "cr_typed_pending",
+	})
+	require.Error(t, err)
+	assert.True(t, IsCatalogPublishPending(err))
+	require.NotNil(t, result)
+	assert.Equal(t, CatalogSyncStatusCommittedReconciliationPend, result.Status)
+	assert.NotEmpty(t, result.SnapshotID)
+	assert.Greater(t, result.RuntimeRevision, int64(0))
+
+	var run model.CatalogSyncRun
+	require.NoError(t, model.DB.Where("run_id = ?", "cr_typed_pending").First(&run).Error)
+	assert.Equal(t, model.CatalogSyncRunStatusCommittedPublishPending, run.Status)
+
+	// Clear hook and recover without refetch (fixtures still installed but recovery
+	// path never calls HTTP — exact rebuild from committed snapshot).
+	catalogPublishTestHook = nil
+	n, recErr := RecoverCommittedCatalogPublications(context.Background())
+	require.NoError(t, recErr)
+	assert.Equal(t, 1, n)
+	assert.Equal(t, result.RuntimeRevision, pricingruntime.Global.LoadedRevision())
+
+	require.NoError(t, model.DB.Where("run_id = ?", "cr_typed_pending").First(&run).Error)
+	assert.Equal(t, model.CatalogSyncRunStatusSucceeded, run.Status)
+
+	// Legacy maps advanced only after successful recovery publish.
+	officialCopy := ratio_setting.GetOfficialModelRatioCopy()
+	assert.NotEmpty(t, officialCopy)
+}
+
+func TestActivateAndPublish_ProspectiveEqualsExactRebuild(t *testing.T) {
+	setupOfficialMetadataServiceTestDB(t)
+	pricingruntime.Global.ClearForTest()
+	t.Cleanup(func() { pricingruntime.Global.ClearForTest() })
+
+	rows := []model.OfficialModelPrice{{
+		Provider: OfficialPricingProviderOpenAI, ModelName: "gpt-eq",
+		ModelRatio: 2.5, CompletionRatio: 4, Lifecycle: model.OfficialPriceLifecycleFresh,
+		SourceURL: OfficialPricingOpenAIURL, InputUSDPerMTokens: 5, OutputUSDPerMTokens: 20,
+	}}
+	aliases := []model.CatalogModelAlias{{
+		NormalizedExpression: "gpt-eq", MatchKind: model.CatalogAliasMatchExact,
+		CanonicalModelID: "gpt-eq", Provider: OfficialPricingProviderOpenAI,
+		Source: model.CatalogAliasSourceOfficial,
+	}}
+	rev, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+
+	prospective, err := model.BuildProspectiveShadowPricingGeneration(rev+1, "op_eq", rows, aliases)
+	require.NoError(t, err)
+
+	act, err := model.ActivateCatalogGeneration(model.CatalogActivationInput{
+		SnapshotID: "op_eq", RunID: "cr_eq", ExpectedRevision: rev, Prices: rows, Aliases: aliases,
+	})
+	require.NoError(t, err)
+	require.NoError(t, model.BindShadowPricingGenerationRevision(prospective, act.CommittedRevision))
+
+	exact, err := model.BuildShadowPricingGenerationExact(act.CommittedRevision, act.SnapshotID)
+	require.NoError(t, err)
+	assert.Equal(t, prospective.BuiltFromInputsHash, exact.BuiltFromInputsHash)
+	assert.Equal(t, prospective.Revision, exact.Revision)
+	assert.Equal(t, prospective.Prices["gpt-eq"].ConfigHash, exact.Prices["gpt-eq"].ConfigHash)
+	assert.Equal(t, prospective.ExactAliases, exact.ExactAliases)
+}
+
+func TestActivateAndPublish_CASContentionNoPublish(t *testing.T) {
+	setupOfficialMetadataServiceTestDB(t)
+	pricingruntime.Global.ClearForTest()
+	t.Cleanup(func() { pricingruntime.Global.ClearForTest() })
+
+	rev, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	// Win first activation so expected revision advances.
+	winRows := []model.OfficialModelPrice{{
+		Provider: OfficialPricingProviderOpenAI, ModelName: "gpt-cas-win",
+		ModelRatio: 1, CompletionRatio: 1, Lifecycle: model.OfficialPriceLifecycleFresh,
+	}}
+	_, err = model.ActivateCatalogGeneration(model.CatalogActivationInput{
+		SnapshotID: "op_cas_win", RunID: "cr_cas_win", ExpectedRevision: rev, Prices: winRows,
+		Aliases: []model.CatalogModelAlias{{
+			NormalizedExpression: "gpt-cas-win", MatchKind: model.CatalogAliasMatchExact,
+			CanonicalModelID: "gpt-cas-win", Provider: OfficialPricingProviderOpenAI,
+			Source: model.CatalogAliasSourceOfficial,
+		}},
+	})
+	require.NoError(t, err)
+
+	loseManifest := &CatalogCandidateManifest{
+		SnapshotID: "op_cas_lose", RunID: "cr_cas_lose", ExpectedRevision: rev, // stale
+		Rows: []model.OfficialModelPrice{{
+			Provider: OfficialPricingProviderOpenAI, ModelName: "gpt-cas-lose",
+			ModelRatio: 3, CompletionRatio: 3, Lifecycle: model.OfficialPriceLifecycleFresh,
+		}},
+		Aliases: []model.CatalogModelAlias{{
+			NormalizedExpression: "gpt-cas-lose", MatchKind: model.CatalogAliasMatchExact,
+			CanonicalModelID: "gpt-cas-lose", Provider: OfficialPricingProviderOpenAI,
+			Source: model.CatalogAliasSourceOfficial,
+		}},
+		Providers: []CatalogProviderCandidate{{
+			Provider: OfficialPricingProviderOpenAI, Status: CatalogProviderStatusSucceeded, NormalizedCount: 1,
+		}},
+	}
+	out, err := ActivateAndPublishCatalogGeneration(loseManifest, CatalogSyncRequest{RunID: "cr_cas_lose"}, nil)
+	require.ErrorIs(t, err, model.ErrCatalogActivationCASConflict)
+	assert.Nil(t, out)
+	assert.Equal(t, int64(0), pricingruntime.Global.LoadedRevision())
 }

@@ -231,6 +231,30 @@ func (catalogSyncHandler) Run(ctx context.Context, task *model.SystemTask, runne
 		RunID:       payload.RunID,
 	})
 	if err != nil {
+		if service.IsCatalogPublishPending(err) {
+			// DB activation already left the run at committed_publish_pending.
+			// Never rewrite it to failed — recovery publishes without refetch.
+			// Outer system task reports a retryable failure for operator visibility.
+			fields := map[string]any{"error_details": err.Error()}
+			if result != nil {
+				if result.SnapshotID != "" {
+					fields["committed_snapshot_id"] = result.SnapshotID
+				}
+				if result.PreviousSnapshotID != "" {
+					fields["previous_snapshot_id"] = result.PreviousSnapshotID
+				}
+				if result.RuntimeRevision > 0 {
+					fields["committed_pricing_revision"] = result.RuntimeRevision
+				}
+				if result.EntriesCount > 0 {
+					fields["entries_count"] = result.EntriesCount
+				}
+			}
+			// Update details only; preserve committed_publish_pending status.
+			_ = model.UpdateCatalogSyncRunFields(payload.RunID, fields)
+			finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, result, err)
+			return
+		}
 		_ = model.UpdateCatalogSyncRunStatus(payload.RunID, model.CatalogSyncRunStatusFailed, map[string]any{
 			"error_details": err.Error(),
 		})

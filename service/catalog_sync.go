@@ -162,8 +162,11 @@ func runCatalogSyncFull(ctx context.Context, req CatalogSyncRequest) (*CatalogSy
 		return result, err
 	}
 
-	// Atomic activation: CAS pointer/revision + prices/aliases/baselines/drafts/run.
+	// Atomic activation: prospective validate → CAS pointer/revision +
+	// prices/aliases/baselines/drafts/run → publish prepared generation.
 	// No second metadata overwrite writer (Phase D owns local metadata).
+	// Legacy official maps advance only inside successful publish, never while
+	// shadow remains on the previous complete generation.
 	publishResult, actErr := ActivateAndPublishCatalogGeneration(manifest, req, sources)
 	if actErr != nil {
 		result.Status = CatalogSyncStatusFailed
@@ -174,24 +177,19 @@ func runCatalogSyncFull(ctx context.Context, req CatalogSyncRequest) (*CatalogSy
 	}
 	if publishResult != nil && publishResult.Activation != nil {
 		result.SnapshotID = publishResult.Activation.SnapshotID
+		result.PreviousSnapshotID = publishResult.Activation.PreviousSnapshotID
 		result.RuntimeRevision = publishResult.Activation.CommittedRevision
 		result.EntriesCount = len(manifest.Rows)
 		result.Diff = manifest.Diff
 	}
 
-	if refreshErr := model.LoadActiveOfficialPricingIntoRuntime(); refreshErr != nil {
-		result.Errors["runtime"] = refreshErr.Error()
-		if publishResult != nil && publishResult.PublishPending {
-			result.Status = CatalogSyncStatusCommittedReconciliationPend
-			return result, fmt.Errorf("catalog generation committed but runtime load failed: %w", refreshErr)
-		}
-	}
 	if publishResult != nil && publishResult.PublishPending {
 		result.Status = CatalogSyncStatusCommittedReconciliationPend
 		if publishResult.PublishError != "" {
 			result.Errors["publish"] = publishResult.PublishError
 		}
-		return result, fmt.Errorf("catalog generation %s committed; shadow publish pending recovery", result.SnapshotID)
+		// Typed pending: outer handlers must not rewrite the catalog run to failed.
+		return result, fmt.Errorf("%w: snapshot=%s revision=%d", ErrCatalogPublishPending, result.SnapshotID, result.RuntimeRevision)
 	}
 
 	if _, recErr := RecoverCommittedCatalogPublications(ctx); recErr != nil {

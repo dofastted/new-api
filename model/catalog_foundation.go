@@ -658,6 +658,23 @@ func UpdateCatalogSyncRunStatus(runID string, status string, fields map[string]a
 	return DB.Model(&CatalogSyncRun{}).Where("run_id = ?", runID).Updates(fields).Error
 }
 
+// UpdateCatalogSyncRunFields updates non-status fields for a run without changing
+// its lifecycle status. Used when a committed_publish_pending run must keep its
+// recoverable status while recording publish error details.
+func UpdateCatalogSyncRunFields(runID string, fields map[string]any) error {
+	runID = strings.TrimSpace(runID)
+	if runID == "" {
+		return fmt.Errorf("run_id is required")
+	}
+	if len(fields) == 0 {
+		return nil
+	}
+	// Defensive: never allow callers to flip status through this path.
+	delete(fields, "status")
+	fields["updated_at"] = common.GetTimestamp()
+	return DB.Model(&CatalogSyncRun{}).Where("run_id = ?", runID).Updates(fields).Error
+}
+
 func backfillLocalPricingProvenanceTx(tx *gorm.DB) error {
 	var overrides []ModelPricingOverride
 	if err := tx.Find(&overrides).Error; err != nil {

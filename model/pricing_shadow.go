@@ -54,11 +54,31 @@ func BuildShadowPricingGenerationExact(revision int64, officialSnapshotID string
 		}
 	}
 
-	overrides, err := GetAllModelPricingOverrides()
+	aliases, err := listCatalogAliasesForSnapshot(officialSnapshotID)
 	if err != nil {
 		return nil, err
 	}
-	aliases, err := listCatalogAliasesForSnapshot(officialSnapshotID)
+	return BuildProspectiveShadowPricingGeneration(revision, officialSnapshotID, officialRows, aliases)
+}
+
+// BuildProspectiveShadowPricingGeneration builds and fully validates an immutable
+// generation from candidate official rows + generation aliases + current local
+// complete prices/policies. Used before the short DB activation transaction so a
+// bad local complete price cannot leave a permanently stuck DB generation.
+//
+// Recovery still uses BuildShadowPricingGenerationExact against the committed
+// snapshot; both paths share buildShadowPricingGenerationFromInputs so results
+// are deterministically equivalent for the same official/local inputs.
+func BuildProspectiveShadowPricingGeneration(
+	revision int64,
+	officialSnapshotID string,
+	officialRows []OfficialModelPrice,
+	aliases []CatalogModelAlias,
+) (*pricingruntime.PricingGeneration, error) {
+	if revision < 0 {
+		return nil, fmt.Errorf("revision must be non-negative")
+	}
+	overrides, err := GetAllModelPricingOverrides()
 	if err != nil {
 		return nil, err
 	}
@@ -66,15 +86,40 @@ func BuildShadowPricingGenerationExact(revision int64, officialSnapshotID string
 	if err != nil {
 		return nil, err
 	}
+	return buildShadowPricingGenerationFromInputs(revision, officialSnapshotID, officialRows, aliases, overrides, policies)
+}
 
+// BindShadowPricingGenerationRevision stamps the CAS-committed revision onto a
+// prevalidated prospective generation and recomputes the inputs hash so publish
+// and exact recovery remain deterministic.
+func BindShadowPricingGenerationRevision(gen *pricingruntime.PricingGeneration, revision int64) error {
+	if gen == nil {
+		return fmt.Errorf("pricing generation is nil")
+	}
+	if revision < 0 {
+		return fmt.Errorf("revision must be non-negative")
+	}
+	gen.Revision = revision
+	gen.BuiltFromInputsHash = shadowInputsHash(gen)
+	return gen.Validate()
+}
+
+func buildShadowPricingGenerationFromInputs(
+	revision int64,
+	officialSnapshotID string,
+	officialRows []OfficialModelPrice,
+	aliases []CatalogModelAlias,
+	overrides []ModelPricingOverride,
+	policies []BillingModifierPolicy,
+) (*pricingruntime.PricingGeneration, error) {
 	gen := &pricingruntime.PricingGeneration{
-		Revision:           revision,
+		Revision:         revision,
 		OfficialSnapshotID: officialSnapshotID,
-		ExactAliases:       map[string]string{},
-		PatternAliases:     make([]pricingruntime.AliasBinding, 0),
-		Prices:             map[string]pricingruntime.ResolvedPrice{},
-		ModifierPolicies:   map[string]pricingruntime.ModifierPolicy{},
-		Shadow:             true,
+		ExactAliases:     map[string]string{},
+		PatternAliases:   make([]pricingruntime.AliasBinding, 0),
+		Prices:           map[string]pricingruntime.ResolvedPrice{},
+		ModifierPolicies: map[string]pricingruntime.ModifierPolicy{},
+		Shadow:           true,
 	}
 
 	for _, alias := range aliases {
@@ -143,6 +188,7 @@ func BuildShadowPricingGenerationExact(revision int64, officialSnapshotID string
 		}
 		hash := strings.TrimSpace(item.ConfigHash)
 		if hash == "" {
+			var err error
 			hash, err = ModelPricingConfigHash(cfg)
 			if err != nil {
 				return nil, err

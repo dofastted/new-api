@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/QuantumNous/new-api/model"
@@ -40,4 +41,13 @@ func TestLegacyOfficialPricingSyncHandlerIsNotScheduled(t *testing.T) {
 	require.NotNil(t, asRunnable)
 	_, isScheduled := any(legacyOfficialPricingSyncDrainHandler{}).(service.ScheduledSystemTaskHandler)
 	assert.False(t, isScheduled)
+}
+
+func TestCatalogSyncHandler_PreservesPublishPendingRun(t *testing.T) {
+	// Pure contract: typed pending must not be rewritten to failed by status helper path.
+	// Full Run path is covered in service tests; here we lock the detection helper.
+	err := fmt.Errorf("%w: snapshot=op_x revision=3", service.ErrCatalogPublishPending)
+	assert.True(t, service.IsCatalogPublishPending(err))
+	assert.False(t, service.IsCatalogPublishPending(fmt.Errorf("other failure")))
+	assert.False(t, service.IsCatalogPublishPending(nil))
 }
