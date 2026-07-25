@@ -42,5 +42,5 @@ func CalibrateModelPricing(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	common.ApiSuccess(c, enqueue.Task.ToResponse())
+	common.ApiSuccess(c, catalogSyncTaskResponse(enqueue.Task))
 }

@@ -148,6 +148,94 @@ func TestEnqueueCatalogSync_InvalidModeCreatesNoTask(t *testing.T) {
 	assert.Equal(t, int64(0), count)
 }
 
+func TestEnqueueCatalogSync_TerminalRunMissingTaskDoesNotRefetch(t *testing.T) {
+	setupCatalogSyncRunTestDB(t)
+
+	runID := "cr_terminal_missing_task"
+	reqHash := CatalogSyncRequestHash(CatalogSyncModeFull, false)
+	require.NoError(t, model.UpsertCatalogSyncRun(&model.CatalogSyncRun{
+		RunID:       runID,
+		RequestHash: reqHash,
+		Mode:        CatalogSyncModeFull,
+		Trigger:     "prior",
+		RequestedBy: "alice",
+		Status:      model.CatalogSyncRunStatusSucceeded,
+	}))
+
+	// No system task row for this run_id.
+	var taskCount int64
+	require.NoError(t, model.DB.Model(&model.SystemTask{}).Count(&taskCount).Error)
+	assert.Equal(t, int64(0), taskCount)
+
+	result, err := EnqueueCatalogSync(CatalogSyncRequest{
+		Mode:        CatalogSyncModeFull,
+		Trigger:     "retry-after-success",
+		RequestedBy: "alice",
+		RunID:       runID,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.NotNil(t, result.Run)
+	assert.False(t, result.Created)
+	assert.False(t, result.Resumed)
+	assert.Nil(t, result.Task)
+	assert.Equal(t, model.CatalogSyncRunStatusSucceeded, result.Run.Status)
+	assert.Equal(t, runID, result.Run.RunID)
+
+	require.NoError(t, model.DB.Model(&model.SystemTask{}).Count(&taskCount).Error)
+	assert.Equal(t, int64(0), taskCount, "terminal run must not create a new system task")
+
+	// committed_publish_pending is also fail-closed (no publish-only resume yet).
+	committedID := "cr_committed_missing_task"
+	require.NoError(t, model.UpsertCatalogSyncRun(&model.CatalogSyncRun{
+		RunID:       committedID,
+		RequestHash: reqHash,
+		Mode:        CatalogSyncModeFull,
+		Trigger:     "prior",
+		RequestedBy: "alice",
+		Status:      model.CatalogSyncRunStatusCommittedPublishPending,
+	}))
+	committed, err := EnqueueCatalogSync(CatalogSyncRequest{
+		Mode:  CatalogSyncModeFull,
+		RunID: committedID,
+	})
+	require.NoError(t, err)
+	assert.False(t, committed.Created)
+	assert.Nil(t, committed.Task)
+	assert.Equal(t, model.CatalogSyncRunStatusCommittedPublishPending, committed.Run.Status)
+
+	require.NoError(t, model.DB.Model(&model.SystemTask{}).Count(&taskCount).Error)
+	assert.Equal(t, int64(0), taskCount)
+
+	// Request hash mismatch still rejects even for terminal runs.
+	_, err = EnqueueCatalogSync(CatalogSyncRequest{
+		Mode:      CatalogSyncModeFull,
+		Calibrate: true,
+		RunID:     runID,
+	})
+	require.ErrorIs(t, err, ErrCatalogSyncRunRequestMismatch)
+
+	// Non-terminal run with missing task may recreate the task.
+	pendingID := "cr_pending_missing_task"
+	require.NoError(t, model.UpsertCatalogSyncRun(&model.CatalogSyncRun{
+		RunID:       pendingID,
+		RequestHash: reqHash,
+		Mode:        CatalogSyncModeFull,
+		Trigger:     "prior",
+		RequestedBy: "alice",
+		Status:      model.CatalogSyncRunStatusPending,
+	}))
+	pending, err := EnqueueCatalogSync(CatalogSyncRequest{
+		Mode:  CatalogSyncModeFull,
+		RunID: pendingID,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, pending.Task)
+	assert.True(t, pending.Created)
+	assert.Equal(t, pendingID, pending.Run.RunID)
+}
+
+
 func TestDrainLegacyOfficialPricingSyncTasks(t *testing.T) {
 	setupCatalogSyncRunTestDB(t)
 	legacy, err := model.CreateSystemTask(model.SystemTaskTypeOfficialPricingSync, map[string]string{"mode": "full"}, nil)

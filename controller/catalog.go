@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
@@ -34,6 +35,15 @@ func catalogRequestedBy(c *gin.Context) string {
 		return username
 	}
 	return "unknown"
+}
+
+// catalogSyncTaskResponse safely projects an optional system task for enqueue
+// responses. Terminal runs may return without a task row.
+func catalogSyncTaskResponse(task *model.SystemTask) any {
+	if task == nil {
+		return nil
+	}
+	return task.ToResponse()
 }
 
 // CreateCatalogSync enqueues the unified catalog sync write path.
@@ -101,7 +111,7 @@ func CreateCatalogSync(c *gin.Context) {
 		return
 	}
 	common.ApiSuccess(c, gin.H{
-		"task":    enqueue.Task.ToResponse(),
+		"task":    catalogSyncTaskResponse(enqueue.Task),
 		"run":     enqueue.Run,
 		"mode":    mode,
 		"created": enqueue.Created,

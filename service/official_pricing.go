@@ -47,16 +47,17 @@ type OfficialPricingSource struct {
 }
 
 type OfficialPricingSyncResult struct {
-	SnapshotID   string                           `json:"snapshot_id"`
-	EntriesCount int                              `json:"entries_count"`
-	Sources      []OfficialPricingSource          `json:"sources"`
-	Counts       map[string]int                   `json:"counts"`
-	Errors       map[string]string                `json:"errors,omitempty"`
-	MetadataSync *OfficialModelMetadataSyncResult `json:"metadata_sync,omitempty"`
-	FreshCount   int                              `json:"fresh_count"`
-	CarriedCount int                              `json:"carried_count"`
-	StaleCount   int                              `json:"stale_count"`
-	RemovedCount int                              `json:"removed_count"`
+	SnapshotID         string                           `json:"snapshot_id"`
+	EntriesCount       int                              `json:"entries_count"`
+	Sources            []OfficialPricingSource          `json:"sources"`
+	Counts             map[string]int                   `json:"counts"`
+	Errors             map[string]string                `json:"errors,omitempty"`
+	DisabledProviders  map[string]string                `json:"disabled_providers,omitempty"`
+	MetadataSync       *OfficialModelMetadataSyncResult `json:"metadata_sync,omitempty"`
+	FreshCount         int                              `json:"fresh_count"`
+	CarriedCount       int                              `json:"carried_count"`
+	StaleCount         int                              `json:"stale_count"`
+	RemovedCount       int                              `json:"removed_count"`
 }
 
 type OfficialModelMetadataSyncResult struct {
@@ -338,10 +339,31 @@ func FetchOfficialPricing(ctx context.Context, snapshotID string, sources []Offi
 	return allEntries, result, nil
 }
 
+// mergeOfficialPricingRows preserves previous active rows for failed and
+// disabled providers. Disabled is neither empty success nor failure: every
+// prior row for a disabled provider is carried as stale/source_disabled and
+// never removed, including non-routable models. Failed providers keep prior
+// rows as-is (no new stale mark). Enabled providers only keep missing rows
+// that remain locally routable; non-routable missing models may be removed.
 func mergeOfficialPricingRows(snapshotID string, rows []model.OfficialModelPrice, failedProviders map[string]string, result *OfficialPricingSyncResult) ([]model.OfficialModelPrice, error) {
+	if result == nil {
+		result = &OfficialPricingSyncResult{}
+	}
+	if result.DisabledProviders == nil {
+		result.DisabledProviders = map[string]string{}
+	}
 	previous, err := model.GetActiveOfficialPricingRows()
 	if err != nil {
 		return nil, err
+	}
+	disabledProviders, err := DisabledOfficialPricingProviders()
+	if err != nil {
+		return nil, err
+	}
+	for provider := range disabledProviders {
+		if _, ok := result.DisabledProviders[provider]; !ok {
+			result.DisabledProviders[provider] = model.CatalogSourceResultSourceDisabled
+		}
 	}
 	result.FreshCount = len(rows)
 	if len(previous) == 0 {
@@ -352,8 +374,13 @@ func mergeOfficialPricingRows(snapshotID string, rows []model.OfficialModelPrice
 	for _, row := range rows {
 		seen[row.Provider+"\x00"+row.ModelName] = struct{}{}
 	}
+	// Ability lookup only for enabled+non-failed missing models. Disabled and
+	// failed providers always carry, so they skip the routability gate.
 	missingNames := make([]string, 0)
 	for _, row := range previous {
+		if _, disabled := disabledProviders[row.Provider]; disabled {
+			continue
+		}
 		if _, failed := failedProviders[row.Provider]; failed {
 			continue
 		}
@@ -372,9 +399,10 @@ func mergeOfficialPricingRows(snapshotID string, rows []model.OfficialModelPrice
 		if _, exists := seen[key]; exists {
 			continue
 		}
+		_, providerDisabled := disabledProviders[row.Provider]
 		_, providerFailed := failedProviders[row.Provider]
 		_, locallyEnabled := enabledNames[row.ModelName]
-		if !providerFailed && !locallyEnabled {
+		if !providerDisabled && !providerFailed && !locallyEnabled {
 			result.RemovedCount++
 			continue
 		}
@@ -382,16 +410,26 @@ func mergeOfficialPricingRows(snapshotID string, rows []model.OfficialModelPrice
 		preserved.ID = 0
 		preserved.SnapshotID = snapshotID
 		preserved.Active = true
-		if !providerFailed {
+		if providerDisabled {
+			// source_disabled carry: always mark stale; keep last confirmed.
+			preserved.Stale = true
+			if preserved.LastConfirmedAt == 0 {
+				preserved.LastConfirmedAt = preserved.UpdatedAt
+			}
+			result.DisabledProviders[row.Provider] = model.CatalogSourceResultSourceDisabled
+		} else if !providerFailed {
+			// Enabled provider, missing but still routable: soft-stale carry.
 			preserved.Stale = true
 			if preserved.LastConfirmedAt == 0 {
 				preserved.LastConfirmedAt = preserved.UpdatedAt
 			}
 		}
+		// Failed provider: carry as-is without newly staling.
 		merged = append(merged, preserved)
 		seen[key] = struct{}{}
 		result.CarriedCount++
 	}
+	result.StaleCount = 0
 	for _, row := range merged {
 		if row.Stale {
 			result.StaleCount++

@@ -29,10 +29,24 @@ type CatalogSyncEnqueueResult struct {
 }
 
 var (
-	ErrCatalogSyncInvalidMode      = errors.New("unsupported catalog sync mode for write enqueue")
+	ErrCatalogSyncInvalidMode        = errors.New("unsupported catalog sync mode for write enqueue")
 	ErrCatalogSyncRunRequestMismatch = errors.New("catalog sync run_id already exists with a different request")
-	ErrCatalogSyncAsyncRequired    = errors.New("catalog sync writes must enqueue; async=false is not allowed")
+	ErrCatalogSyncAsyncRequired      = errors.New("catalog sync writes must enqueue; async=false is not allowed")
 )
+
+// isCatalogSyncRunTerminal reports statuses that must never refetch or create a
+// new snapshot. committed_publish_pending is included: only publish/reconcile
+// resume is allowed, and that path is not implemented yet so we fail closed.
+func isCatalogSyncRunTerminal(status string) bool {
+	switch strings.TrimSpace(strings.ToLower(status)) {
+	case model.CatalogSyncRunStatusSucceeded,
+		model.CatalogSyncRunStatusFailed,
+		model.CatalogSyncRunStatusCommittedPublishPending:
+		return true
+	default:
+		return false
+	}
+}
 
 // NormalizeCatalogWriteMode validates modes allowed for non-preview writes.
 // Target write mode is full only; metadata-only/pricing-only are rejected before enqueue.
@@ -91,10 +105,21 @@ func EnqueueCatalogSync(req CatalogSyncRequest) (*CatalogSyncEnqueueResult, erro
 		if taskErr != nil {
 			return nil, taskErr
 		}
+		// Terminal/committed runs never re-enqueue or refetch, even when the
+		// system task row is missing. Publish/reconcile-only resume is not
+		// implemented yet, so return the durable terminal state fail-closed.
+		if isCatalogSyncRunTerminal(existingRun.Status) {
+			return &CatalogSyncEnqueueResult{
+				Task:    task,
+				Run:     existingRun,
+				Created: false,
+				Resumed: false,
+			}, nil
+		}
 		if task != nil {
 			return &CatalogSyncEnqueueResult{Task: task, Run: existingRun, Created: false, Resumed: true}, nil
 		}
-		// Run exists but task row is gone: recreate task bound to same run.
+		// Non-terminal run with missing task: recreate task bound to same run.
 	}
 
 	// Coalesce only identical request hashes among active catalog_sync tasks.

@@ -24,7 +24,7 @@ func SyncUpstreamModels(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data": gin.H{
-			"task":    enqueue.Task.ToResponse(),
+			"task":    catalogSyncTaskResponse(enqueue.Task),
 			"run":     enqueue.Run,
 			"created": enqueue.Created,
 			"resumed": enqueue.Resumed,

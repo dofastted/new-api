@@ -90,16 +90,21 @@ func TestCatalogSourceRegistry_DisableSemanticsAndLastEnabled(t *testing.T) {
 	_, err = SetCatalogSourceEnabled(last.Provider, false, last.Version, "tester")
 	require.ErrorIs(t, err, model.ErrCatalogSourceLastEnabled)
 
-	// Disabled provider is reported disabled and excluded from fetch list.
+	// Disabled provider is reported disabled/source_disabled and excluded from fetch list.
 	disabledViews, err := ListCatalogSourceViews()
 	require.NoError(t, err)
 	disabledCount := 0
 	for _, view := range disabledViews {
 		if !view.Enabled {
 			disabledCount++
+			assert.Equal(t, model.CatalogSourceResultSourceDisabled, view.LastResult)
 		}
 	}
 	assert.Equal(t, 6, disabledCount)
+
+	disabledSet, err := DisabledOfficialPricingProviders()
+	require.NoError(t, err)
+	assert.Len(t, disabledSet, 6)
 }
 
 func TestCatalogSourceRegistry_OptimisticVersion(t *testing.T) {

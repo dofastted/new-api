@@ -162,7 +162,26 @@ func EnabledOfficialPricingSources() ([]OfficialPricingSource, error) {
 	return out, nil
 }
 
+// DisabledOfficialPricingProviders returns providers currently operator-disabled.
+// Used by merge carry so disabled sources never look like empty success.
+func DisabledOfficialPricingProviders() (map[string]struct{}, error) {
+	views, err := ListCatalogSourceViews()
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]struct{}, len(views))
+	for _, view := range views {
+		if view.Enabled {
+			continue
+		}
+		out[view.Provider] = struct{}{}
+	}
+	return out, nil
+}
+
 // ListCatalogSourceViews overlays persisted state onto the unique registry.
+// Disabled providers project last_result as source_disabled without mutating
+// persisted success baselines (counts/hashes stay intact for re-enable).
 func ListCatalogSourceViews() ([]CatalogSourceView, error) {
 	states, err := model.ListCatalogSourceStates()
 	if err != nil {
@@ -192,6 +211,10 @@ func ListCatalogSourceViews() ([]CatalogSourceView, error) {
 			view.LastSuccessContentHash = state.LastSuccessContentHash
 			view.UpdatedAt = state.UpdatedAt
 			view.UpdatedBy = state.UpdatedBy
+		}
+		if !view.Enabled {
+			// Projection only: disabled is not success/failure/retirement.
+			view.LastResult = model.CatalogSourceResultSourceDisabled
 		}
 		out = append(out, view)
 	}
