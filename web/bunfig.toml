@@ -1,0 +1,7 @@
+[install]
+# WSL 9p/drvfs mounts cannot hardlink from the Linux ~/.bun cache into /mnt/*
+# trees. Bun's default hardlink backend then leaves large packages such as
+# date-fns@2.x incomplete (missing isBefore/addHours/...), which breaks the
+# classic Semi build. copyfile is slower but complete and lockfile-reproducible
+# on both 9p and native filesystems.
+backend = "copyfile"
