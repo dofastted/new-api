@@ -224,56 +224,52 @@ func runCatalogSyncPricing(ctx context.Context, req CatalogSyncRequest, reconcil
 		return result, err
 	}
 
-	// Unapproved suspect providers do not block activation of carried state, but
-	// surface as suspect status for operators. Fresh suspect rows are only
-	// accepted when approval matched (already applied in assemble).
-	rows := manifest.Rows
-	result.EntriesCount = len(rows)
-	result.Diff = manifest.Diff
-
-	if err := model.ReplaceActiveOfficialPricing(snapshotID, officialPricingSourcesText(sources), rows); err != nil {
+	// Atomic activation: CAS pointer/revision + prices/aliases/baselines/drafts/run.
+	// Metadata overwrite is NOT done here (Phase D); only minimal drafts inside tx.
+	publishResult, actErr := ActivateAndPublishCatalogGeneration(manifest, req, sources)
+	if actErr != nil {
 		result.Status = CatalogSyncStatusFailed
-		return result, err
+		if errors.Is(actErr, model.ErrCatalogActivationCASConflict) {
+			result.Errors["cas"] = actErr.Error()
+		}
+		return result, actErr
+	}
+	if publishResult != nil && publishResult.Activation != nil {
+		result.SnapshotID = publishResult.Activation.SnapshotID
+		result.RuntimeRevision = publishResult.Activation.CommittedRevision
+		result.EntriesCount = len(manifest.Rows)
+		result.Diff = manifest.Diff
 	}
 
-	var reconciliationErrors []error
-	if reconcileMetadata {
-		// C1 keeps the compatibility metadata path; Phase D stops overwrites.
-		// Activation must not leave a second active price writer.
-		metadataResult, metadataErr := syncOfficialModelMetadataRows(rows)
-		if metadataErr != nil {
-			result.Errors["metadata"] = metadataErr.Error()
-			reconciliationErrors = append(reconciliationErrors, fmt.Errorf("metadata sync: %w", metadataErr))
-		} else {
-			result.MetadataSync = metadataResult
+	// Keep legacy billing maps in sync until Phase F cutover. Prefer exact
+	// committed generation load; do not re-fetch sources.
+	if refreshErr := model.LoadActiveOfficialPricingIntoRuntime(); refreshErr != nil {
+		result.Errors["runtime"] = refreshErr.Error()
+		// If shadow publish already pending, surface committed_publish_pending.
+		if publishResult != nil && publishResult.PublishPending {
+			result.Status = CatalogSyncStatusCommittedReconciliationPend
+			return result, fmt.Errorf("catalog generation committed but runtime load failed: %w", refreshErr)
 		}
 	}
-
-	if refreshErr := model.RefreshPricingRuntime(); refreshErr != nil {
-		result.Errors["runtime"] = refreshErr.Error()
-		reconciliationErrors = append(reconciliationErrors, fmt.Errorf("runtime refresh: %w", refreshErr))
+	if publishResult != nil && publishResult.PublishPending {
+		result.Status = CatalogSyncStatusCommittedReconciliationPend
+		if publishResult.PublishError != "" {
+			result.Errors["publish"] = publishResult.PublishError
+		}
+		return result, fmt.Errorf("catalog generation %s committed; shadow publish pending recovery", result.SnapshotID)
 	}
+
+	// Calibrate remains a no-op double-refresh candidate for C3 removal.
 	if req.Calibrate {
 		if calibrateErr := ResetFallbackModelPricing(); calibrateErr != nil {
 			result.Errors["calibrate"] = calibrateErr.Error()
-			reconciliationErrors = append(reconciliationErrors, fmt.Errorf("calibrate: %w", calibrateErr))
-		} else {
-			result.Calibrated = true
+			result.Status = CatalogSyncStatusCommittedReconciliationPend
+			return result, calibrateErr
 		}
+		result.Calibrated = true
 	}
 
-	revision, _ := model.GetPricingRuntimeRevision()
-	result.RuntimeRevision = revision
-
-	if len(reconciliationErrors) > 0 {
-		result.Status = CatalogSyncStatusCommittedReconciliationPend
-		return result, fmt.Errorf("official pricing snapshot %s was committed, but reconciliation failed; automatic retry is pending: %w", snapshotID, errors.Join(reconciliationErrors...))
-	}
-	if len(result.SuspectProviders) > 0 {
-		result.Status = CatalogSyncStatusSucceeded
-	} else {
-		result.Status = CatalogSyncStatusSucceeded
-	}
+	result.Status = CatalogSyncStatusSucceeded
 	return result, nil
 }
 

@@ -212,6 +212,16 @@ func ReloadPricingRuntimeIfRevisionChanged() error {
 	return RefreshPricingRuntime()
 }
 
+// MarkPricingRuntimeLoadedRevision advances the process-local loaded revision
+// only after a successful generation publish/recovery.
+func MarkPricingRuntimeLoadedRevision(revision int64) error {
+	if revision < 0 {
+		return fmt.Errorf("revision must be non-negative")
+	}
+	loadedPricingRuntimeRevision.Store(revision)
+	return nil
+}
+
 func GetPricingRuntimeRevision() (int64, error) {
 	state, err := GetPricingRuntimeState()
 	if err != nil {

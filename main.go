@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"embed"
 	"fmt"
 	"log"
@@ -311,6 +312,12 @@ func InitResources() error {
 	}
 	if err := model.RefreshPricingRuntime(); err != nil {
 		common.SysError("failed to refresh pricing runtime: " + err.Error())
+	}
+	// Publish-only recovery for generations committed before process crash.
+	if n, err := service.RecoverCommittedCatalogPublications(context.Background()); err != nil {
+		common.SysError("catalog publish recovery: " + err.Error())
+	} else if n > 0 {
+		common.SysLog(fmt.Sprintf("recovered %d committed catalog generation(s)", n))
 	}
 
 	// 清理旧的磁盘缓存文件

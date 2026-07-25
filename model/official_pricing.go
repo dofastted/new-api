@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -151,6 +152,18 @@ func RecordFailedOfficialPricingSnapshot(snapshotID string, sources string, sync
 }
 
 func GetActiveOfficialPricingRows() ([]OfficialModelPrice, error) {
+	// Prefer singleton active pointer when set (Phase C+); fall back to active flag.
+	if state, err := GetPricingRuntimeState(); err == nil && state != nil {
+		if id := strings.TrimSpace(state.ActiveOfficialSnapshotID); id != "" {
+			var rows []OfficialModelPrice
+			if err := DB.Where("snapshot_id = ?", id).Find(&rows).Error; err != nil {
+				return nil, err
+			}
+			if len(rows) > 0 {
+				return rows, nil
+			}
+		}
+	}
 	var rows []OfficialModelPrice
 	err := DB.Where("active = ?", true).Find(&rows).Error
 	return rows, err
@@ -158,6 +171,11 @@ func GetActiveOfficialPricingRows() ([]OfficialModelPrice, error) {
 
 // GetActiveOfficialPricingSnapshotID returns the snapshot id of current active rows.
 func GetActiveOfficialPricingSnapshotID() (string, error) {
+	if state, err := GetPricingRuntimeState(); err == nil && state != nil {
+		if id := strings.TrimSpace(state.ActiveOfficialSnapshotID); id != "" {
+			return id, nil
+		}
+	}
 	var snapshotID string
 	err := DB.Model(&OfficialModelPrice{}).
 		Select("snapshot_id").
