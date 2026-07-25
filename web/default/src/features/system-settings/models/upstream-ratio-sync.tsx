@@ -33,10 +33,6 @@ import type {
 } from '../types'
 import { ChannelSelectorDialog } from './channel-selector-dialog'
 import {
-  ConflictConfirmDialog,
-  type ConflictItem,
-} from './conflict-confirm-dialog'
-import {
   CLAUDE_OFFICIAL_CHANNEL_ENDPOINT,
   CLAUDE_OFFICIAL_CHANNEL_ID,
   DEEPSEEK_OFFICIAL_CHANNEL_ENDPOINT,
@@ -52,7 +48,6 @@ import {
   XAI_OFFICIAL_CHANNEL_ID,
 } from './constants'
 import {
-  RATIO_SYNC_FIELDS,
   getPreferredSyncField,
   type ResolutionsMap,
 } from './upstream-ratio-sync-helpers'
@@ -116,14 +111,6 @@ function getBillingCategory(ratioType: string): 'price' | 'ratio' | 'tiered' {
   return 'ratio'
 }
 
-function parseJsonRecord<T>(raw: string | undefined | null): Record<string, T> {
-  try {
-    return JSON.parse(raw || '{}') as Record<string, T>
-  } catch {
-    return {}
-  }
-}
-
 function deleteResolutionField(
   res: ResolutionsMap,
   model: string,
@@ -143,46 +130,6 @@ function deleteResolutionField(
   return next
 }
 
-function buildPricingConfigPatch(
-  ratios: Record<string, number | string>
-): ModelPricingConfig {
-  if (ratios.model_price !== undefined) {
-    return { mode: 'per-request', price: Number(ratios.model_price) }
-  }
-  if (
-    ratios.billing_mode === 'tiered_expr' ||
-    ratios.billing_expr !== undefined
-  ) {
-    return {
-      mode: 'tiered_expr',
-      billing_expr: String(ratios.billing_expr ?? ''),
-    }
-  }
-  return {
-    mode: 'per-token',
-    ratio:
-      ratios.model_ratio === undefined ? undefined : Number(ratios.model_ratio),
-    completion_ratio:
-      ratios.completion_ratio === undefined
-        ? undefined
-        : Number(ratios.completion_ratio),
-    cache_ratio:
-      ratios.cache_ratio === undefined ? undefined : Number(ratios.cache_ratio),
-    create_cache_ratio:
-      ratios.create_cache_ratio === undefined
-        ? undefined
-        : Number(ratios.create_cache_ratio),
-    image_ratio:
-      ratios.image_ratio === undefined ? undefined : Number(ratios.image_ratio),
-    audio_ratio:
-      ratios.audio_ratio === undefined ? undefined : Number(ratios.audio_ratio),
-    audio_completion_ratio:
-      ratios.audio_completion_ratio === undefined
-        ? undefined
-        : Number(ratios.audio_completion_ratio),
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Component
 // ---------------------------------------------------------------------------
@@ -197,9 +144,9 @@ export function UpstreamRatioSync({ modelRatios }: UpstreamRatioSyncProps) {
     Record<number, string>
   >({})
   const [differences, setDifferences] = useState<DifferencesMap>({})
+  // Local selection state is retained for the compare table UI only. Apply is
+  // permanently disabled until Phase G channel-import replaces this panel.
   const [resolutions, setResolutions] = useState<ResolutionsMap>({})
-  const [conflictDialogOpen, setConflictDialogOpen] = useState(false)
-  const [conflictItems, setConflictItems] = useState<ConflictItem[]>([])
   const { data: channelsData } = useQuery({
     queryKey: ['upstream-channels'],
     queryFn: getUpstreamChannels,
@@ -257,7 +204,6 @@ export function UpstreamRatioSync({ modelRatios }: UpstreamRatioSyncProps) {
       toast.error(error.message || t('Failed to fetch upstream prices'))
     },
   })
-
 
   const handleOpenChannelDialog = () => {
     setChannelDialogOpen(true)
@@ -348,31 +294,6 @@ export function UpstreamRatioSync({ modelRatios }: UpstreamRatioSyncProps) {
     []
   )
 
-
-
-
-
-
-  const handleApplySync = () => {
-    toast.message(
-      t(
-        'Compare only: applying upstream ratios as catalog prices is disabled. Use official catalog sync or manual model pricing.'
-      )
-    )
-    return
-  }
-
-  // Legacy apply path intentionally removed: ratio compare is read-only.
-
-  const handleConfirmConflict = async () => {
-    setConflictDialogOpen(false)
-    toast.message(
-      t(
-        'Compare only: applying upstream ratios as catalog prices is disabled. Use official catalog sync or manual model pricing.'
-      )
-    )
-  }
-
   const isLoading = fetchMutation.isPending
 
   return (
@@ -390,7 +311,6 @@ export function UpstreamRatioSync({ modelRatios }: UpstreamRatioSyncProps) {
           </Button>
           <Button
             variant='secondary'
-            onClick={handleApplySync}
             disabled
             title={t(
               'Compare only: applying upstream ratios as catalog prices is disabled. Use official catalog sync or manual model pricing.'
@@ -420,14 +340,6 @@ export function UpstreamRatioSync({ modelRatios }: UpstreamRatioSyncProps) {
         channelEndpoints={channelEndpoints}
         onChannelEndpointsChange={setChannelEndpoints}
         onConfirm={handleConfirmChannelSelection}
-      />
-
-      <ConflictConfirmDialog
-        open={conflictDialogOpen}
-        onOpenChange={setConflictDialogOpen}
-        conflicts={conflictItems}
-        onConfirm={handleConfirmConflict}
-        isLoading={confirmLoading}
       />
     </div>
   )
