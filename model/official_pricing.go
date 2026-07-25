@@ -14,6 +14,10 @@ import (
 const (
 	OfficialPricingSnapshotStatusSucceeded = "succeeded"
 	OfficialPricingSnapshotStatusFailed    = "failed"
+
+	OfficialPriceLifecycleFresh   = "fresh"
+	OfficialPriceLifecycleStale   = "stale"
+	OfficialPriceLifecycleRetired = "retired"
 )
 
 // OfficialPricingSnapshot records one successful or failed official pricing sync.
@@ -40,24 +44,30 @@ type OfficialPricingSnapshot struct {
 // official provider documentation. Prices are USD per 1M tokens; ratio fields are
 // materialized compatibility values for legacy billing paths.
 type OfficialModelPrice struct {
-	ID                      int64    `json:"id" gorm:"primary_key"`
-	SnapshotID              string   `json:"snapshot_id" gorm:"type:varchar(64);index"`
-	Provider                string   `json:"provider" gorm:"type:varchar(32);index"`
-	ModelName               string   `json:"model_name" gorm:"type:varchar(191);index"`
-	SourceURL               string   `json:"source_url" gorm:"type:text"`
-	InputUSDPerMTokens      float64  `json:"input_usd_per_m_tokens"`
-	OutputUSDPerMTokens     float64  `json:"output_usd_per_m_tokens"`
-	CacheReadUSDPerMTokens  *float64 `json:"cache_read_usd_per_m_tokens,omitempty"`
-	CacheWriteUSDPerMTokens *float64 `json:"cache_write_usd_per_m_tokens,omitempty"`
-	ModelRatio              float64  `json:"model_ratio"`
-	CompletionRatio         float64  `json:"completion_ratio"`
-	CacheRatio              *float64 `json:"cache_ratio,omitempty"`
-	CreateCacheRatio        *float64 `json:"create_cache_ratio,omitempty"`
-	Active                  bool     `json:"active" gorm:"index"`
-	Stale                   bool     `json:"stale" gorm:"index"`
-	LastConfirmedAt         int64    `json:"last_confirmed_at" gorm:"bigint;index"`
-	CreatedAt               int64    `json:"created_at" gorm:"bigint;index"`
-	UpdatedAt               int64    `json:"updated_at" gorm:"bigint;index"`
+	ID                         int64    `json:"id" gorm:"primary_key"`
+	SnapshotID                 string   `json:"snapshot_id" gorm:"type:varchar(64);index"`
+	Provider                   string   `json:"provider" gorm:"type:varchar(32);index"`
+	ModelName                  string   `json:"model_name" gorm:"type:varchar(191);index"`
+	SourceURL                  string   `json:"source_url" gorm:"type:text"`
+	InputUSDPerMTokens         float64  `json:"input_usd_per_m_tokens"`
+	OutputUSDPerMTokens        float64  `json:"output_usd_per_m_tokens"`
+	CacheReadUSDPerMTokens     *float64 `json:"cache_read_usd_per_m_tokens,omitempty"`
+	CacheWriteUSDPerMTokens    *float64 `json:"cache_write_usd_per_m_tokens,omitempty"`
+	CacheWrite5mUSDPerMTokens  *float64 `json:"cache_write_5m_usd_per_m_tokens,omitempty"`
+	CacheWrite1hUSDPerMTokens  *float64 `json:"cache_write_1h_usd_per_m_tokens,omitempty"`
+	ModelRatio                 float64  `json:"model_ratio"`
+	CompletionRatio            float64  `json:"completion_ratio"`
+	CacheRatio                 *float64 `json:"cache_ratio,omitempty"`
+	CreateCacheRatio           *float64 `json:"create_cache_ratio,omitempty"`
+	CreateCache5mRatio         *float64 `json:"create_cache_5m_ratio,omitempty"`
+	CreateCache1hRatio         *float64 `json:"create_cache_1h_ratio,omitempty"`
+	ContentHash                string   `json:"content_hash,omitempty" gorm:"type:varchar(128);index"`
+	Lifecycle                  string   `json:"lifecycle,omitempty" gorm:"type:varchar(32);index"`
+	Active                     bool     `json:"active" gorm:"index"`
+	Stale                      bool     `json:"stale" gorm:"index"`
+	LastConfirmedAt            int64    `json:"last_confirmed_at" gorm:"bigint;index"`
+	CreatedAt                  int64    `json:"created_at" gorm:"bigint;index"`
+	UpdatedAt                  int64    `json:"updated_at" gorm:"bigint;index"`
 }
 
 func (snapshot *OfficialPricingSnapshot) BeforeCreate(_ *gorm.DB) error {

@@ -21,9 +21,13 @@ import (
 const (
 	PricingRuntimeStateSingletonID int64 = 1
 
-	CatalogSourceResultUnknown         = "unknown"
-	CatalogSourceResultLegacy          = "legacy_backfill"
-	CatalogSourceResultSourceDisabled  = "source_disabled"
+	CatalogSourceResultUnknown        = "unknown"
+	CatalogSourceResultLegacy         = "legacy_backfill"
+	CatalogSourceResultSourceDisabled = "source_disabled"
+	CatalogSourceResultSucceeded      = "succeeded"
+	CatalogSourceResultFailed         = "failed"
+	CatalogSourceResultEmpty          = "empty"
+	CatalogSourceResultSuspect        = "suspect"
 
 	CatalogSyncRunStatusPending                 = "pending"
 	CatalogSyncRunStatusFetching                = "fetching"

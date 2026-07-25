@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -33,38 +32,47 @@ type CatalogSyncRequest struct {
 	Trigger     string `json:"trigger,omitempty"`
 	RequestedBy string `json:"requested_by,omitempty"`
 	RunID       string `json:"run_id,omitempty"`
+	// SuspectApprovals binds exact one-use approvals for suspect provider drops.
+	// Keyed by provider. Empty means only persisted source-state approvals apply.
+	SuspectApprovals map[string]CatalogSuspectApproval `json:"-"`
 }
 
 // CatalogSyncDiff summarizes dry-run / pre-commit catalog changes.
 type CatalogSyncDiff struct {
-	Added    []string `json:"added,omitempty"`
-	Removed  []string `json:"removed,omitempty"`
-	Changed  []string `json:"changed,omitempty"`
-	Unchanged int     `json:"unchanged"`
+	Added     []string `json:"added,omitempty"`
+	Removed   []string `json:"removed,omitempty"`
+	Changed   []string `json:"changed,omitempty"`
+	Unchanged int      `json:"unchanged"`
 }
 
 // CatalogSyncResult is the unified result returned by SyncService and catalog APIs.
 type CatalogSyncResult struct {
-	Mode                 string                           `json:"mode"`
-	Status               string                           `json:"status"`
-	Trigger              string                           `json:"trigger,omitempty"`
-	RequestedBy          string                           `json:"requested_by,omitempty"`
-	RunID                string                           `json:"run_id,omitempty"`
-	SnapshotID           string                           `json:"snapshot_id,omitempty"`
-	PreviousSnapshotID   string                           `json:"previous_snapshot_id,omitempty"`
-	EntriesCount         int                              `json:"entries_count"`
-	Sources              []OfficialPricingSource          `json:"sources,omitempty"`
-	Counts               map[string]int                   `json:"counts,omitempty"`
-	Errors               map[string]string                `json:"errors,omitempty"`
-	FreshCount           int                              `json:"fresh_count,omitempty"`
-	CarriedCount         int                              `json:"carried_count,omitempty"`
-	StaleCount           int                              `json:"stale_count,omitempty"`
-	RemovedCount         int                              `json:"removed_count,omitempty"`
-	MetadataSync         *OfficialModelMetadataSyncResult `json:"metadata_sync,omitempty"`
-	Diff                 *CatalogSyncDiff                 `json:"diff,omitempty"`
-	RuntimeRevision      int64                            `json:"runtime_revision,omitempty"`
-	Calibrated           bool                             `json:"calibrated,omitempty"`
-	LegacyMigrationSkipped bool                           `json:"legacy_migration_skipped"`
+	Mode                   string                           `json:"mode"`
+	Status                 string                           `json:"status"`
+	Trigger                string                           `json:"trigger,omitempty"`
+	RequestedBy            string                           `json:"requested_by,omitempty"`
+	RunID                  string                           `json:"run_id,omitempty"`
+	SnapshotID             string                           `json:"snapshot_id,omitempty"`
+	PreviousSnapshotID     string                           `json:"previous_snapshot_id,omitempty"`
+	CandidateHash          string                           `json:"candidate_hash,omitempty"`
+	SourceManifest         string                           `json:"source_manifest,omitempty"`
+	EntriesCount           int                              `json:"entries_count"`
+	Sources                []OfficialPricingSource          `json:"sources,omitempty"`
+	Counts                 map[string]int                   `json:"counts,omitempty"`
+	Errors                 map[string]string                `json:"errors,omitempty"`
+	DisabledProviders      map[string]string                `json:"disabled_providers,omitempty"`
+	SuspectProviders       []string                         `json:"suspect_providers,omitempty"`
+	FreshCount             int                              `json:"fresh_count,omitempty"`
+	CarriedCount           int                              `json:"carried_count,omitempty"`
+	StaleCount             int                              `json:"stale_count,omitempty"`
+	RetiredCount           int                              `json:"retired_count,omitempty"`
+	RemovedCount           int                              `json:"removed_count,omitempty"`
+	MetadataSync           *OfficialModelMetadataSyncResult `json:"metadata_sync,omitempty"`
+	Diff                   *CatalogSyncDiff                 `json:"diff,omitempty"`
+	RuntimeRevision        int64                            `json:"runtime_revision,omitempty"`
+	ExpectedRevision       int64                            `json:"expected_revision,omitempty"`
+	Calibrated             bool                             `json:"calibrated,omitempty"`
+	LegacyMigrationSkipped bool                             `json:"legacy_migration_skipped"`
 }
 
 // CatalogSyncStatus is the read model for GET /api/catalog/status.
@@ -197,42 +205,31 @@ func runCatalogSyncPricing(ctx context.Context, req CatalogSyncRequest, reconcil
 		Errors:                 map[string]string{},
 		LegacyMigrationSkipped: true,
 	}
-	previousID, _ := model.GetActiveOfficialPricingSnapshotID()
-	result.PreviousSnapshotID = previousID
 
-	entries, pricingResult, err := FetchOfficialPricing(ctx, snapshotID, sources)
-	if pricingResult != nil {
-		result.Counts = pricingResult.Counts
-		result.Errors = cloneStringMap(pricingResult.Errors)
-	}
+	manifest, err := BuildCatalogCandidateManifest(ctx, snapshotID, CatalogCandidateBuildOptions{
+		RunID:     req.RunID,
+		Sources:   sources,
+		Approvals: req.SuspectApprovals,
+	})
+	applyCandidateManifestToResult(result, manifest)
 	if err != nil {
 		result.Status = CatalogSyncStatusFailed
 		_ = model.RecordFailedOfficialPricingSnapshot(snapshotID, officialPricingSourcesText(sources), err)
 		return result, err
 	}
-
-	rows := officialPricingRowsFromEntries(snapshotID, entries)
-	rows, err = mergeOfficialPricingRows(snapshotID, rows, result.Errors, pricingResult)
-	if err != nil {
-		result.Status = CatalogSyncStatusFailed
-		_ = model.RecordFailedOfficialPricingSnapshot(snapshotID, officialPricingSourcesText(sources), err)
-		return result, err
-	}
-	if pricingResult != nil {
-		result.FreshCount = pricingResult.FreshCount
-		result.CarriedCount = pricingResult.CarriedCount
-		result.StaleCount = pricingResult.StaleCount
-		result.RemovedCount = pricingResult.RemovedCount
-	}
-	if len(rows) == 0 {
+	if manifest == nil || len(manifest.Rows) == 0 {
 		err = fmt.Errorf("official pricing sync produced no rows")
 		result.Status = CatalogSyncStatusFailed
 		_ = model.RecordFailedOfficialPricingSnapshot(snapshotID, officialPricingSourcesText(sources), err)
 		return result, err
 	}
 
+	// Unapproved suspect providers do not block activation of carried state, but
+	// surface as suspect status for operators. Fresh suspect rows are only
+	// accepted when approval matched (already applied in assemble).
+	rows := manifest.Rows
 	result.EntriesCount = len(rows)
-	result.Diff = buildCatalogSyncDiff(mustActiveOfficialRows(), rows)
+	result.Diff = manifest.Diff
 
 	if err := model.ReplaceActiveOfficialPricing(snapshotID, officialPricingSourcesText(sources), rows); err != nil {
 		result.Status = CatalogSyncStatusFailed
@@ -241,6 +238,8 @@ func runCatalogSyncPricing(ctx context.Context, req CatalogSyncRequest, reconcil
 
 	var reconciliationErrors []error
 	if reconcileMetadata {
+		// C1 keeps the compatibility metadata path; Phase D stops overwrites.
+		// Activation must not leave a second active price writer.
 		metadataResult, metadataErr := syncOfficialModelMetadataRows(rows)
 		if metadataErr != nil {
 			result.Errors["metadata"] = metadataErr.Error()
@@ -249,9 +248,6 @@ func runCatalogSyncPricing(ctx context.Context, req CatalogSyncRequest, reconcil
 			result.MetadataSync = metadataResult
 		}
 	}
-
-	// Legacy option migration is intentionally outside the recurring hot path.
-	// Use an explicit maintenance command if still needed.
 
 	if refreshErr := model.RefreshPricingRuntime(); refreshErr != nil {
 		result.Errors["runtime"] = refreshErr.Error()
@@ -273,7 +269,11 @@ func runCatalogSyncPricing(ctx context.Context, req CatalogSyncRequest, reconcil
 		result.Status = CatalogSyncStatusCommittedReconciliationPend
 		return result, fmt.Errorf("official pricing snapshot %s was committed, but reconciliation failed; automatic retry is pending: %w", snapshotID, errors.Join(reconciliationErrors...))
 	}
-	result.Status = CatalogSyncStatusSucceeded
+	if len(result.SuspectProviders) > 0 {
+		result.Status = CatalogSyncStatusSucceeded
+	} else {
+		result.Status = CatalogSyncStatusSucceeded
+	}
 	return result, nil
 }
 
@@ -294,48 +294,103 @@ func runCatalogSyncDryRun(ctx context.Context, req CatalogSyncRequest) (*Catalog
 		Errors:                 map[string]string{},
 		LegacyMigrationSkipped: true,
 	}
-	previousID, _ := model.GetActiveOfficialPricingSnapshotID()
-	result.PreviousSnapshotID = previousID
 
 	beforeActive, _ := model.GetActiveOfficialPricingRows()
 	beforeOverrides, _ := model.GetAllModelPricingOverrides()
 	beforeRevision, _ := model.GetPricingRuntimeRevision()
+	beforeSourceStates, _ := model.ListCatalogSourceStates()
 
-	entries, pricingResult, err := FetchOfficialPricing(ctx, snapshotID, sources)
-	if pricingResult != nil {
-		result.Counts = pricingResult.Counts
-		result.Errors = cloneStringMap(pricingResult.Errors)
-		result.FreshCount = pricingResult.FreshCount
-	}
+	manifest, err := BuildCatalogCandidateManifest(ctx, snapshotID, CatalogCandidateBuildOptions{
+		RunID:     req.RunID,
+		Sources:   sources,
+		Approvals: req.SuspectApprovals,
+	})
+	applyCandidateManifestToResult(result, manifest)
 	if err != nil {
 		result.Status = CatalogSyncStatusFailed
+		// Preview must still fail closed without mutating active state.
+		afterActive, _ := model.GetActiveOfficialPricingRows()
+		afterOverrides, _ := model.GetAllModelPricingOverrides()
+		afterRevision, _ := model.GetPricingRuntimeRevision()
+		if len(beforeActive) != len(afterActive) || len(beforeOverrides) != len(afterOverrides) || beforeRevision != afterRevision {
+			return result, fmt.Errorf("dry-run mutated pricing SSOT tables: %w", err)
+		}
 		return result, err
 	}
-	// Use a throwaway result bucket for merge counters so dry-run never mutates
-	// production state while still computing the candidate set.
-	mergeResult := &OfficialPricingSyncResult{Errors: map[string]string{}, Counts: map[string]int{}}
-	rows := officialPricingRowsFromEntries(snapshotID, entries)
-	rows, err = mergeOfficialPricingRows(snapshotID, rows, result.Errors, mergeResult)
-	if err != nil {
-		result.Status = CatalogSyncStatusFailed
-		return result, err
+	if manifest != nil {
+		result.EntriesCount = len(manifest.Rows)
+		result.Diff = manifest.Diff
 	}
-	result.FreshCount = mergeResult.FreshCount
-	result.CarriedCount = mergeResult.CarriedCount
-	result.StaleCount = mergeResult.StaleCount
-	result.RemovedCount = mergeResult.RemovedCount
-	result.EntriesCount = len(rows)
-	result.Diff = buildCatalogSyncDiff(beforeActive, rows)
 
 	afterActive, _ := model.GetActiveOfficialPricingRows()
 	afterOverrides, _ := model.GetAllModelPricingOverrides()
 	afterRevision, _ := model.GetPricingRuntimeRevision()
-	if len(beforeActive) != len(afterActive) || len(beforeOverrides) != len(afterOverrides) || beforeRevision != afterRevision {
+	afterSourceStates, _ := model.ListCatalogSourceStates()
+	if len(beforeActive) != len(afterActive) ||
+		len(beforeOverrides) != len(afterOverrides) ||
+		beforeRevision != afterRevision ||
+		!catalogSourceStatesUnchanged(beforeSourceStates, afterSourceStates) {
 		result.Status = CatalogSyncStatusFailed
 		return result, fmt.Errorf("dry-run mutated pricing SSOT tables")
 	}
 	result.RuntimeRevision = afterRevision
+	result.Status = CatalogSyncStatusDryRun
 	return result, nil
+}
+
+func applyCandidateManifestToResult(result *CatalogSyncResult, manifest *CatalogCandidateManifest) {
+	if result == nil || manifest == nil {
+		return
+	}
+	result.SnapshotID = manifest.SnapshotID
+	result.PreviousSnapshotID = manifest.PreviousSnapshotID
+	result.CandidateHash = manifest.CandidateHash
+	result.SourceManifest = manifest.SourceManifestJSON
+	result.ExpectedRevision = manifest.ExpectedRevision
+	result.Counts = cloneStringIntMap(manifest.Counts)
+	result.Errors = cloneStringMap(manifest.Errors)
+	result.DisabledProviders = cloneStringMap(manifest.DisabledProviders)
+	result.SuspectProviders = append([]string(nil), manifest.SuspectProviders...)
+	result.FreshCount = manifest.FreshCount
+	result.CarriedCount = manifest.CarriedCount
+	result.StaleCount = manifest.StaleCount
+	result.RetiredCount = manifest.RetiredCount
+}
+
+func catalogSourceStatesUnchanged(before, after []model.CatalogSourceState) bool {
+	if len(before) != len(after) {
+		return false
+	}
+	byProvider := make(map[string]model.CatalogSourceState, len(before))
+	for _, state := range before {
+		byProvider[state.Provider] = state
+	}
+	for _, state := range after {
+		prev, ok := byProvider[state.Provider]
+		if !ok {
+			return false
+		}
+		if prev.Enabled != state.Enabled ||
+			prev.Version != state.Version ||
+			prev.LastSuccessCount != state.LastSuccessCount ||
+			prev.LastSuccessContentHash != state.LastSuccessContentHash ||
+			prev.ApprovedSuspectHash != state.ApprovedSuspectHash ||
+			prev.LastResult != state.LastResult {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneStringIntMap(in map[string]int) map[string]int {
+	if len(in) == 0 {
+		return map[string]int{}
+	}
+	out := make(map[string]int, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
 }
 
 func (r *CatalogSyncResult) ProviderCountsFill(rows []model.OfficialModelPrice) {
@@ -356,37 +411,7 @@ func mustActiveOfficialRows() []model.OfficialModelPrice {
 }
 
 func buildCatalogSyncDiff(previous, next []model.OfficialModelPrice) *CatalogSyncDiff {
-	prevByName := make(map[string]model.OfficialModelPrice, len(previous))
-	for _, row := range previous {
-		prevByName[row.ModelName] = row
-	}
-	nextByName := make(map[string]model.OfficialModelPrice, len(next))
-	for _, row := range next {
-		nextByName[row.ModelName] = row
-	}
-
-	diff := &CatalogSyncDiff{}
-	for name, row := range nextByName {
-		prev, ok := prevByName[name]
-		if !ok {
-			diff.Added = append(diff.Added, name)
-			continue
-		}
-		if prev.ModelRatio != row.ModelRatio || prev.CompletionRatio != row.CompletionRatio || prev.Stale != row.Stale {
-			diff.Changed = append(diff.Changed, name)
-			continue
-		}
-		diff.Unchanged++
-	}
-	for name := range prevByName {
-		if _, ok := nextByName[name]; !ok {
-			diff.Removed = append(diff.Removed, name)
-		}
-	}
-	sort.Strings(diff.Added)
-	sort.Strings(diff.Changed)
-	sort.Strings(diff.Removed)
-	return diff
+	return buildExpandedCatalogSyncDiff(previous, next)
 }
 
 func cloneStringMap(in map[string]string) map[string]string {

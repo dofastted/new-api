@@ -112,15 +112,19 @@ type officialModelMetadataEntry struct {
 }
 
 type OfficialTokenPricing struct {
-	Provider             string
-	Model                string
-	SourceURL            string
-	InputUSDPerMTok      float64
-	OutputUSDPerMTok     float64
-	CacheReadUSDPerMTok  *float64
-	CacheWriteUSDPerMTok *float64
-	CacheReadRatio       *float64
-	CacheWriteRatio      *float64
+	Provider                 string
+	Model                    string
+	SourceURL                string
+	InputUSDPerMTok          float64
+	OutputUSDPerMTok         float64
+	CacheReadUSDPerMTok      *float64
+	CacheWriteUSDPerMTok     *float64 // compatibility: 5m default when split present
+	CacheWrite5mUSDPerMTok   *float64
+	CacheWrite1hUSDPerMTok   *float64
+	CacheReadRatio           *float64
+	CacheWriteRatio          *float64 // compatibility: 5m default
+	CacheWrite5mRatio        *float64
+	CacheWrite1hRatio        *float64
 }
 
 
@@ -479,26 +483,51 @@ func officialTokenPricingToRow(snapshotID string, entry OfficialTokenPricing) mo
 		ratio := *entry.CacheReadUSDPerMTok / entry.InputUSDPerMTok
 		cacheRatio = &ratio
 	}
-	createCacheRatio := entry.CacheWriteRatio
-	if createCacheRatio == nil && entry.CacheWriteUSDPerMTok != nil && entry.InputUSDPerMTok > 0 {
-		ratio := *entry.CacheWriteUSDPerMTok / entry.InputUSDPerMTok
-		createCacheRatio = &ratio
+	// Prefer explicit 5m/1h write prices; fall back to single cache-write field.
+	cacheWrite5m := entry.CacheWrite5mUSDPerMTok
+	cacheWrite1h := entry.CacheWrite1hUSDPerMTok
+	if cacheWrite5m == nil {
+		cacheWrite5m = entry.CacheWriteUSDPerMTok
+	}
+	createCache5mRatio := entry.CacheWrite5mRatio
+	if createCache5mRatio == nil {
+		createCache5mRatio = entry.CacheWriteRatio
+	}
+	if createCache5mRatio == nil && cacheWrite5m != nil && entry.InputUSDPerMTok > 0 {
+		ratio := *cacheWrite5m / entry.InputUSDPerMTok
+		createCache5mRatio = &ratio
+	}
+	createCache1hRatio := entry.CacheWrite1hRatio
+	if createCache1hRatio == nil && cacheWrite1h != nil && entry.InputUSDPerMTok > 0 {
+		ratio := *cacheWrite1h / entry.InputUSDPerMTok
+		createCache1hRatio = &ratio
+	}
+	// Compatibility: CreateCacheRatio / CacheWriteUSD track the 5m write path.
+	createCacheRatio := createCache5mRatio
+	cacheWriteCompat := cacheWrite5m
+	if cacheWriteCompat == nil {
+		cacheWriteCompat = entry.CacheWriteUSDPerMTok
 	}
 	return model.OfficialModelPrice{
-		SnapshotID:              snapshotID,
-		Provider:                entry.Provider,
-		ModelName:               strings.TrimSpace(entry.Model),
-		SourceURL:               entry.SourceURL,
-		InputUSDPerMTokens:      entry.InputUSDPerMTok,
-		OutputUSDPerMTokens:     entry.OutputUSDPerMTok,
-		CacheReadUSDPerMTokens:  entry.CacheReadUSDPerMTok,
-		CacheWriteUSDPerMTokens: entry.CacheWriteUSDPerMTok,
-		ModelRatio:              roundOfficialRatioValue(modelRatio),
-		CompletionRatio:         roundOfficialRatioValue(completionRatio),
-		CacheRatio:              roundOfficialRatioPointer(cacheRatio),
-		CreateCacheRatio:        roundOfficialRatioPointer(createCacheRatio),
-		Stale:                   false,
-		LastConfirmedAt:         common.GetTimestamp(),
+		SnapshotID:                snapshotID,
+		Provider:                  entry.Provider,
+		ModelName:                 strings.TrimSpace(entry.Model),
+		SourceURL:                 entry.SourceURL,
+		InputUSDPerMTokens:        entry.InputUSDPerMTok,
+		OutputUSDPerMTokens:       entry.OutputUSDPerMTok,
+		CacheReadUSDPerMTokens:    entry.CacheReadUSDPerMTok,
+		CacheWriteUSDPerMTokens:   cacheWriteCompat,
+		CacheWrite5mUSDPerMTokens: cacheWrite5m,
+		CacheWrite1hUSDPerMTokens: cacheWrite1h,
+		ModelRatio:                roundOfficialRatioValue(modelRatio),
+		CompletionRatio:           roundOfficialRatioValue(completionRatio),
+		CacheRatio:                roundOfficialRatioPointer(cacheRatio),
+		CreateCacheRatio:          roundOfficialRatioPointer(createCacheRatio),
+		CreateCache5mRatio:        roundOfficialRatioPointer(createCache5mRatio),
+		CreateCache1hRatio:        roundOfficialRatioPointer(createCache1hRatio),
+		Lifecycle:                 model.OfficialPriceLifecycleFresh,
+		Stale:                     false,
+		LastConfirmedAt:           common.GetTimestamp(),
 	}
 }
 
@@ -1116,6 +1145,7 @@ func ParseClaudeOfficialTokenPricing(reader io.Reader, sourceURL string) ([]Offi
 			continue
 		}
 		cells := strings.Split(trimmed, "|")
+		// | Model | Input | 5m Cache Writes | 1h Cache Writes | Cache Hits | Output |
 		if len(cells) < 7 {
 			continue
 		}
@@ -1124,7 +1154,8 @@ func ParseClaudeOfficialTokenPricing(reader io.Reader, sourceURL string) ([]Offi
 			continue
 		}
 		input, inputOK := parseUSDPerMTok(cells[2])
-		cacheWrite, cacheWriteOK := parseUSDPerMTok(cells[3])
+		cacheWrite5m, cacheWrite5mOK := parseUSDPerMTok(cells[3])
+		cacheWrite1h, cacheWrite1hOK := parseUSDPerMTok(cells[4])
 		cacheRead, cacheReadOK := parseUSDPerMTok(cells[5])
 		output, outputOK := parseUSDPerMTok(cells[6])
 		if !inputOK || !outputOK {
@@ -1137,24 +1168,35 @@ func ParseClaudeOfficialTokenPricing(reader io.Reader, sourceURL string) ([]Offi
 			cacheReadRatio = &ratio
 			cacheReadPrice = &cacheRead
 		}
-		var cacheWriteRatio *float64
-		var cacheWritePrice *float64
-		if cacheWriteOK && input > 0 {
-			ratio := cacheWrite / input
-			cacheWriteRatio = &ratio
-			cacheWritePrice = &cacheWrite
+		var cacheWrite5mRatio *float64
+		var cacheWrite5mPrice *float64
+		if cacheWrite5mOK && input > 0 {
+			ratio := cacheWrite5m / input
+			cacheWrite5mRatio = &ratio
+			cacheWrite5mPrice = &cacheWrite5m
+		}
+		var cacheWrite1hRatio *float64
+		var cacheWrite1hPrice *float64
+		if cacheWrite1hOK && input > 0 {
+			ratio := cacheWrite1h / input
+			cacheWrite1hRatio = &ratio
+			cacheWrite1hPrice = &cacheWrite1h
 		}
 		for _, modelID := range modelIDs {
 			entries = append(entries, OfficialTokenPricing{
-				Provider:             OfficialPricingProviderClaude,
-				Model:                modelID,
-				SourceURL:            sourceURL,
-				InputUSDPerMTok:      input,
-				OutputUSDPerMTok:     output,
-				CacheReadUSDPerMTok:  cacheReadPrice,
-				CacheWriteUSDPerMTok: cacheWritePrice,
-				CacheReadRatio:       cacheReadRatio,
-				CacheWriteRatio:      cacheWriteRatio,
+				Provider:               OfficialPricingProviderClaude,
+				Model:                  modelID,
+				SourceURL:              sourceURL,
+				InputUSDPerMTok:        input,
+				OutputUSDPerMTok:       output,
+				CacheReadUSDPerMTok:    cacheReadPrice,
+				CacheWriteUSDPerMTok:   cacheWrite5mPrice, // compat: 5m default
+				CacheWrite5mUSDPerMTok: cacheWrite5mPrice,
+				CacheWrite1hUSDPerMTok: cacheWrite1hPrice,
+				CacheReadRatio:         cacheReadRatio,
+				CacheWriteRatio:        cacheWrite5mRatio,
+				CacheWrite5mRatio:      cacheWrite5mRatio,
+				CacheWrite1hRatio:      cacheWrite1hRatio,
 			})
 		}
 	}

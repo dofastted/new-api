@@ -46,12 +46,16 @@ func TestSyncService_DryRunHasNoWrites(t *testing.T) {
 	beforeRevision, err := model.GetPricingRuntimeRevision()
 	require.NoError(t, err)
 
-	// Dry-run with offline fetch fails closed and must not mutate SSOT.
-	_, err = RunCatalogSync(context.Background(), CatalogSyncRequest{
+	// Offline fetch with previous rows carries stale candidates; dry-run must not
+	// mutate SSOT (active rows, overrides, revision, source baselines).
+	result, err := RunCatalogSync(context.Background(), CatalogSyncRequest{
 		Mode:    CatalogSyncModeDryRun,
 		Trigger: "test",
 	})
-	require.Error(t, err)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.Equal(t, CatalogSyncStatusDryRun, result.Status)
+	assert.Greater(t, result.CarriedCount, 0)
 
 	afterRows, err := model.GetActiveOfficialPricingRows()
 	require.NoError(t, err)
@@ -62,6 +66,8 @@ func TestSyncService_DryRunHasNoWrites(t *testing.T) {
 	assert.Equal(t, len(beforeRows), len(afterRows))
 	assert.Equal(t, len(beforeOverrides), len(afterOverrides))
 	assert.Equal(t, beforeRevision, afterRevision)
+	// Active snapshot id unchanged.
+	assert.Equal(t, "op_before_dry_run", afterRows[0].SnapshotID)
 }
 
 func TestSyncService_MetadataOnlyUsesActiveSnapshot(t *testing.T) {
