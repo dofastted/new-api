@@ -280,3 +280,134 @@ func TestModelPricingConfigFromOfficialIncludes5m1h(t *testing.T) {
 	assert.Equal(t, 2.0, *cfg.CreateCache1hRatio)
 	assert.Equal(t, 1.25, *cfg.CreateCacheRatio)
 }
+
+func TestWriteLocalCompletePriceRejectsAliasAndNoOpsUnchanged(t *testing.T) {
+	prepareCompleteLocalPriceTest(t)
+
+	snapshotID := "op_e1_alias_boundary"
+	require.NoError(t, DB.Create(&OfficialPricingSnapshot{
+		SnapshotID: snapshotID,
+		Status:     OfficialPricingSnapshotStatusSucceeded,
+	}).Error)
+	require.NoError(t, DB.Model(&PricingRuntimeState{}).
+		Where("id = ?", PricingRuntimeStateSingletonID).
+		Update("active_official_snapshot_id", snapshotID).Error)
+	require.NoError(t, DB.Create(&CatalogModelAlias{
+		SnapshotID:           snapshotID,
+		NormalizedExpression: "gpt-alias-write",
+		MatchKind:            CatalogAliasMatchExact,
+		CanonicalModelID:     "gpt-canonical-write",
+		Source:               CatalogAliasSourceOfficial,
+	}).Error)
+
+	complete, err := NormalizeCompleteModelPricingConfig(ModelPricingConfig{
+		Mode:            ModelPricingModePerToken,
+		Ratio:           floatPtr(3),
+		CompletionRatio: floatPtr(6),
+	})
+	require.NoError(t, err)
+
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		_, err := WriteLocalCompletePriceTx(tx, LocalPriceWriteOptions{
+			CanonicalModelID: "gpt-alias-write",
+			Config:           complete,
+			Actor:            "tester",
+		})
+		return err
+	})
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrAliasSpecificLocalPrice))
+
+	// Migration entry may still write historical alias keys.
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		_, err := WriteLegacyAliasLocalPriceTx(tx, LocalPriceWriteOptions{
+			CanonicalModelID: "gpt-alias-write",
+			Config:           complete,
+			Actor:            "migration",
+			AllowSparse:      true,
+		})
+		return err
+	}))
+
+	var written ModelPricingOverride
+	require.NoError(t, DB.Where("model_name = ?", "gpt-alias-write").First(&written).Error)
+	prevVersion := written.Version
+	prevRevision, err := GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	var auditBefore int64
+	require.NoError(t, DB.Model(&ModelPricingRevision{}).Where("canonical_model_id = ?", "gpt-alias-write").Count(&auditBefore).Error)
+
+	// Stale expected still fails even though payload is unchanged.
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		_, err := WriteLegacyAliasLocalPriceTx(tx, LocalPriceWriteOptions{
+			CanonicalModelID: "gpt-alias-write",
+			Config:           complete,
+			ExpectedVersion:  999,
+			AllowSparse:      true,
+		})
+		return err
+	})
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrLocalPriceVersionConflict))
+
+	// Matching CAS with unchanged content is a pure no-op.
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		item, err := WriteLegacyAliasLocalPriceTx(tx, LocalPriceWriteOptions{
+			CanonicalModelID:   "gpt-alias-write",
+			Config:             complete,
+			ExpectedConfigHash: written.ConfigHash,
+			ExpectedVersion:    written.Version,
+			AllowSparse:        true,
+		})
+		if err != nil {
+			return err
+		}
+		assert.Equal(t, prevVersion, item.Version)
+		return nil
+	}))
+	var auditAfter int64
+	require.NoError(t, DB.Model(&ModelPricingRevision{}).Where("canonical_model_id = ?", "gpt-alias-write").Count(&auditAfter).Error)
+	assert.Equal(t, auditBefore, auditAfter)
+	revAfter, err := GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	assert.Equal(t, prevRevision, revAfter)
+}
+
+func TestEnsureDefaultBillingModifierPolicyIdempotentAndConcurrent(t *testing.T) {
+	prepareCompleteLocalPriceTest(t)
+
+	// Wipe seeded row to exercise insert path.
+	require.NoError(t, DB.Where("1 = 1").Delete(&BillingModifierPolicyRevision{}).Error)
+	require.NoError(t, DB.Where("1 = 1").Delete(&BillingModifierPolicy{}).Error)
+
+	const workers = 8
+	errCh := make(chan error, workers)
+	for range workers {
+		go func() {
+			errCh <- EnsureDefaultBillingModifierPolicyTemplate()
+		}()
+	}
+	for range workers {
+		require.NoError(t, <-errCh)
+	}
+
+	var count int64
+	require.NoError(t, DB.Model(&BillingModifierPolicy{}).Where("policy_key = ?", BillingModifierPolicyKeyDefault).Count(&count).Error)
+	assert.Equal(t, int64(1), count)
+
+	var policy BillingModifierPolicy
+	require.NoError(t, DB.Where("policy_key = ?", BillingModifierPolicyKeyDefault).First(&policy).Error)
+	originalHash := policy.PolicyHash
+	require.NoError(t, DB.Model(&BillingModifierPolicy{}).Where("policy_key = ?", BillingModifierPolicyKeyDefault).Updates(map[string]any{
+		"policy_json": `{"schema_version":1,"origin":"operator"}`,
+		"policy_hash": "operator-edited",
+		"actor":       "operator",
+		"version":     2,
+	}).Error)
+
+	require.NoError(t, EnsureDefaultBillingModifierPolicyTemplate())
+	require.NoError(t, DB.Where("policy_key = ?", BillingModifierPolicyKeyDefault).First(&policy).Error)
+	assert.Equal(t, "operator-edited", policy.PolicyHash)
+	assert.Equal(t, "operator", policy.Actor)
+	assert.NotEqual(t, originalHash, policy.PolicyHash)
+}

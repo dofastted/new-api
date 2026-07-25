@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -167,7 +168,7 @@ func MarshalBillingModifierPolicyDocument(doc BillingModifierPolicyDocument) (st
 
 // EnsureDefaultBillingModifierPolicyTemplate seeds the default policy row from the
 // migration template when absent. It does not overwrite operator-edited policies
-// and does not cut runtime readers over.
+// and does not cut runtime readers over. Concurrent/repeated calls are idempotent.
 func EnsureDefaultBillingModifierPolicyTemplate() error {
 	return DB.Transaction(func(tx *gorm.DB) error {
 		return EnsureDefaultBillingModifierPolicyTemplateTx(tx)
@@ -175,6 +176,8 @@ func EnsureDefaultBillingModifierPolicyTemplate() error {
 }
 
 // EnsureDefaultBillingModifierPolicyTemplateTx is the transactional form of the seed.
+// It upserts with DoNothing on the unique policy_key, then re-reads so concurrent
+// seeders and fresh/upgrade re-runs never unique-conflict or clobber operator edits.
 func EnsureDefaultBillingModifierPolicyTemplateTx(tx *gorm.DB) error {
 	if tx == nil {
 		return fmt.Errorf("transaction is required")
@@ -182,6 +185,7 @@ func EnsureDefaultBillingModifierPolicyTemplateTx(tx *gorm.DB) error {
 	var existing BillingModifierPolicy
 	err := tx.Where("policy_key = ?", BillingModifierPolicyKeyDefault).First(&existing).Error
 	if err == nil {
+		// Operator-edited or previously seeded row: never overwrite.
 		return nil
 	}
 	if err != gorm.ErrRecordNotFound {
@@ -203,8 +207,29 @@ func EnsureDefaultBillingModifierPolicyTemplateTx(tx *gorm.DB) error {
 		CreatedAt:     now,
 		UpdatedAt:     now,
 	}
-	if err := tx.Create(&item).Error; err != nil {
+	if err := tx.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "policy_key"}},
+		DoNothing: true,
+	}).Create(&item).Error; err != nil {
 		return err
+	}
+	// Reload after potential concurrent create; if we did not win the insert, stop.
+	if err := tx.Where("policy_key = ?", BillingModifierPolicyKeyDefault).First(&existing).Error; err != nil {
+		return err
+	}
+	if existing.Actor != "system_migration_template" || existing.PolicyHash != hash {
+		// Another writer inserted first (or operator beat us); do not add a duplicate audit.
+		return nil
+	}
+	// Only the winner writes the seed audit. Use DoNothing-safe check by hash.
+	var auditCount int64
+	if err := tx.Model(&BillingModifierPolicyRevision{}).
+		Where("policy_key = ? AND new_policy_hash = ? AND reason = ?", BillingModifierPolicyKeyDefault, hash, "seed_migration_template").
+		Count(&auditCount).Error; err != nil {
+		return err
+	}
+	if auditCount > 0 {
+		return nil
 	}
 	audit := BillingModifierPolicyRevision{
 		PolicyKey:       BillingModifierPolicyKeyDefault,

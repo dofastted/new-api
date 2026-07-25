@@ -159,3 +159,155 @@ func TestListModelPricingHidesOrphansByDefault(t *testing.T) {
 	}
 	assert.True(t, orphanNames["orphan-only-model"])
 }
+
+func TestSaveModelPricingBatchUnchangedOfficialDoesNotFreeze(t *testing.T) {
+	prepareServiceCompletePricingTest(t)
+
+	snapshotID := "op_e1_nofreeze"
+	require.NoError(t, model.DB.Create(&model.OfficialPricingSnapshot{
+		SnapshotID: snapshotID,
+		Status:     model.OfficialPricingSnapshotStatusSucceeded,
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.OfficialModelPrice{
+		SnapshotID:      snapshotID,
+		Provider:        "openai",
+		ModelName:       "gpt-official-nofreeze",
+		ModelRatio:      2,
+		CompletionRatio: 4,
+		Active:          true,
+		Lifecycle:       model.OfficialPriceLifecycleFresh,
+	}).Error)
+	require.NoError(t, model.DB.Model(&model.PricingRuntimeState{}).
+		Where("id = ?", model.PricingRuntimeStateSingletonID).
+		Update("active_official_snapshot_id", snapshotID).Error)
+
+	prevRevision, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+
+	// Sparse payload that normalizes equal to official complete config.
+	result, err := SaveModelPricingBatch(context.Background(), ModelPricingBatchRequest{
+		Actor: "admin",
+		Upserts: []ModelPricingMutation{{
+			ModelName: "gpt-official-nofreeze",
+			Config: model.ModelPricingConfig{
+				Mode:            model.ModelPricingModePerToken,
+				Ratio:           pricingFloat(2),
+				CompletionRatio: pricingFloat(4),
+			},
+		}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 0, result.Updated)
+
+	var overrideCount int64
+	require.NoError(t, model.DB.Model(&model.ModelPricingOverride{}).
+		Where("model_name = ?", "gpt-official-nofreeze").Count(&overrideCount).Error)
+	assert.Zero(t, overrideCount)
+	revAfter, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	assert.Equal(t, prevRevision, revAfter)
+
+	// Intentional difference establishes local.
+	result, err = SaveModelPricingBatch(context.Background(), ModelPricingBatchRequest{
+		Actor: "admin",
+		Upserts: []ModelPricingMutation{{
+			ModelName: "gpt-official-nofreeze",
+			Config: model.ModelPricingConfig{
+				Mode:            model.ModelPricingModePerToken,
+				Ratio:           pricingFloat(9),
+				CompletionRatio: pricingFloat(4),
+			},
+		}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, result.Updated)
+	require.NoError(t, model.DB.Model(&model.ModelPricingOverride{}).
+		Where("model_name = ?", "gpt-official-nofreeze").Count(&overrideCount).Error)
+	assert.Equal(t, int64(1), overrideCount)
+
+	// Re-saving identical local content is a no-op (no extra audit/revision).
+	var row model.ModelPricingOverride
+	require.NoError(t, model.DB.Where("model_name = ?", "gpt-official-nofreeze").First(&row).Error)
+	var auditBefore int64
+	require.NoError(t, model.DB.Model(&model.ModelPricingRevision{}).
+		Where("canonical_model_id = ?", "gpt-official-nofreeze").Count(&auditBefore).Error)
+	revBeforeLocal, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	result, err = SaveModelPricingBatch(context.Background(), ModelPricingBatchRequest{
+		Actor: "admin",
+		Upserts: []ModelPricingMutation{{
+			ModelName:          "gpt-official-nofreeze",
+			ExpectedConfigHash: row.ConfigHash,
+			ExpectedVersion:    row.Version,
+			Config: model.ModelPricingConfig{
+				Mode:            model.ModelPricingModePerToken,
+				Ratio:           pricingFloat(9),
+				CompletionRatio: pricingFloat(4),
+			},
+		}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 0, result.Updated)
+	var auditAfter int64
+	require.NoError(t, model.DB.Model(&model.ModelPricingRevision{}).
+		Where("canonical_model_id = ?", "gpt-official-nofreeze").Count(&auditAfter).Error)
+	assert.Equal(t, auditBefore, auditAfter)
+	revAfterLocal, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	assert.Equal(t, revBeforeLocal, revAfterLocal)
+}
+
+func TestSaveModelPricingBatchRejectsDirectAliasWrite(t *testing.T) {
+	prepareServiceCompletePricingTest(t)
+
+	snapshotID := "op_e1_service_alias"
+	require.NoError(t, model.DB.Create(&model.OfficialPricingSnapshot{
+		SnapshotID: snapshotID,
+		Status:     model.OfficialPricingSnapshotStatusSucceeded,
+	}).Error)
+	require.NoError(t, model.DB.Model(&model.PricingRuntimeState{}).
+		Where("id = ?", model.PricingRuntimeStateSingletonID).
+		Update("active_official_snapshot_id", snapshotID).Error)
+	require.NoError(t, model.DB.Create(&model.CatalogModelAlias{
+		SnapshotID:           snapshotID,
+		NormalizedExpression: "svc-alias",
+		MatchKind:            model.CatalogAliasMatchExact,
+		CanonicalModelID:     "svc-canonical",
+		Source:               model.CatalogAliasSourceOfficial,
+	}).Error)
+
+	// Service resolves alias → canonical before write, so mutation by alias is OK
+	// and lands on the family row.
+	result, err := SaveModelPricingBatch(context.Background(), ModelPricingBatchRequest{
+		Actor: "admin",
+		Upserts: []ModelPricingMutation{{
+			ModelName: "svc-alias",
+			Config: model.ModelPricingConfig{
+				Mode:            model.ModelPricingModePerToken,
+				Ratio:           pricingFloat(2),
+				CompletionRatio: pricingFloat(2),
+			},
+		}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, result.Updated)
+	var rows []model.ModelPricingOverride
+	require.NoError(t, model.DB.Find(&rows).Error)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "svc-canonical", rows[0].ModelName)
+
+	// Direct model boundary still rejects alias keys.
+	err = model.DB.Transaction(func(tx *gorm.DB) error {
+		_, err := model.WriteLocalCompletePriceTx(tx, model.LocalPriceWriteOptions{
+			CanonicalModelID: "svc-alias",
+			Config: model.ModelPricingConfig{
+				Mode:            model.ModelPricingModePerToken,
+				Ratio:           pricingFloat(3),
+				CompletionRatio: pricingFloat(3),
+			},
+		})
+		return err
+	})
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, model.ErrAliasSpecificLocalPrice))
+}

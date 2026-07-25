@@ -110,14 +110,19 @@ type LocalPriceWriteOptions struct {
 	// AllowSparse is only for legacy migration/test fixtures. Admin edit path
 	// must leave this false so complete validation is enforced.
 	AllowSparse bool
+	// AllowAliasKey permits writing under a non-canonical alias key. Only the
+	// migration-specific entry WriteLegacyAliasLocalPriceTx may set this; ordinary
+	// writers must target the generation-bound canonical identity.
+	AllowAliasKey bool
 }
 
 // UpsertModelPricingOverrideTx writes a local price under modelName.
 // Prefer WriteLocalCompletePriceTx for admin edit flow (canonical + complete + CAS + audit).
-// This helper remains for migration/tests; it records config_hash/version but does not
-// enforce complete schema (AllowSparse) so legacy fixtures keep working until E3.
+// This helper remains for migration/tests and may write historical alias keys via
+// WriteLegacyAliasLocalPriceTx; ordinary admin writers must not use it to bypass
+// the canonical boundary.
 func UpsertModelPricingOverrideTx(tx *gorm.DB, modelName string, cfg ModelPricingConfig, origin string) error {
-	_, err := WriteLocalCompletePriceTx(tx, LocalPriceWriteOptions{
+	_, err := WriteLegacyAliasLocalPriceTx(tx, LocalPriceWriteOptions{
 		CanonicalModelID: modelName,
 		Config:           cfg,
 		Origin:           origin,
@@ -127,8 +132,19 @@ func UpsertModelPricingOverrideTx(tx *gorm.DB, modelName string, cfg ModelPricin
 	return err
 }
 
+// WriteLegacyAliasLocalPriceTx is the migration-only entry that may read/write
+// historical alias-keyed current rows. Ordinary admin/service writers must use
+// WriteLocalCompletePriceTx, which rejects non-canonical keys.
+func WriteLegacyAliasLocalPriceTx(tx *gorm.DB, opts LocalPriceWriteOptions) (*ModelPricingOverride, error) {
+	opts.AllowAliasKey = true
+	return WriteLocalCompletePriceTx(tx, opts)
+}
+
 // WriteLocalCompletePriceTx persists one current local price for a canonical family
 // with immutable old/new audit and atomic pricing revision bump in the same tx.
+// Expected hash/version CAS is evaluated before any no-op short-circuit so stale
+// concurrent writers still fail closed. Unchanged content returns the current row
+// without audit/revision writes.
 func WriteLocalCompletePriceTx(tx *gorm.DB, opts LocalPriceWriteOptions) (*ModelPricingOverride, error) {
 	if tx == nil {
 		return nil, fmt.Errorf("transaction is required")
@@ -136,6 +152,15 @@ func WriteLocalCompletePriceTx(tx *gorm.DB, opts LocalPriceWriteOptions) (*Model
 	canonical := strings.TrimSpace(opts.CanonicalModelID)
 	if canonical == "" {
 		return nil, fmt.Errorf("canonical model id is required")
+	}
+	if !opts.AllowAliasKey {
+		resolved, err := ResolveCanonicalModelIDTx(tx, canonical)
+		if err != nil {
+			return nil, err
+		}
+		if resolved != canonical {
+			return nil, ErrAliasSpecificLocalPrice
+		}
 	}
 	origin := strings.TrimSpace(opts.Origin)
 	if origin == "" {
@@ -176,6 +201,7 @@ func WriteLocalCompletePriceTx(tx *gorm.DB, opts LocalPriceWriteOptions) (*Model
 	}
 	found := err == nil
 
+	// CAS first: stale expected must fail even when the payload would no-op.
 	if found {
 		if opts.ExpectedVersion > 0 && existing.Version != opts.ExpectedVersion {
 			return nil, ErrLocalPriceVersionConflict
@@ -200,6 +226,26 @@ func WriteLocalCompletePriceTx(tx *gorm.DB, opts LocalPriceWriteOptions) (*Model
 		}
 	} else if opts.ExpectedVersion > 0 || strings.TrimSpace(opts.ExpectedConfigHash) != "" {
 		return nil, ErrLocalPriceVersionConflict
+	}
+
+	// No-op only after CAS: unchanged content must not write current/audit/revision.
+	if found {
+		currentHash := strings.TrimSpace(existing.ConfigHash)
+		if currentHash == "" {
+			if oldCfg, ok, parseErr := ParseModelPricingConfig(existing.PricingConfig); parseErr == nil && ok {
+				if h, hashErr := ModelPricingConfigHash(oldCfg); hashErr == nil {
+					currentHash = h
+				}
+			}
+		}
+		if currentHash == newHash {
+			return &existing, nil
+		}
+		if oldCfg, ok, parseErr := ParseModelPricingConfig(existing.PricingConfig); parseErr == nil && ok {
+			if ModelPricingConfigsEqual(oldCfg, cfg) {
+				return &existing, nil
+			}
+		}
 	}
 
 	now := common.GetTimestamp()

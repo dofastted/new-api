@@ -87,11 +87,24 @@ func TestCatalogFoundation_FreshMigration(t *testing.T) {
 		CanonicalModelID: "model-x",
 		Actor:            "tester",
 	}).Error)
+	// Default policy is seeded by EnsureDefaultBillingModifierPolicyTemplate;
+	// verify it and insert a non-default key to prove the table accepts rows.
+	var seededPolicy BillingModifierPolicy
+	require.NoError(t, db.Where("policy_key = ?", BillingModifierPolicyKeyDefault).First(&seededPolicy).Error)
+	assert.NotEmpty(t, seededPolicy.PolicyHash)
+	assert.Equal(t, "system_migration_template", seededPolicy.Actor)
 	require.NoError(t, db.Create(&BillingModifierPolicy{
-		PolicyKey:   "default",
+		PolicyKey:   "operator-scope",
 		PolicyJSON:  `{}`,
 		PolicyHash:  "empty",
 	}).Error)
+	// Repeat seed must remain idempotent and not clobber operator-scope or default.
+	require.NoError(t, EnsureDefaultBillingModifierPolicyTemplate())
+	var defaultCount int64
+	require.NoError(t, db.Model(&BillingModifierPolicy{}).Where("policy_key = ?", BillingModifierPolicyKeyDefault).Count(&defaultCount).Error)
+	assert.Equal(t, int64(1), defaultCount)
+	require.NoError(t, db.Where("policy_key = ?", BillingModifierPolicyKeyDefault).First(&seededPolicy).Error)
+	assert.Equal(t, "system_migration_template", seededPolicy.Actor)
 	require.NoError(t, db.Create(&ChannelPricingImportCandidate{
 		CandidateID:   "cand-1",
 		ChannelID:     1,

@@ -191,8 +191,9 @@ func SaveModelPricingBatchTx(tx *gorm.DB, request ModelPricingBatchRequest) (*Mo
 		canonical := canonicalByRequest[mutation.ModelName]
 
 		base := model.ModelPricingConfig{}
-		if existing, ok := localByCanonical[canonical]; ok {
-			if cfg, valid, err := model.ParseModelPricingConfig(existing.PricingConfig); err != nil {
+		existingLocal, hasLocal := localByCanonical[canonical]
+		if hasLocal {
+			if cfg, valid, err := model.ParseModelPricingConfig(existingLocal.PricingConfig); err != nil {
 				return nil, fmt.Errorf("parse current local pricing for %s: %w", canonical, err)
 			} else if valid {
 				base = cfg
@@ -209,6 +210,24 @@ func SaveModelPricingBatchTx(tx *gorm.DB, request ModelPricingBatchRequest) (*Mo
 			return nil, fmt.Errorf("invalid complete pricing for %s: %w", mutation.ModelName, err)
 		}
 
+		// Preserve official authority: only establish a local row when the complete
+		// snapshot intentionally differs from current effective official and no
+		// local currently exists. Existing local with identical content no-ops
+		// inside WriteLocalCompletePriceTx (after CAS).
+		if !hasLocal {
+			if officialCfg, ok := lookupPricingValue(canonical, officialByName); ok {
+				officialComplete, oerr := model.NormalizeCompleteModelPricingConfig(officialCfg)
+				if oerr == nil && model.ModelPricingConfigsEqual(complete, officialComplete) {
+					continue
+				}
+			} else if officialCfg, ok := lookupPricingValue(mutation.ModelName, officialByName); ok {
+				officialComplete, oerr := model.NormalizeCompleteModelPricingConfig(officialCfg)
+				if oerr == nil && model.ModelPricingConfigsEqual(complete, officialComplete) {
+					continue
+				}
+			}
+		}
+
 		written, err := model.WriteLocalCompletePriceTx(tx, model.LocalPriceWriteOptions{
 			CanonicalModelID:   canonical,
 			Config:             complete,
@@ -221,6 +240,14 @@ func SaveModelPricingBatchTx(tx *gorm.DB, request ModelPricingBatchRequest) (*Mo
 		})
 		if err != nil {
 			return nil, err
+		}
+		// Detect true no-op: same version/hash as before means no current/audit write.
+		if hasLocal {
+			prevHash := strings.TrimSpace(existingLocal.ConfigHash)
+			if prevHash != "" && prevHash == strings.TrimSpace(written.ConfigHash) && existingLocal.Version == written.Version {
+				localByCanonical[canonical] = *written
+				continue
+			}
 		}
 		localByCanonical[canonical] = *written
 
