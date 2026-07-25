@@ -387,6 +387,45 @@ func EnsureCatalogFoundation() error {
 	return EnsureDefaultBillingModifierPolicyTemplate()
 }
 
+// RequireCatalogFoundationSchema verifies the additive catalog/pricing tables
+// already exist. It is read-only: no AutoMigrate, no seed, no foundation write.
+// Maintenance tools (pricing cutover inventory) must call this instead of
+// EnsureCatalogFoundation so generation cannot mutate the operator database.
+func RequireCatalogFoundationSchema() error {
+	if DB == nil {
+		return fmt.Errorf("database is not initialized")
+	}
+	required := []any{
+		&PricingRuntimeState{},
+		&ModelPricingOverride{},
+		&OfficialModelPrice{},
+		&OfficialPricingSnapshot{},
+		&CatalogModelAlias{},
+		&ModelPricingRevision{},
+		&BillingModifierPolicy{},
+		&BillingModifierPolicyRevision{},
+		&Ability{},
+		&Option{},
+	}
+	missing := make([]string, 0)
+	for _, m := range required {
+		if !DB.Migrator().HasTable(m) {
+			// Prefer table name from statement when available.
+			stmt := &gorm.Statement{DB: DB}
+			_ = stmt.Parse(m)
+			name := stmt.Schema.Table
+			if name == "" {
+				name = fmt.Sprintf("%T", m)
+			}
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("catalog foundation schema missing tables: %s; run application migration before pricing-cutover-manifest", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
 // RequireCatalogFoundation runs the production additive foundation migration on
 // the current global DB. Isolated tests that exercise pricing/catalog paths must
 // call this after AutoMigrate of legacy tables so they match production schema.

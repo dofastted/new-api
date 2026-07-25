@@ -1,6 +1,7 @@
 // Command pricing-cutover-manifest is an explicit maintenance tool that
 // inventorizes local pricing cutover candidates and writes deterministic
-// JSON+CSV artifacts. It never applies migrations and never schedules itself.
+// JSON+CSV artifacts. It never applies migrations, never seeds foundation
+// or policy rows, and never schedules itself.
 package main
 
 import (
@@ -15,7 +16,7 @@ import (
 
 func main() {
 	outputDir := flag.String("output", "", "directory for pricing-cutover-manifest.json and .csv (required)")
-	skipLogDB := flag.Bool("skip-log-db", false, "force usage_unknown without querying LOG_DB")
+	skipLogDB := flag.Bool("skip-log-db", false, "force usage_unknown without querying LOG_DB (also blocks destructive apply)")
 	flag.Parse()
 	if *outputDir == "" {
 		fmt.Fprintln(os.Stderr, "usage: pricing-cutover-manifest -output <dir> [--skip-log-db]")
@@ -30,8 +31,9 @@ func main() {
 		fmt.Fprintf(os.Stderr, "init log db failed: %v\n", err)
 		os.Exit(1)
 	}
-	if err := model.EnsureCatalogFoundation(); err != nil {
-		fmt.Fprintf(os.Stderr, "ensure catalog foundation failed: %v\n", err)
+	// Read-only schema preflight. Never AutoMigrate / Ensure / seed from this CLI.
+	if err := model.RequireCatalogFoundationSchema(); err != nil {
+		fmt.Fprintf(os.Stderr, "schema preflight failed (zero writes performed): %v\n", err)
 		os.Exit(1)
 	}
 
@@ -49,12 +51,15 @@ func main() {
 	}
 
 	fmt.Printf("manifest_hash=%s\n", manifest.ManifestHash)
-	fmt.Printf("candidates=%d blockers=%d routable=%d exact_unpriced=%d\n",
-		manifest.Counts.Candidates, manifest.Counts.Blockers, manifest.Counts.Routable, manifest.Counts.ExactUnpriced)
+	fmt.Printf("candidates=%d blockers=%d routable=%d classified=%d unclassified=%d exact_unpriced=%d\n",
+		manifest.Counts.Candidates, manifest.Counts.Blockers, manifest.Counts.Routable,
+		manifest.Counts.RoutableClassified, manifest.Counts.UnclassifiedRoutable, manifest.Counts.ExactUnpriced)
 	fmt.Printf("usage_unknown=%t blocks_destructive=%t\n", manifest.UsageUnknown, manifest.BlocksDestructive)
+	fmt.Printf("source_db_fingerprint=%s\n", manifest.SourceDBFingerprint)
+	fmt.Printf("log_db_fingerprint=%s\n", manifest.LogDBFingerprint)
 	fmt.Printf("json=%s\n", jsonPath)
 	fmt.Printf("csv=%s\n", csvPath)
-	if manifest.BlocksDestructive {
+	if manifest.BlocksDestructive || manifest.Counts.UnclassifiedRoutable > 0 {
 		// Non-zero exit signals operators that destructive Apply is blocked.
 		os.Exit(3)
 	}

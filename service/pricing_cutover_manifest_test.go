@@ -8,6 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -15,6 +16,7 @@ import (
 
 func prepareCutoverManifestTest(t *testing.T) {
 	t.Helper()
+	ratio_setting.InitRatioSettings()
 	require.NoError(t, model.DB.AutoMigrate(
 		&model.Model{},
 		&model.Vendor{},
@@ -40,6 +42,7 @@ func prepareCutoverManifestTest(t *testing.T) {
 		_ = model.LOG_DB.Where("1 = 1").Delete(&model.Log{}).Error
 	}
 }
+
 func seedReviewFixture26Routable10Unpriced(t *testing.T) {
 	t.Helper()
 	// Abilities join requires an enabled channel row.
@@ -114,23 +117,58 @@ func seedReviewFixture26Routable10Unpriced(t *testing.T) {
 		PricingConfig: `{"mode":"per-token","ratio":`,
 		Origin:        model.ModelPricingOverrideOriginAdmin,
 	}).Error)
+
+	// Unfinished task with billing context for complete target coverage.
+	require.NoError(t, model.DB.Create(&model.Task{
+		TaskID:   "task-unfinished-1",
+		Platform: "sora",
+		Status:   model.TaskStatusInProgress,
+		Properties: model.Properties{
+			OriginModelName: "suno_music",
+		},
+		PrivateData: model.TaskPrivateData{
+			BillingContext: &model.TaskBillingContext{
+				ModelPrice:      0.1,
+				PerCallBilling:  true,
+				OriginModelName: "suno_music",
+			},
+		},
+	}).Error)
 }
 
 func fixtureModelName(i int) string {
 	return fmt.Sprintf("fixture-routable-%02d", i)
 }
 
+func snapshotRelevantTableCounts(t *testing.T) map[string]int64 {
+	t.Helper()
+	out := map[string]int64{}
+	count := func(name string, m any) {
+		var n int64
+		require.NoError(t, model.DB.Model(m).Count(&n).Error)
+		out[name] = n
+	}
+	count("overrides", &model.ModelPricingOverride{})
+	count("official", &model.OfficialModelPrice{})
+	count("abilities", &model.Ability{})
+	count("policies", &model.BillingModifierPolicy{})
+	count("policy_revisions", &model.BillingModifierPolicyRevision{})
+	count("aliases", &model.CatalogModelAlias{})
+	count("tasks", &model.Task{})
+	count("options", &model.Option{})
+	if model.LOG_DB != nil {
+		var n int64
+		_ = model.LOG_DB.Model(&model.Log{}).Count(&n)
+		out["logs"] = n
+	}
+	return out
+}
+
 func TestGeneratePricingCutoverManifestDeterministicAndZeroWrite(t *testing.T) {
 	prepareCutoverManifestTest(t)
 	seedReviewFixture26Routable10Unpriced(t)
 
-	var overrideBefore, officialBefore, abilityBefore, logBefore int64
-	require.NoError(t, model.DB.Model(&model.ModelPricingOverride{}).Count(&overrideBefore).Error)
-	require.NoError(t, model.DB.Model(&model.OfficialModelPrice{}).Count(&officialBefore).Error)
-	require.NoError(t, model.DB.Model(&model.Ability{}).Count(&abilityBefore).Error)
-	if model.LOG_DB != nil {
-		_ = model.LOG_DB.Model(&model.Log{}).Count(&logBefore).Error
-	}
+	before := snapshotRelevantTableCounts(t)
 
 	m1, err := GeneratePricingCutoverManifest(PricingCutoverInventoryOptions{})
 	require.NoError(t, err)
@@ -139,8 +177,87 @@ func TestGeneratePricingCutoverManifestDeterministicAndZeroWrite(t *testing.T) {
 	assert.NotEmpty(t, m1.ManifestHash)
 	assert.Equal(t, 26, m1.Counts.Routable)
 	assert.Equal(t, 10, m1.Counts.ExactUnpriced)
+	assert.Equal(t, 0, m1.Counts.UnclassifiedRoutable)
+	assert.Equal(t, 26, m1.Counts.RoutableClassified)
 	assert.Greater(t, m1.Counts.Candidates, 0)
 	assert.NotEmpty(t, m1.ModifierPolicyHash)
+	assert.NotEmpty(t, m1.SourceDBFingerprint)
+	assert.NotEqual(t, "*gorm.DB", m1.SourceDBFingerprint)
+	assert.NotEmpty(t, m1.LogDBFingerprint)
+
+	// Every fixture routable name must appear with an explicit classification.
+	classified := map[string]string{}
+	for _, c := range m1.Candidates {
+		if !c.Routable {
+			continue
+		}
+		switch c.Source {
+		case CutoverSourceLocalOverride, CutoverSourceAliasConflict, CutoverSourceOfficialFresh,
+			CutoverSourceOfficialStale, CutoverSourceFallbackOnly, CutoverSourceImplicit37_5,
+			CutoverSourceModelsPricingConfig, CutoverSourceUnclassified:
+			if _, ok := classified[c.ModelName]; !ok {
+				classified[c.ModelName] = c.Source
+			}
+		}
+	}
+	for i := 1; i <= 26; i++ {
+		name := fixtureModelName(i)
+		src, ok := classified[name]
+		assert.True(t, ok, "routable %s must be classified by name", name)
+		assert.NotEqual(t, CutoverSourceUnclassified, src, "routable %s must not be unclassified", name)
+		if i == 1 {
+			// fixture-01 has local override (and alias conflict on fixture-alias).
+			assert.Contains(t, []string{CutoverSourceLocalOverride, CutoverSourceAliasConflict}, src)
+		} else if i <= 16 {
+			assert.Equal(t, CutoverSourceOfficialFresh, src, "fixture %s expected official_fresh", name)
+		} else {
+			assert.Equal(t, CutoverSourceImplicit37_5, src, "fixture %s expected implicit unpriced", name)
+		}
+	}
+
+	// Live policy row is inventory authority.
+	var policy model.BillingModifierPolicy
+	require.NoError(t, model.DB.Where("policy_key = ?", model.BillingModifierPolicyKeyDefault).First(&policy).Error)
+	assert.Equal(t, policy.PolicyHash, m1.ModifierPolicyHash)
+	assert.Equal(t, policy.Version, m1.ModifierPolicyVersion)
+
+	// Live ModelPrice map is inventoried (not defaults-only).
+	assert.Greater(t, m1.Counts.TaskPerCall, 0)
+	assert.Greater(t, m1.Counts.LegacyOption, 0)
+
+	// Unfinished task carries complete target + target revision.
+	var unfinishedSeen bool
+	for _, c := range m1.Candidates {
+		if c.Source == CutoverSourceUnfinishedTask {
+			unfinishedSeen = true
+			assert.NotEmpty(t, c.ConfigHash, "unfinished task must have target config hash")
+			require.NotNil(t, c.CompleteConfig)
+			assert.Equal(t, m1.PricingRevision, c.TargetPricingRevision)
+			assert.Equal(t, m1.ModifierPolicyHash, c.PolicyHash)
+		}
+	}
+	assert.True(t, unfinishedSeen)
+
+	// Legacy option source is explicitly assigned.
+	var legacySeen bool
+	for _, c := range m1.Candidates {
+		if c.Source == CutoverSourceLegacyOption {
+			legacySeen = true
+			assert.NotEmpty(t, c.ConfigHash)
+			break
+		}
+	}
+	assert.True(t, legacySeen)
+
+	// Modifier formula inventory present.
+	var formulaSeen bool
+	for _, c := range m1.Candidates {
+		if c.Source == CutoverSourceModifierFormula {
+			formulaSeen = true
+			break
+		}
+	}
+	assert.True(t, formulaSeen)
 
 	// Unresolved alias conflict + invalid config are blockers.
 	var hasAliasBlocker, hasInvalidBlocker bool
@@ -159,18 +276,10 @@ func TestGeneratePricingCutoverManifestDeterministicAndZeroWrite(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, m1.ManifestHash, m2.ManifestHash, "two runs on same data must match hash")
 	assert.Equal(t, len(m1.Candidates), len(m2.Candidates))
+	assert.Equal(t, m1.SourceDBFingerprint, m2.SourceDBFingerprint)
 
-	var overrideAfter, officialAfter, abilityAfter, logAfter int64
-	require.NoError(t, model.DB.Model(&model.ModelPricingOverride{}).Count(&overrideAfter).Error)
-	require.NoError(t, model.DB.Model(&model.OfficialModelPrice{}).Count(&officialAfter).Error)
-	require.NoError(t, model.DB.Model(&model.Ability{}).Count(&abilityAfter).Error)
-	if model.LOG_DB != nil {
-		_ = model.LOG_DB.Model(&model.Log{}).Count(&logAfter).Error
-	}
-	assert.Equal(t, overrideBefore, overrideAfter, "generation must not write overrides")
-	assert.Equal(t, officialBefore, officialAfter, "generation must not write official prices")
-	assert.Equal(t, abilityBefore, abilityAfter, "generation must not write abilities")
-	assert.Equal(t, logBefore, logAfter, "generation must not write logs")
+	after := snapshotRelevantTableCounts(t)
+	assert.Equal(t, before, after, "generation must not write primary tables")
 }
 
 func TestGeneratePricingCutoverManifestLogDBFailClosed(t *testing.T) {
@@ -181,6 +290,7 @@ func TestGeneratePricingCutoverManifestLogDBFailClosed(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, m.UsageUnknown)
 	assert.True(t, m.BlocksDestructive)
+	assert.Equal(t, "logdb=usage_unknown", m.LogDBFingerprint)
 	// Local candidates should carry fail-closed flags for destructive proposals.
 	var saw bool
 	for _, c := range m.Candidates {
@@ -191,6 +301,46 @@ func TestGeneratePricingCutoverManifestLogDBFailClosed(t *testing.T) {
 		}
 	}
 	assert.True(t, saw)
+}
+
+func TestGeneratePricingCutoverManifestSkipLogDBBlocksDestructive(t *testing.T) {
+	prepareCutoverManifestTest(t)
+	seedReviewFixture26Routable10Unpriced(t)
+
+	m, err := GeneratePricingCutoverManifest(PricingCutoverInventoryOptions{SkipLogDB: true})
+	require.NoError(t, err)
+	assert.True(t, m.UsageUnknown)
+	assert.True(t, m.BlocksDestructive)
+	assert.Equal(t, "logdb=usage_unknown", m.LogDBFingerprint)
+}
+
+func TestGeneratePricingCutoverManifestMissingPolicyProposedOnly(t *testing.T) {
+	prepareCutoverManifestTest(t)
+	seedReviewFixture26Routable10Unpriced(t)
+
+	require.NoError(t, model.DB.Where("1 = 1").Delete(&model.BillingModifierPolicyRevision{}).Error)
+	require.NoError(t, model.DB.Where("1 = 1").Delete(&model.BillingModifierPolicy{}).Error)
+
+	before := snapshotRelevantTableCounts(t)
+	m, err := GeneratePricingCutoverManifest(PricingCutoverInventoryOptions{SkipLogDB: true})
+	require.NoError(t, err)
+	after := snapshotRelevantTableCounts(t)
+	assert.Equal(t, before["policies"], after["policies"], "must not seed policy")
+	assert.Equal(t, int64(0), after["policies"])
+
+	var policyCandidate PricingCutoverCandidate
+	var found bool
+	for _, c := range m.Candidates {
+		if c.Source == CutoverSourceModifierPolicy {
+			policyCandidate = c
+			found = true
+			break
+		}
+	}
+	require.True(t, found)
+	assert.True(t, policyCandidate.Blocker)
+	assert.Equal(t, CutoverActionSeedPolicy, policyCandidate.ProposedAction)
+	assert.NotEmpty(t, policyCandidate.PolicyHash)
 }
 
 func TestWritePricingCutoverManifestArtifacts(t *testing.T) {
@@ -212,4 +362,11 @@ func TestWritePricingCutoverManifestArtifacts(t *testing.T) {
 	csvBytes, err := os.ReadFile(csvPath)
 	require.NoError(t, err)
 	assert.Contains(t, string(csvBytes), "source,model_name,canonical_target")
+	assert.Contains(t, string(csvBytes), "target_pricing_revision")
+}
+
+func TestRequireCatalogFoundationSchemaReadOnly(t *testing.T) {
+	// Happy path after foundation exists.
+	prepareCutoverManifestTest(t)
+	require.NoError(t, model.RequireCatalogFoundationSchema())
 }
