@@ -29,10 +29,12 @@ func setupCatalogActivationTestDB(t *testing.T) {
 	DB = db
 	LOG_DB = db
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	prevStore := pricingruntime.Global.SnapshotForTest()
+	pricingruntime.Global.ClearForTest()
 	t.Cleanup(func() {
 		DB = oldDB
 		LOG_DB = oldLogDB
-		pricingruntime.Global.ClearForTest()
+		pricingruntime.Global.RestoreForTest(prevStore)
 		_ = sqlDB.Close()
 	})
 
@@ -49,7 +51,6 @@ func setupCatalogActivationTestDB(t *testing.T) {
 		&PricingRuntimeState{},
 	))
 	require.NoError(t, EnsureCatalogFoundation())
-	pricingruntime.Global.ClearForTest()
 }
 
 func samplePrices(snapshotID string, n int) []OfficialModelPrice {

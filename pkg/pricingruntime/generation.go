@@ -220,6 +220,8 @@ func (s *Store) PublishOnly(gen *PricingGeneration) error {
 }
 
 // ClearForTest resets the store; tests only.
+// Prefer SnapshotForTest + RestoreForTest (or SwapForTest) so concurrent/sequential
+// tests can save and restore prior state without relaxing production monotonicity.
 func (s *Store) ClearForTest() {
 	if s == nil {
 		return
@@ -228,4 +230,62 @@ func (s *Store) ClearForTest() {
 	defer s.mu.Unlock()
 	s.current.Store(nil)
 	s.loadedRevision.Store(0)
+}
+
+// StoreSnapshotForTest captures generation pointer + loaded revision for tests.
+// Production runtime never constructs or restores these snapshots.
+type StoreSnapshotForTest struct {
+	generation *PricingGeneration
+	revision   int64
+}
+
+// SnapshotForTest captures the current store state. Tests only.
+func (s *Store) SnapshotForTest() StoreSnapshotForTest {
+	if s == nil {
+		return StoreSnapshotForTest{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return StoreSnapshotForTest{
+		generation: s.current.Load(),
+		revision:   s.loadedRevision.Load(),
+	}
+}
+
+// RestoreForTest restores a snapshot from SnapshotForTest/SwapForTest. Tests only.
+// This intentionally bypasses Publish monotonic checks so tests can reinstall a
+// prior complete generation after isolation; production never calls it.
+func (s *Store) RestoreForTest(snap StoreSnapshotForTest) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.current.Store(snap.generation)
+	s.loadedRevision.Store(snap.revision)
+}
+
+// SwapForTest replaces store contents with gen (or empty when gen is nil) and
+// returns the previous snapshot for later RestoreForTest. Tests only.
+// Does not run Publish validation/monotonic checks; callers that need those
+// must use Publish. Production runtime never calls this.
+func (s *Store) SwapForTest(gen *PricingGeneration) StoreSnapshotForTest {
+	if s == nil {
+		return StoreSnapshotForTest{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev := StoreSnapshotForTest{
+		generation: s.current.Load(),
+		revision:   s.loadedRevision.Load(),
+	}
+	if gen == nil {
+		s.current.Store(nil)
+		s.loadedRevision.Store(0)
+		return prev
+	}
+	published := gen.Clone()
+	s.current.Store(published)
+	s.loadedRevision.Store(published.Revision)
+	return prev
 }

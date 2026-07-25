@@ -7,6 +7,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/pricingruntime"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -14,6 +15,9 @@ import (
 
 func setupOfficialMetadataServiceTestDB(t *testing.T) {
 	t.Helper()
+	// Global shadow store + publish hooks are process-wide; isolate every catalog/
+	// pricing test so package order cannot leave a higher revision for the next case.
+	isolateCatalogPricingTestGlobals(t)
 
 	require.NoError(t, model.DB.AutoMigrate(
 		&model.Model{},
@@ -52,6 +56,23 @@ func setupOfficialMetadataServiceTestDB(t *testing.T) {
 	}
 	clear()
 	t.Cleanup(clear)
+}
+
+// isolateCatalogPricingTestGlobals saves/resets/restores the process-wide shadow
+// store and catalog publish hooks so tests cannot pollute each other.
+func isolateCatalogPricingTestGlobals(t *testing.T) {
+	t.Helper()
+	prevStore := pricingruntime.Global.SnapshotForTest()
+	pricingruntime.Global.ClearForTest()
+	prevPublishHook := catalogPublishTestHook
+	prevRecoveryHook := catalogRecoveryAfterExactBuildTestHook
+	catalogPublishTestHook = nil
+	catalogRecoveryAfterExactBuildTestHook = nil
+	t.Cleanup(func() {
+		catalogPublishTestHook = prevPublishHook
+		catalogRecoveryAfterExactBuildTestHook = prevRecoveryHook
+		pricingruntime.Global.RestoreForTest(prevStore)
+	})
 }
 
 func TestOfficialModelMetadataSyncUpdatesExistingOfficialModelFromActivePricing(t *testing.T) {

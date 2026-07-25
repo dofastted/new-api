@@ -26,11 +26,12 @@ func setupPricingShadowTestDB(t *testing.T) {
 	DB = db
 	LOG_DB = db
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	prevStore := pricingruntime.Global.SnapshotForTest()
 	pricingruntime.Global.ClearForTest()
 	t.Cleanup(func() {
 		DB = oldDB
 		LOG_DB = oldLogDB
-		pricingruntime.Global.ClearForTest()
+		pricingruntime.Global.RestoreForTest(prevStore)
 		_ = sqlDB.Close()
 	})
 

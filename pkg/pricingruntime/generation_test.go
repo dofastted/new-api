@@ -235,3 +235,60 @@ func TestStore_ConcurrentPublishMonotonicNoDowngrade(t *testing.T) {
 		assert.Equal(t, int64(3), store.LoadedRevision())
 	}
 }
+
+func TestStore_SnapshotRestoreSwapForTestIsolation(t *testing.T) {
+	store := NewStore()
+	first := &PricingGeneration{
+		Revision:            4,
+		OfficialSnapshotID:  "op_iso_4",
+		BuiltFromInputsHash: "h4",
+		ExactAliases:        map[string]string{"a": "A"},
+		Prices:              map[string]ResolvedPrice{"A": {CanonicalModelID: "A", Authority: AuthorityOfficial}},
+		ModifierPolicies:    map[string]ModifierPolicy{},
+		Shadow:              true,
+	}
+	require.NoError(t, store.Publish(first))
+	snap := store.SnapshotForTest()
+	assert.Equal(t, int64(4), snap.revision)
+
+	// Isolation: clear then publish a lower revision that production Publish would reject against the prior state.
+	store.ClearForTest()
+	assert.Equal(t, int64(0), store.LoadedRevision())
+	low := &PricingGeneration{
+		Revision:            1,
+		OfficialSnapshotID:  "op_iso_1",
+		BuiltFromInputsHash: "h1",
+		ExactAliases:        map[string]string{"b": "B"},
+		Prices:              map[string]ResolvedPrice{"B": {CanonicalModelID: "B", Authority: AuthorityOfficial}},
+		ModifierPolicies:    map[string]ModifierPolicy{},
+		Shadow:              true,
+	}
+	require.NoError(t, store.Publish(low))
+	assert.Equal(t, int64(1), store.LoadedRevision())
+
+	// Restore prior complete generation without going through Publish monotonic path.
+	store.RestoreForTest(snap)
+	assert.Equal(t, int64(4), store.LoadedRevision())
+	require.NotNil(t, store.Load())
+	assert.Equal(t, "op_iso_4", store.Load().OfficialSnapshotID)
+
+	// Production Publish still refuses downgrade after restore.
+	err := store.Publish(low)
+	require.ErrorIs(t, err, ErrGenerationRevisionDowngrade)
+	assert.Equal(t, int64(4), store.LoadedRevision())
+
+	// SwapForTest installs temporary state and returns previous for restore.
+	prev := store.SwapForTest(low)
+	assert.Equal(t, int64(1), store.LoadedRevision())
+	assert.Equal(t, "op_iso_1", store.Load().OfficialSnapshotID)
+	store.RestoreForTest(prev)
+	assert.Equal(t, int64(4), store.LoadedRevision())
+	assert.Equal(t, "op_iso_4", store.Load().OfficialSnapshotID)
+
+	// Empty swap clears without touching Publish rules.
+	prev = store.SwapForTest(nil)
+	assert.Equal(t, int64(0), store.LoadedRevision())
+	assert.Nil(t, store.Load())
+	store.RestoreForTest(prev)
+	assert.Equal(t, int64(4), store.LoadedRevision())
+}
