@@ -193,6 +193,11 @@ func RefreshPricingRuntime() error {
 		return err
 	}
 	loadedPricingRuntimeRevision.Store(revision)
+	// Shadow generation is best-effort and non-authoritative. Failure must not
+	// roll back the legacy map load used by current billing readers.
+	if _, shadowErr := RebuildAndPublishShadowPricingGeneration(); shadowErr != nil {
+		common.SysLog(fmt.Sprintf("shadow pricing generation rebuild skipped: %v", shadowErr))
+	}
 	return nil
 }
 
