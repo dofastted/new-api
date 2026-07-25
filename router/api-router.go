@@ -209,6 +209,7 @@ func SetApiRouter(router *gin.Engine) {
 		{
 			catalogRoute.GET("/status", middleware.AdminAuth(), controller.GetCatalogStatus)
 			catalogRoute.GET("/sources", middleware.AdminAuth(), controller.GetCatalogSources)
+			catalogRoute.PATCH("/sources/:provider", middleware.RootAuth(), controller.PatchCatalogSource)
 			catalogRoute.POST("/diff", middleware.AdminAuth(), controller.GetCatalogDiff)
 			catalogRoute.POST("/sync", middleware.RootAuth(), controller.CreateCatalogSync)
 			catalogRoute.GET("/orphan-overrides", middleware.RootAuth(), controller.PlanOrphanOverrideCleanup)

@@ -178,7 +178,10 @@ func runCatalogSyncMetadataOnly(ctx context.Context, req CatalogSyncRequest) (*C
 }
 
 func runCatalogSyncPricing(ctx context.Context, req CatalogSyncRequest, reconcileMetadata bool) (*CatalogSyncResult, error) {
-	sources := DefaultOfficialPricingSources()
+	sources, err := EnabledOfficialPricingSources()
+	if err != nil {
+		return nil, err
+	}
 	snapshotID := req.RunID
 	if !strings.HasPrefix(snapshotID, "op_") {
 		snapshotID = model.NewOfficialPricingSnapshotID()
@@ -275,7 +278,10 @@ func runCatalogSyncPricing(ctx context.Context, req CatalogSyncRequest, reconcil
 }
 
 func runCatalogSyncDryRun(ctx context.Context, req CatalogSyncRequest) (*CatalogSyncResult, error) {
-	sources := DefaultOfficialPricingSources()
+	sources, err := EnabledOfficialPricingSources()
+	if err != nil {
+		return nil, err
+	}
 	snapshotID := model.NewOfficialPricingSnapshotID()
 	result := &CatalogSyncResult{
 		Mode:                   CatalogSyncModeDryRun,

@@ -33,19 +33,7 @@ import type {
 } from '../types'
 import { ChannelSelectorDialog } from './channel-selector-dialog'
 import {
-  CLAUDE_OFFICIAL_CHANNEL_ENDPOINT,
-  CLAUDE_OFFICIAL_CHANNEL_ID,
-  DEEPSEEK_OFFICIAL_CHANNEL_ENDPOINT,
-  DEEPSEEK_OFFICIAL_CHANNEL_ID,
   DEFAULT_ENDPOINT,
-  GEMINI_OFFICIAL_CHANNEL_ENDPOINT,
-  GEMINI_OFFICIAL_CHANNEL_ID,
-  GLM_OFFICIAL_CHANNEL_ENDPOINT,
-  GLM_OFFICIAL_CHANNEL_ID,
-  OPENAI_OFFICIAL_CHANNEL_ENDPOINT,
-  OPENAI_OFFICIAL_CHANNEL_ID,
-  XAI_OFFICIAL_CHANNEL_ENDPOINT,
-  XAI_OFFICIAL_CHANNEL_ID,
 } from './constants'
 import {
   getPreferredSyncField,
@@ -76,27 +64,12 @@ type UpstreamRatioSyncProps = {
 // Helpers
 // ---------------------------------------------------------------------------
 
-// Synthesized official presets always carry stable negative IDs assigned by
-// `controller/ratio_sync.go`; matching by ID alone is sufficient and avoids
-// fragile name/base_url comparisons.
+// Official compare sources now publish endpoint/provider from the backend
+// CatalogSourceDescriptor registry. Prefer server-provided endpoint and only
+// fall back to /api/pricing for non-official channels.
 function getDefaultEndpointForChannel(channel: UpstreamChannel): string {
-  if (channel.id === OPENAI_OFFICIAL_CHANNEL_ID) {
-    return OPENAI_OFFICIAL_CHANNEL_ENDPOINT
-  }
-  if (channel.id === CLAUDE_OFFICIAL_CHANNEL_ID) {
-    return CLAUDE_OFFICIAL_CHANNEL_ENDPOINT
-  }
-  if (channel.id === XAI_OFFICIAL_CHANNEL_ID) {
-    return XAI_OFFICIAL_CHANNEL_ENDPOINT
-  }
-  if (channel.id === GEMINI_OFFICIAL_CHANNEL_ID) {
-    return GEMINI_OFFICIAL_CHANNEL_ENDPOINT
-  }
-  if (channel.id === GLM_OFFICIAL_CHANNEL_ID) {
-    return GLM_OFFICIAL_CHANNEL_ENDPOINT
-  }
-  if (channel.id === DEEPSEEK_OFFICIAL_CHANNEL_ID) {
-    return DEEPSEEK_OFFICIAL_CHANNEL_ENDPOINT
+  if (channel.endpoint) {
+    return channel.endpoint
   }
   return DEFAULT_ENDPOINT
 }

@@ -122,17 +122,6 @@ type OfficialTokenPricing struct {
 	CacheWriteRatio      *float64
 }
 
-func DefaultOfficialPricingSources() []OfficialPricingSource {
-	return []OfficialPricingSource{
-		{Provider: OfficialPricingProviderOpenAI, Name: "OpenAI 官方价格", URL: OfficialPricingOpenAIURL},
-		{Provider: OfficialPricingProviderClaude, Name: "Claude 官方价格", URL: OfficialPricingClaudeURL},
-		{Provider: OfficialPricingProviderXAI, Name: "xAI 官方价格", URL: OfficialPricingXAIURL},
-		{Provider: OfficialPricingProviderGemini, Name: "Gemini 官方价格", URL: OfficialPricingGeminiURL},
-		{Provider: OfficialPricingProviderGLM, Name: "GLM 官方价格", URL: OfficialPricingGLMURL},
-		{Provider: OfficialPricingProviderDeepSeek, Name: "DeepSeek 官方价格", URL: OfficialPricingDeepSeekURL},
-		{Provider: OfficialPricingProviderKimi, Name: "Kimi 官方价格", URL: OfficialPricingKimiURL},
-	}
-}
 
 func SyncOfficialPricing(ctx context.Context) (*OfficialPricingSyncResult, error) {
 	if CatalogSyncV2Enabled() {
@@ -146,7 +135,10 @@ func SyncOfficialPricing(ctx context.Context) (*OfficialPricingSyncResult, error
 }
 
 func syncOfficialPricingLegacy(ctx context.Context) (*OfficialPricingSyncResult, error) {
-	sources := DefaultOfficialPricingSources()
+	sources, err := EnabledOfficialPricingSources()
+	if err != nil {
+		return nil, err
+	}
 	snapshotID := model.NewOfficialPricingSnapshotID()
 	entries, result, err := FetchOfficialPricing(ctx, snapshotID, sources)
 	if err != nil {
@@ -283,7 +275,11 @@ func syncOfficialModelMetadata(ctx context.Context, forcePricingRefresh bool) (*
 func PreviewOfficialModelMetadata(ctx context.Context) (*OfficialModelMetadataPreview, error) {
 	// Prefer a live official pricing fetch so the sync wizard can surface newly
 	// published models even when an older active snapshot still exists.
-	entries, _, fetchErr := FetchOfficialPricing(ctx, model.NewOfficialPricingSnapshotID(), DefaultOfficialPricingSources())
+	sources, sourceErr := EnabledOfficialPricingSources()
+	if sourceErr != nil {
+		sources = DefaultOfficialPricingSources()
+	}
+	entries, _, fetchErr := FetchOfficialPricing(ctx, model.NewOfficialPricingSnapshotID(), sources)
 	var rows []model.OfficialModelPrice
 	if fetchErr == nil && len(entries) > 0 {
 		rows = officialPricingRowsFromEntries("", entries)
@@ -423,24 +419,7 @@ func fetchOfficialPricingSource(ctx context.Context, client *http.Client, source
 	if err != nil {
 		return nil, err
 	}
-	switch source.Provider {
-	case OfficialPricingProviderOpenAI:
-		return ParseOpenAIOfficialTokenPricing(bytes.NewReader(body), source.URL)
-	case OfficialPricingProviderClaude:
-		return ParseClaudeOfficialTokenPricing(bytes.NewReader(body), source.URL)
-	case OfficialPricingProviderXAI:
-		return ParseXAIOfficialTokenPricing(bytes.NewReader(body), source.URL)
-	case OfficialPricingProviderGemini:
-		return ParseGeminiOfficialTokenPricing(bytes.NewReader(body), source.URL)
-	case OfficialPricingProviderGLM:
-		return ParseGLMOfficialTokenPricing(bytes.NewReader(body), source.URL)
-	case OfficialPricingProviderDeepSeek:
-		return ParseDeepSeekOfficialTokenPricing(bytes.NewReader(body), source.URL)
-	case OfficialPricingProviderKimi:
-		return ParseKimiOfficialTokenPricing(bytes.NewReader(body), source.URL)
-	default:
-		return nil, fmt.Errorf("unsupported official pricing provider: %s", source.Provider)
-	}
+	return ParseCatalogSourceBody(source.Provider, bytes.NewReader(body), source.URL)
 }
 
 func officialPricingSourcesText(sources []OfficialPricingSource) string {

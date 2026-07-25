@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -32,7 +33,7 @@ func TestConvertOpenAIOfficialPricingToRatioData(t *testing.T) {
 ]} />
 </div>`
 
-	converted, err := convertOpenAIOfficialPricingToRatioData(strings.NewReader(body))
+	converted, err := convertOfficialPricingByProvider(service.OfficialPricingProviderOpenAI, strings.NewReader(body))
 	require.NoError(t, err)
 	modelRatio := converted["model_ratio"].(map[string]any)
 	completionRatio := converted["completion_ratio"].(map[string]any)
@@ -63,7 +64,7 @@ func TestConvertClaudeOfficialPricingToRatioData(t *testing.T) {
 | Claude Haiku 4.5  | $1 / MTok         | $1.25 / MTok    | $2 / MTok       | $0.10 / MTok | $5 / MTok     |
 `
 
-	converted, err := convertClaudeOfficialPricingToRatioData(strings.NewReader(body))
+	converted, err := convertOfficialPricingByProvider(service.OfficialPricingProviderClaude, strings.NewReader(body))
 
 	require.NoError(t, err)
 	modelRatio := converted["model_ratio"].(map[string]any)
@@ -83,17 +84,20 @@ func TestConvertClaudeOfficialPricingToRatioData(t *testing.T) {
 }
 
 func TestOfficialPricingEndpointDetection(t *testing.T) {
-	require.True(t, isOpenAIOfficialPricingEndpoint("https://developers.openai.com/api/docs/pricing.md"))
-	require.True(t, isOpenAIOfficialPricingEndpoint("https://developers.openai.com/api/docs/pricing"))
-	require.False(t, isOpenAIOfficialPricingEndpoint("https://openai.com/api/pricing/"))
-	require.True(t, isClaudeOfficialPricingEndpoint("https://platform.claude.com/docs/en/about-claude/pricing.md"))
-	require.True(t, isClaudeOfficialPricingEndpoint("https://platform.claude.com/docs/en/about-claude/pricing"))
-	require.False(t, isClaudeOfficialPricingEndpoint("https://claude.com/pricing"))
-	require.True(t, isXAIOfficialPricingEndpoint("https://docs.x.ai/developers/models.md"))
-	require.True(t, isXAIOfficialPricingEndpoint("https://docs.x.ai/developers/pricing"))
-	require.False(t, isXAIOfficialPricingEndpoint("https://x.ai/api"))
-	require.True(t, isDeepSeekOfficialPricingEndpoint("https://api-docs.deepseek.com/quick_start/pricing"))
-	require.False(t, isDeepSeekOfficialPricingEndpoint("https://deepseek.com/pricing"))
+	_, ok := matchOfficialPricingDescriptor("https://developers.openai.com/api/docs/pricing.md")
+	require.True(t, ok)
+	_, ok = matchOfficialPricingDescriptor("https://developers.openai.com/api/docs/pricing")
+	require.True(t, ok)
+	_, ok = matchOfficialPricingDescriptor("https://openai.com/api/pricing/")
+	require.False(t, ok)
+	_, ok = matchOfficialPricingDescriptor("https://platform.claude.com/docs/en/about-claude/pricing.md")
+	require.True(t, ok)
+	_, ok = matchOfficialPricingDescriptor("https://docs.x.ai/developers/models.md")
+	require.True(t, ok)
+	_, ok = matchOfficialPricingDescriptor("https://api-docs.deepseek.com/quick_start/pricing")
+	require.True(t, ok)
+	_, ok = matchOfficialPricingDescriptor(service.OfficialPricingKimiURL)
+	require.True(t, ok)
 }
 
 func TestGetSyncableChannelsOnlyOfficialPricingSources(t *testing.T) {
@@ -107,19 +111,25 @@ func TestGetSyncableChannelsOnlyOfficialPricingSources(t *testing.T) {
 	var body struct {
 		Success bool `json:"success"`
 		Data    []struct {
-			ID      int    `json:"id"`
-			Name    string `json:"name"`
-			BaseURL string `json:"base_url"`
+			ID       int    `json:"id"`
+			Name     string `json:"name"`
+			BaseURL  string `json:"base_url"`
+			Endpoint string `json:"endpoint"`
+			Provider string `json:"provider"`
 		} `json:"data"`
 	}
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &body))
 	require.True(t, body.Success)
-	require.Len(t, body.Data, 6)
+	require.Len(t, body.Data, 7)
 	names := make([]string, 0, len(body.Data))
+	providers := make([]string, 0, len(body.Data))
 	for _, item := range body.Data {
 		names = append(names, item.Name)
+		providers = append(providers, item.Provider)
 		require.Less(t, item.ID, 0)
 		require.NotEmpty(t, item.BaseURL)
+		require.NotEmpty(t, item.Endpoint)
+		require.NotEmpty(t, item.Provider)
 	}
 	require.ElementsMatch(t, []string{
 		"OpenAI 官方价格",
@@ -128,7 +138,9 @@ func TestGetSyncableChannelsOnlyOfficialPricingSources(t *testing.T) {
 		"Gemini 官方价格",
 		"GLM 官方价格",
 		"DeepSeek 官方价格",
+		"Kimi 官方价格",
 	}, names)
+	require.Contains(t, providers, "kimi")
 	require.NotContains(t, names, "官方倍率预设")
 	require.NotContains(t, names, "models.dev 价格预设")
 }

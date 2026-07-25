@@ -208,6 +208,7 @@ export default function UpstreamRatioSync(props) {
             const base = channel._originalData?.base_url || '';
             const name = channel.label || '';
             const channelType = channel._originalData?.type;
+            const serverEndpoint = channel._originalData?.endpoint || '';
             const isOfficialRatioPreset =
               id === OFFICIAL_RATIO_PRESET_ID ||
               base === OFFICIAL_RATIO_PRESET_BASE_URL ||
@@ -216,22 +217,13 @@ export default function UpstreamRatioSync(props) {
               id === MODELS_DEV_PRESET_ID ||
               base === MODELS_DEV_PRESET_BASE_URL ||
               name === MODELS_DEV_PRESET_NAME;
-            const isOpenAIOfficialPreset =
-              id === OPENAI_OFFICIAL_PRESET_ID ||
-              base === OPENAI_OFFICIAL_PRESET_BASE_URL ||
-              name === OPENAI_OFFICIAL_PRESET_NAME;
-            const isClaudeOfficialPreset =
-              id === CLAUDE_OFFICIAL_PRESET_ID ||
-              base === CLAUDE_OFFICIAL_PRESET_BASE_URL ||
-              name === CLAUDE_OFFICIAL_PRESET_NAME;
             const isOpenRouter = channelType === 20;
             if (!merged[id]) {
-              if (isModelsDevPreset) {
+              // Registry-backed official sources publish endpoint/provider.
+              if (serverEndpoint) {
+                merged[id] = serverEndpoint;
+              } else if (isModelsDevPreset) {
                 merged[id] = MODELS_DEV_PRESET_ENDPOINT;
-              } else if (isOpenAIOfficialPreset) {
-                merged[id] = OPENAI_OFFICIAL_PRESET_ENDPOINT;
-              } else if (isClaudeOfficialPreset) {
-                merged[id] = CLAUDE_OFFICIAL_PRESET_ENDPOINT;
               } else if (isOfficialRatioPreset) {
                 merged[id] = OFFICIAL_RATIO_PRESET_ENDPOINT;
               } else if (isOpenRouter) {

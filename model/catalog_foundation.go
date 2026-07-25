@@ -548,6 +548,58 @@ func withSQLiteLockRetry(op func() error) error {
 	return lastErr
 }
 
+// ErrCatalogSourceVersionConflict is returned on optimistic version mismatch.
+var ErrCatalogSourceVersionConflict = errors.New("catalog source version conflict")
+
+// ErrCatalogSourceLastEnabled prevents disabling the final enabled provider.
+var ErrCatalogSourceLastEnabled = errors.New("at least one catalog source must remain enabled")
+
+// SetCatalogSourceEnabled updates one provider with optimistic concurrency and
+// enforces the at-least-one-enabled invariant.
+func SetCatalogSourceEnabled(provider string, enabled bool, expectedVersion int64, actor string) error {
+	provider = strings.TrimSpace(strings.ToLower(provider))
+	if provider == "" {
+		return fmt.Errorf("provider is required")
+	}
+	if err := seedCatalogSourceStatesTx(DB); err != nil {
+		return err
+	}
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var state CatalogSourceState
+		if err := tx.Where("provider = ?", provider).First(&state).Error; err != nil {
+			return err
+		}
+		if expectedVersion > 0 && state.Version != expectedVersion {
+			return ErrCatalogSourceVersionConflict
+		}
+		if !enabled && state.Enabled {
+			var enabledCount int64
+			if err := tx.Model(&CatalogSourceState{}).Where("enabled = ?", true).Count(&enabledCount).Error; err != nil {
+				return err
+			}
+			if enabledCount <= 1 {
+				return ErrCatalogSourceLastEnabled
+			}
+		}
+		now := common.GetTimestamp()
+		result := tx.Model(&CatalogSourceState{}).
+			Where("provider = ? AND version = ?", provider, state.Version).
+			Updates(map[string]any{
+				"enabled":    enabled,
+				"version":    state.Version + 1,
+				"updated_at": now,
+				"updated_by": actor,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return ErrCatalogSourceVersionConflict
+		}
+		return nil
+	})
+}
+
 func backfillLocalPricingProvenanceTx(tx *gorm.DB) error {
 	var overrides []ModelPricingOverride
 	if err := tx.Find(&overrides).Error; err != nil {

@@ -476,6 +476,8 @@ export type UpstreamChannel = {
   id: number;
   name: string;
   base_url: string;
+  endpoint?: string;
+  provider?: string;
   status: number;
   type?: number;
 };

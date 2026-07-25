@@ -9,7 +9,6 @@ import (
 	"math"
 	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -27,35 +26,11 @@ import (
 )
 
 const (
-	defaultTimeoutSeconds         = 10
-	defaultEndpoint               = "/api/pricing"
-	maxConcurrentFetches          = 8
-	maxRatioConfigBytes           = 10 << 20 // 10MB
-	floatEpsilon                  = 1e-9
-	openAIOfficialPresetID        = -102
-	openAIOfficialPresetName      = "OpenAI 官方价格"
-	openAIOfficialPresetBaseURL   = "https://developers.openai.com"
-	openAIOfficialEndpoint        = "https://developers.openai.com/api/docs/pricing.md"
-	claudeOfficialPresetID        = -103
-	claudeOfficialPresetName      = "Claude 官方价格"
-	claudeOfficialPresetBaseURL   = "https://platform.claude.com"
-	claudeOfficialEndpoint        = "https://platform.claude.com/docs/en/about-claude/pricing.md"
-	geminiOfficialPresetID        = -104
-	geminiOfficialPresetName      = "Gemini 官方价格"
-	geminiOfficialPresetBaseURL   = "https://ai.google.dev"
-	geminiOfficialEndpoint        = "https://ai.google.dev/gemini-api/docs/pricing"
-	glmOfficialPresetID           = -105
-	glmOfficialPresetName         = "GLM 官方价格"
-	glmOfficialPresetBaseURL      = "https://docs.bigmodel.cn"
-	glmOfficialEndpoint           = "https://docs.bigmodel.cn/cn/guide/models/text/glm-4.5"
-	xAIOfficialPresetID           = -106
-	xAIOfficialPresetName         = "xAI 官方价格"
-	xAIOfficialPresetBaseURL      = "https://docs.x.ai"
-	xAIOfficialEndpoint           = "https://docs.x.ai/developers/models.md"
-	deepSeekOfficialPresetID      = -107
-	deepSeekOfficialPresetName    = "DeepSeek 官方价格"
-	deepSeekOfficialPresetBaseURL = "https://api-docs.deepseek.com"
-	deepSeekOfficialEndpoint      = "https://api-docs.deepseek.com/quick_start/pricing"
+	defaultTimeoutSeconds = 10
+	defaultEndpoint       = "/api/pricing"
+	maxConcurrentFetches  = 8
+	maxRatioConfigBytes   = 10 << 20 // 10MB
+	floatEpsilon          = 1e-9
 )
 
 func nearlyEqual(a, b float64) bool {
@@ -229,20 +204,13 @@ func FetchUpstreamRatios(c *gin.Context) {
 				}
 				fullURL = chItem.BaseURL + endpoint
 			}
-			isOpenAIOfficial := isOpenAIOfficialPricingEndpoint(fullURL)
-			isClaudeOfficial := isClaudeOfficialPricingEndpoint(fullURL)
-			isXAIOfficial := isXAIOfficialPricingEndpoint(fullURL)
-			isGeminiOfficial := isGeminiOfficialPricingEndpoint(fullURL)
-			isGLMOfficial := isGLMOfficialPricingEndpoint(fullURL)
-			isDeepSeekOfficial := isDeepSeekOfficialPricingEndpoint(fullURL)
-			isOfficialPricingSource := isOpenAIOfficial || isClaudeOfficial || isXAIOfficial || isGeminiOfficial || isGLMOfficial || isDeepSeekOfficial
-
+			descriptor, ok := matchOfficialPricingDescriptor(fullURL)
 			uniqueName := chItem.Name
 			if chItem.ID != 0 {
 				uniqueName = fmt.Sprintf("%s(%d)", chItem.Name, chItem.ID)
 			}
-			if !isOfficialPricingSource {
-				ch <- upstreamResult{Name: uniqueName, Err: "仅支持官方价格源：OpenAI、Claude、xAI、Gemini、GLM、DeepSeek"}
+			if !ok {
+				ch <- upstreamResult{Name: uniqueName, Err: "仅支持官方价格源：OpenAI、Claude、xAI、Gemini、GLM、DeepSeek、Kimi"}
 				return
 			}
 
@@ -286,72 +254,13 @@ func FetchUpstreamRatios(c *gin.Context) {
 				return
 			}
 
-			if isOpenAIOfficial {
-				converted, err := convertOpenAIOfficialPricingToRatioData(bytes.NewReader(bodyBytes))
-				if err != nil {
-					logger.LogWarn(c.Request.Context(), "OpenAI official pricing parse failed from "+chItem.Name+": "+err.Error())
-					ch <- upstreamResult{Name: uniqueName, Err: err.Error()}
-					return
-				}
-				ch <- upstreamResult{Name: uniqueName, Data: converted}
+			converted, err := convertOfficialPricingByProvider(descriptor.Provider, bytes.NewReader(bodyBytes))
+			if err != nil {
+				logger.LogWarn(c.Request.Context(), descriptor.Name+" official pricing parse failed from "+chItem.Name+": "+err.Error())
+				ch <- upstreamResult{Name: uniqueName, Err: err.Error()}
 				return
 			}
-
-			if isClaudeOfficial {
-				converted, err := convertClaudeOfficialPricingToRatioData(bytes.NewReader(bodyBytes))
-				if err != nil {
-					logger.LogWarn(c.Request.Context(), "Claude official pricing parse failed from "+chItem.Name+": "+err.Error())
-					ch <- upstreamResult{Name: uniqueName, Err: err.Error()}
-					return
-				}
-				ch <- upstreamResult{Name: uniqueName, Data: converted}
-				return
-			}
-
-			if isXAIOfficial {
-				converted, err := service.ConvertXAIOfficialPricingToRatioData(bytes.NewReader(bodyBytes))
-				if err != nil {
-					logger.LogWarn(c.Request.Context(), "xAI official pricing parse failed from "+chItem.Name+": "+err.Error())
-					ch <- upstreamResult{Name: uniqueName, Err: err.Error()}
-					return
-				}
-				ch <- upstreamResult{Name: uniqueName, Data: converted}
-				return
-			}
-
-			if isGeminiOfficial {
-				converted, err := service.ConvertGeminiOfficialPricingToRatioData(bytes.NewReader(bodyBytes))
-				if err != nil {
-					logger.LogWarn(c.Request.Context(), "Gemini official pricing parse failed from "+chItem.Name+": "+err.Error())
-					ch <- upstreamResult{Name: uniqueName, Err: err.Error()}
-					return
-				}
-				ch <- upstreamResult{Name: uniqueName, Data: converted}
-				return
-			}
-
-			if isGLMOfficial {
-				converted, err := service.ConvertGLMOfficialPricingToRatioData(bytes.NewReader(bodyBytes))
-				if err != nil {
-					logger.LogWarn(c.Request.Context(), "GLM official pricing parse failed from "+chItem.Name+": "+err.Error())
-					ch <- upstreamResult{Name: uniqueName, Err: err.Error()}
-					return
-				}
-				ch <- upstreamResult{Name: uniqueName, Data: converted}
-				return
-			}
-
-			if isDeepSeekOfficial {
-				converted, err := service.ConvertDeepSeekOfficialPricingToRatioData(bytes.NewReader(bodyBytes))
-				if err != nil {
-					logger.LogWarn(c.Request.Context(), "DeepSeek official pricing parse failed from "+chItem.Name+": "+err.Error())
-					ch <- upstreamResult{Name: uniqueName, Err: err.Error()}
-					return
-				}
-				ch <- upstreamResult{Name: uniqueName, Data: converted}
-				return
-			}
-			ch <- upstreamResult{Name: uniqueName, Err: "官方价格源未匹配解析器"}
+			ch <- upstreamResult{Name: uniqueName, Data: converted}
 		}(chn)
 	}
 
@@ -562,94 +471,45 @@ func roundRatioValue(value float64) float64 {
 	return math.Round(value*1e6) / 1e6
 }
 
-func isOpenAIOfficialPricingEndpoint(rawURL string) bool {
-	parsedURL, err := url.Parse(rawURL)
-	if err != nil {
-		return false
-	}
-	if strings.ToLower(parsedURL.Hostname()) != "developers.openai.com" {
-		return false
-	}
-	path := strings.TrimSuffix(parsedURL.Path, "/")
-	return path == "/api/docs/pricing" || path == "/api/docs/pricing.md"
+func matchOfficialPricingDescriptor(rawURL string) (service.CatalogSourceDescriptor, bool) {
+	return service.MatchCatalogSourceByURL(rawURL)
 }
 
-func isClaudeOfficialPricingEndpoint(rawURL string) bool {
-	parsedURL, err := url.Parse(rawURL)
-	if err != nil {
-		return false
+func convertOfficialPricingByProvider(provider string, reader io.Reader) (map[string]any, error) {
+	switch provider {
+	case service.OfficialPricingProviderOpenAI:
+		return service.ConvertOpenAIOfficialPricingToRatioData(reader)
+	case service.OfficialPricingProviderClaude:
+		return service.ConvertClaudeOfficialPricingToRatioData(reader)
+	case service.OfficialPricingProviderXAI:
+		return service.ConvertXAIOfficialPricingToRatioData(reader)
+	case service.OfficialPricingProviderGemini:
+		return service.ConvertGeminiOfficialPricingToRatioData(reader)
+	case service.OfficialPricingProviderGLM:
+		return service.ConvertGLMOfficialPricingToRatioData(reader)
+	case service.OfficialPricingProviderDeepSeek:
+		return service.ConvertDeepSeekOfficialPricingToRatioData(reader)
+	case service.OfficialPricingProviderKimi:
+		return service.ConvertKimiOfficialPricingToRatioData(reader)
+	default:
+		return nil, fmt.Errorf("unsupported official pricing provider: %s", provider)
 	}
-	if strings.ToLower(parsedURL.Hostname()) != "platform.claude.com" {
-		return false
-	}
-	path := strings.TrimSuffix(parsedURL.Path, "/")
-	return path == "/docs/en/about-claude/pricing" || path == "/docs/en/about-claude/pricing.md"
-}
-
-func isXAIOfficialPricingEndpoint(rawURL string) bool {
-	parsedURL, err := url.Parse(rawURL)
-	if err != nil {
-		return false
-	}
-	if strings.ToLower(parsedURL.Hostname()) != "docs.x.ai" {
-		return false
-	}
-	path := strings.TrimSuffix(parsedURL.Path, "/")
-	return path == "/developers/models" || path == "/developers/models.md" || path == "/developers/pricing" || path == "/developers/pricing.md"
-}
-
-func isGeminiOfficialPricingEndpoint(rawURL string) bool {
-	parsedURL, err := url.Parse(rawURL)
-	if err != nil {
-		return false
-	}
-	if strings.ToLower(parsedURL.Hostname()) != "ai.google.dev" {
-		return false
-	}
-	path := strings.TrimSuffix(parsedURL.Path, "/")
-	return path == "/gemini-api/docs/pricing"
-}
-
-func isGLMOfficialPricingEndpoint(rawURL string) bool {
-	parsedURL, err := url.Parse(rawURL)
-	if err != nil {
-		return false
-	}
-	if strings.ToLower(parsedURL.Hostname()) != "docs.bigmodel.cn" {
-		return false
-	}
-	path := strings.TrimSuffix(parsedURL.Path, "/")
-	return path == "/cn/guide/models/text/glm-4.5" || path == "/cn/guide/models/text/glm-4.5.md"
-}
-
-func isDeepSeekOfficialPricingEndpoint(rawURL string) bool {
-	parsedURL, err := url.Parse(rawURL)
-	if err != nil {
-		return false
-	}
-	if strings.ToLower(parsedURL.Hostname()) != "api-docs.deepseek.com" {
-		return false
-	}
-	path := strings.TrimSuffix(parsedURL.Path, "/")
-	return path == "/quick_start/pricing"
-}
-
-func convertOpenAIOfficialPricingToRatioData(reader io.Reader) (map[string]any, error) {
-	return service.ConvertOpenAIOfficialPricingToRatioData(reader)
-}
-
-func convertClaudeOfficialPricingToRatioData(reader io.Reader) (map[string]any, error) {
-	return service.ConvertClaudeOfficialPricingToRatioData(reader)
 }
 
 func GetSyncableChannels(c *gin.Context) {
-	syncableChannels := []dto.SyncableChannel{
-		{ID: openAIOfficialPresetID, Name: openAIOfficialPresetName, BaseURL: openAIOfficialPresetBaseURL, Status: 1},
-		{ID: claudeOfficialPresetID, Name: claudeOfficialPresetName, BaseURL: claudeOfficialPresetBaseURL, Status: 1},
-		{ID: xAIOfficialPresetID, Name: xAIOfficialPresetName, BaseURL: xAIOfficialPresetBaseURL, Status: 1},
-		{ID: geminiOfficialPresetID, Name: geminiOfficialPresetName, BaseURL: geminiOfficialPresetBaseURL, Status: 1},
-		{ID: glmOfficialPresetID, Name: glmOfficialPresetName, BaseURL: glmOfficialPresetBaseURL, Status: 1},
-		{ID: deepSeekOfficialPresetID, Name: deepSeekOfficialPresetName, BaseURL: deepSeekOfficialPresetBaseURL, Status: 1},
+	// Compare-only surface consumes the same official registry as catalog APIs.
+	// Endpoint is server-provided so frontends do not hard-code provider URLs.
+	descriptors := service.CatalogSourceDescriptors()
+	syncableChannels := make([]dto.SyncableChannel, 0, len(descriptors))
+	for _, item := range descriptors {
+		syncableChannels = append(syncableChannels, dto.SyncableChannel{
+			ID:       item.CompareID,
+			Name:     item.Name,
+			BaseURL:  item.BaseURL,
+			Endpoint: item.URL,
+			Provider: item.Provider,
+			Status:   1,
+		})
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,

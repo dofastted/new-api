@@ -43,14 +43,8 @@ import {
 import type { UpstreamChannel } from '../types'
 import {
   CHANNEL_STATUS_CONFIG,
-  CLAUDE_OFFICIAL_CHANNEL_ID,
-  DEEPSEEK_OFFICIAL_CHANNEL_ID,
   DEFAULT_ENDPOINT,
   ENDPOINT_OPTIONS,
-  GEMINI_OFFICIAL_CHANNEL_ID,
-  GLM_OFFICIAL_CHANNEL_ID,
-  OPENAI_OFFICIAL_CHANNEL_ID,
-  XAI_OFFICIAL_CHANNEL_ID,
 } from './constants'
 
 type ChannelSelectorDialogProps = {
@@ -64,17 +58,13 @@ type ChannelSelectorDialogProps = {
   onConfirm: (selectedIds: number[]) => void
 }
 
-// Synthesized official presets from `controller/ratio_sync.go` always carry
-// stable negative IDs, so matching by ID alone is reliable and self-documenting.
+// Official compare sources are registry-backed synthetic rows with negative IDs
+// and optional provider/endpoint fields from GET /api/ratio_sync/channels.
 function isOfficialChannel(channel: UpstreamChannel): boolean {
-  return (
-    channel.id === OPENAI_OFFICIAL_CHANNEL_ID ||
-    channel.id === CLAUDE_OFFICIAL_CHANNEL_ID ||
-    channel.id === XAI_OFFICIAL_CHANNEL_ID ||
-    channel.id === GEMINI_OFFICIAL_CHANNEL_ID ||
-    channel.id === GLM_OFFICIAL_CHANNEL_ID ||
-    channel.id === DEEPSEEK_OFFICIAL_CHANNEL_ID
-  )
+  if (channel.provider) {
+    return true
+  }
+  return channel.id < 0
 }
 
 export function ChannelSelectorDialog({

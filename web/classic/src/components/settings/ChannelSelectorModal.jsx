@@ -77,24 +77,23 @@ const ChannelSelectorModal = forwardRef(
       },
     }));
 
-    // 官方渠道识别
+    // 官方渠道识别：registry provider/负 ID 优先，兼容历史 models.dev 等预设
     const isOfficialChannel = (record) => {
       const id = record?.key ?? record?.value ?? record?._originalData?.id;
       const base = record?._originalData?.base_url || '';
       const name = record?.label || '';
+      const provider = record?._originalData?.provider || '';
+      if (provider) {
+        return true;
+      }
+      if (typeof id === 'number' && id < 0) {
+        return true;
+      }
       return (
-        id === OFFICIAL_RATIO_PRESET_ID ||
-        id === MODELS_DEV_PRESET_ID ||
-        id === OPENAI_OFFICIAL_PRESET_ID ||
-        id === CLAUDE_OFFICIAL_PRESET_ID ||
         base === OFFICIAL_RATIO_PRESET_BASE_URL ||
         base === MODELS_DEV_PRESET_BASE_URL ||
-        base === OPENAI_OFFICIAL_PRESET_BASE_URL ||
-        base === CLAUDE_OFFICIAL_PRESET_BASE_URL ||
         name === OFFICIAL_RATIO_PRESET_NAME ||
-        name === MODELS_DEV_PRESET_NAME ||
-        name === OPENAI_OFFICIAL_PRESET_NAME ||
-        name === CLAUDE_OFFICIAL_PRESET_NAME
+        name === MODELS_DEV_PRESET_NAME
       );
     };
 

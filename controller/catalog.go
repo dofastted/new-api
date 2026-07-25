@@ -135,9 +135,39 @@ func GetCatalogStatus(c *gin.Context) {
 	common.ApiSuccess(c, status)
 }
 
-// GetCatalogSources lists configured official pricing sources.
+// GetCatalogSources lists configured official pricing sources with state overlay.
 func GetCatalogSources(c *gin.Context) {
-	common.ApiSuccess(c, service.DefaultOfficialPricingSources())
+	views, err := service.ListCatalogSourceViews()
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, views)
+}
+
+type catalogSourcePatchRequest struct {
+	Enabled *bool  `json:"enabled"`
+	Version int64  `json:"version"`
+}
+
+// PatchCatalogSource enables/disables one official source (root only).
+func PatchCatalogSource(c *gin.Context) {
+	provider := strings.TrimSpace(c.Param("provider"))
+	var req catalogSourcePatchRequest
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if req.Enabled == nil {
+		common.ApiErrorMsg(c, "enabled is required")
+		return
+	}
+	view, err := service.SetCatalogSourceEnabled(provider, *req.Enabled, req.Version, catalogRequestedBy(c))
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, view)
 }
 
 type orphanCleanupHTTPRequest struct {
