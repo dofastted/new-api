@@ -156,7 +156,8 @@ func PlanOrphanOverrideCleanup(c *gin.Context) {
 	common.ApiSuccess(c, report)
 }
 
-// ApplyOrphanOverrideCleanup applies orphan cleanup with an explicit confirm token.
+// ApplyOrphanOverrideCleanup refuses destructive apply until Phase I completes
+// the full safety contract. apply=false still returns the read-only plan.
 func ApplyOrphanOverrideCleanup(c *gin.Context) {
 	var req orphanCleanupHTTPRequest
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
@@ -172,11 +173,14 @@ func ApplyOrphanOverrideCleanup(c *gin.Context) {
 		common.ApiSuccess(c, report)
 		return
 	}
+	// Fail closed before any service-side planning for apply requests so token
+	// and include_all_origins cannot reach deletion.
 	report, err := service.ApplyOrphanOverrideCleanup(req.ConfirmToken, req.IncludeAllOrigins)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"success": false, "message": err.Error(), "data": report})
 		return
 	}
+	// Unreachable while apply remains disabled; kept for future Phase I cutover.
 	common.ApiSuccess(c, report)
 }
 

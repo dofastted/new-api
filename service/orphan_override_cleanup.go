@@ -1,9 +1,8 @@
 package service
 
 import (
-	"fmt"
+	"errors"
 	"sort"
-	"strings"
 
 	"github.com/QuantumNous/new-api/model"
 )
@@ -85,30 +84,15 @@ func PlanOrphanOverrideCleanup(includeAllOrigins bool) (*OrphanOverrideCleanupRe
 	return report, nil
 }
 
-// ApplyOrphanOverrideCleanup deletes planned candidates. Pass confirmToken == "DELETE_ORPHAN_OVERRIDES".
+// ErrOrphanOverrideCleanupApplyDisabled is returned by Apply until Phase I
+// finishes the full safety contract (backup gates, hash/count checks, audit).
+var ErrOrphanOverrideCleanupApplyDisabled = errors.New("orphan override cleanup apply is temporarily disabled until the Phase I safety contract is complete")
+
+// ApplyOrphanOverrideCleanup is intentionally fail-closed. Plan remains
+// available for read-only audit; no confirm token or include_all_origins
+// combination may delete rows until the maintenance contract lands.
 func ApplyOrphanOverrideCleanup(confirmToken string, includeAllOrigins bool) (*OrphanOverrideCleanupReport, error) {
-	if strings.TrimSpace(confirmToken) != "DELETE_ORPHAN_OVERRIDES" {
-		return nil, fmt.Errorf("refusing apply without confirm token DELETE_ORPHAN_OVERRIDES")
-	}
-	report, err := PlanOrphanOverrideCleanup(includeAllOrigins)
-	if err != nil {
-		return nil, err
-	}
-	report.DryRun = false
-	if report.CandidateCount == 0 {
-		return report, nil
-	}
-	names := make([]string, 0, len(report.Candidates))
-	for _, c := range report.Candidates {
-		names = append(names, c.ModelName)
-	}
-	deleted, err := model.DeleteModelPricingOverridesByNames(names)
-	if err != nil {
-		return report, err
-	}
-	report.DeletedCount = int(deleted)
-	if err := model.RefreshPricingRuntime(); err != nil {
-		return report, fmt.Errorf("deleted %d overrides but runtime refresh failed: %w", deleted, err)
-	}
-	return report, nil
+	_ = confirmToken
+	_ = includeAllOrigins
+	return nil, ErrOrphanOverrideCleanupApplyDisabled
 }
