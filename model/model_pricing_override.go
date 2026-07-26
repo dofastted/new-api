@@ -114,6 +114,14 @@ type LocalPriceWriteOptions struct {
 	// migration-specific entry WriteLegacyAliasLocalPriceTx may set this; ordinary
 	// writers must target the generation-bound canonical identity.
 	AllowAliasKey bool
+	// skipRevisionBump lets cutover bulk writers materialize many rows inside one
+	// primary transaction that performs a single CAS +1 at the end. Unexported so
+	// ordinary service/admin callers cannot bypass the single-bump contract; only
+	// cutover helpers in this package set it via withCutoverRevisionDeferral.
+	skipRevisionBump bool
+	// auditPricingRevision is used when skipRevisionBump is true so immutable
+	// audits still bind to the generation that will be committed by CAS.
+	auditPricingRevision int64
 }
 
 // UpsertModelPricingOverrideTx writes a local price under modelName.
@@ -311,9 +319,18 @@ func WriteLocalCompletePriceTx(tx *gorm.DB, opts LocalPriceWriteOptions) (*Model
 		}
 	}
 
-	revision, err := BumpPricingRuntimeRevisionTx(tx)
-	if err != nil {
-		return nil, err
+	var revision int64
+	if opts.skipRevisionBump {
+		revision = opts.auditPricingRevision
+		if revision < 0 {
+			return nil, fmt.Errorf("audit pricing revision must be non-negative when skipRevisionBump is set")
+		}
+	} else {
+		var errBump error
+		revision, errBump = BumpPricingRuntimeRevisionTx(tx)
+		if errBump != nil {
+			return nil, errBump
+		}
 	}
 	audit := ModelPricingRevision{
 		CanonicalModelID: canonical,

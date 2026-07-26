@@ -346,6 +346,8 @@ func (item *ChannelPricingImportCandidate) BeforeCreate(_ *gorm.DB) error {
 }
 
 // CatalogFoundationModels returns every additive foundation model for AutoMigrate.
+// Apply-only tables (lease / applied manifests) live in PricingCutoverApplyModels
+// and are migrated by EnsurePricingCutoverApplySchema — not foundation preflight.
 func CatalogFoundationModels() []any {
 	return []any{
 		&CatalogSourceState{},
@@ -406,6 +408,8 @@ func RequireCatalogFoundationSchema() error {
 		&BillingModifierPolicyRevision{},
 		&Ability{},
 		&Option{},
+		// Apply-only tables (lease/applied records) are checked by
+		// RequirePricingCutoverApplySchema, not inventory preflight.
 	}
 	missing := make([]string, 0)
 	for _, m := range required {

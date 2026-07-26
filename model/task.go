@@ -115,6 +115,11 @@ type TaskBillingContext struct {
 	OtherRatios     map[string]float64 `json:"other_ratios,omitempty"`      // 附加倍率（时长、分辨率等）
 	OriginModelName string             `json:"origin_model_name,omitempty"` // 模型名称，必须为OriginModelName
 	PerCallBilling  bool               `json:"per_call_billing,omitempty"`  // 按次计费：跳过轮询阶段的差额结算
+	// Cutover capture fields: settlement must use the generation frozen at apply.
+	CanonicalModelID         string `json:"canonical_model_id,omitempty"`
+	CapturedConfigHash       string `json:"captured_config_hash,omitempty"`
+	CapturedPolicyHash       string `json:"captured_policy_hash,omitempty"`
+	CapturedPricingRevision  int64  `json:"captured_pricing_revision,omitempty"`
 }
 
 // GetUpstreamTaskID 获取上游真实 task ID（用于与 provider 通信）

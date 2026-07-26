@@ -1,0 +1,358 @@
+package model
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+)
+
+func openPricingCutoverTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	dsn := fmt.Sprintf("file:pricing_cutover_%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("PRAGMA busy_timeout = 5000").Error)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(8)
+
+	oldDB, oldLogDB := DB, LOG_DB
+	DB, LOG_DB = db, db
+	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	t.Cleanup(func() {
+		DB, LOG_DB = oldDB, oldLogDB
+		_ = sqlDB.Close()
+	})
+	return db
+}
+
+func preparePricingCutoverApply(t *testing.T) *gorm.DB {
+	t.Helper()
+	db := openPricingCutoverTestDB(t)
+	require.NoError(t, db.AutoMigrate(
+		&Option{},
+		&Ability{},
+		&Task{},
+		&SystemTaskLock{},
+		&OfficialPricingSnapshot{},
+		&OfficialModelPrice{},
+		&ModelPricingOverride{},
+	))
+	require.NoError(t, EnsureCatalogFoundation())
+	require.NoError(t, EnsurePricingCutoverApplySchema())
+	return db
+}
+
+func TestPricingCutoverApplySchemaIdempotentAndSeparated(t *testing.T) {
+	db := openPricingCutoverTestDB(t)
+	require.NoError(t, db.AutoMigrate(
+		&Option{},
+		&Ability{},
+		&OfficialPricingSnapshot{},
+		&OfficialModelPrice{},
+		&ModelPricingOverride{},
+	))
+	require.NoError(t, EnsureCatalogFoundation())
+
+	// Foundation preflight must succeed without apply-only tables.
+	require.NoError(t, RequireCatalogFoundationSchema())
+	require.Error(t, RequirePricingCutoverApplySchema())
+
+	require.NoError(t, EnsurePricingCutoverApplySchema())
+	require.NoError(t, EnsurePricingCutoverApplySchema()) // idempotent
+	require.NoError(t, RequirePricingCutoverApplySchema())
+	require.NoError(t, RequireCatalogFoundationSchema())
+
+	assert.True(t, db.Migrator().HasTable(&PricingMaintenanceLease{}))
+	assert.True(t, db.Migrator().HasTable(&AppliedPricingManifest{}))
+	// Apply tables are not foundation models.
+	for _, m := range CatalogFoundationModels() {
+		_, isLease := m.(*PricingMaintenanceLease)
+		_, isApplied := m.(*AppliedPricingManifest)
+		assert.False(t, isLease || isApplied)
+	}
+}
+
+func TestMaintenanceLeaseAcquireContentionExpiryToken(t *testing.T) {
+	preparePricingCutoverApply(t)
+
+	first, err := AcquirePricingMaintenanceLease("owner-a", PricingMaintenancePurposeCutover, "t1", 60)
+	require.NoError(t, err)
+	require.NotEmpty(t, first.LeaseToken)
+
+	_, err = AcquirePricingMaintenanceLease("owner-b", PricingMaintenancePurposeLocalPricing, "t2", 60)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrPricingMaintenanceLeaseHeld))
+
+	held, err := LeaseStillHeld("owner-a", first.LeaseToken)
+	require.NoError(t, err)
+	assert.True(t, held)
+
+	renewed, err := RenewPricingMaintenanceLease("owner-a", first.LeaseToken, 120)
+	require.NoError(t, err)
+	assert.Equal(t, first.LeaseToken, renewed.LeaseToken)
+	assert.Greater(t, renewed.LockedUntil, first.LockedUntil)
+
+	_, err = RenewPricingMaintenanceLease("owner-a", "bad-token", 60)
+	assert.ErrorIs(t, err, ErrPricingMaintenanceLeaseTokenMismatch)
+	assert.ErrorIs(t, ReleasePricingMaintenanceLease("owner-a", "bad-token"), ErrPricingMaintenanceLeaseTokenMismatch)
+
+	require.NoError(t, ReleasePricingMaintenanceLease("owner-a", first.LeaseToken))
+	held, err = LeaseStillHeld("owner-a", first.LeaseToken)
+	require.NoError(t, err)
+	assert.False(t, held)
+
+	// Expired lease can be taken by another owner.
+	expired, err := AcquirePricingMaintenanceLease("owner-a", PricingMaintenancePurposeCutover, "exp", 2)
+	require.NoError(t, err)
+	require.NoError(t, DB.Model(&PricingMaintenanceLease{}).
+		Where("id = ?", PricingMaintenanceLeaseSingletonID).
+		Update("locked_until", common.GetTimestamp()-1).Error)
+	taken, err := AcquirePricingMaintenanceLease("owner-b", PricingMaintenancePurposeLocalPricing, "after-exp", 60)
+	require.NoError(t, err)
+	assert.Equal(t, "owner-b", taken.Owner)
+	assert.NotEqual(t, expired.LeaseToken, taken.LeaseToken)
+	require.NoError(t, ReleasePricingMaintenanceLease("owner-b", taken.LeaseToken))
+
+	// catalog_sync system task lock blocks cutover acquire.
+	now := common.GetTimestamp()
+	require.NoError(t, DB.Create(&SystemTaskLock{
+		Type:        SystemTaskTypeCatalogSync,
+		TaskID:      "cr_lock",
+		LockedBy:    "runner",
+		LockedUntil: now + 300,
+		UpdatedAt:   now,
+	}).Error)
+	_, err = AcquirePricingMaintenanceLease("owner-c", PricingMaintenancePurposeCutover, "blocked", 60)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrPricingMaintenanceLeaseHeld))
+	require.NoError(t, DB.Where("type = ?", SystemTaskTypeCatalogSync).Delete(&SystemTaskLock{}).Error)
+
+	// Conflict checker surfaces held lease.
+	live, err := AcquirePricingMaintenanceLease("owner-d", PricingMaintenancePurposeCutover, "chk", 60)
+	require.NoError(t, err)
+	require.Error(t, CheckPricingMaintenanceAvailability(PricingMaintenancePurposeLocalPricing))
+	require.NoError(t, ReleasePricingMaintenanceLease("owner-d", live.LeaseToken))
+	require.NoError(t, CheckPricingMaintenanceAvailability(PricingMaintenancePurposeLocalPricing))
+}
+
+func TestMaintenanceLeaseConcurrentAcquire(t *testing.T) {
+	preparePricingCutoverApply(t)
+
+	const workers = 8
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	wins := 0
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func(i int) {
+			defer wg.Done()
+			_, err := AcquirePricingMaintenanceLease(fmt.Sprintf("w-%d", i), PricingMaintenancePurposeCutover, "race", 30)
+			if err == nil {
+				mu.Lock()
+				wins++
+				mu.Unlock()
+			}
+		}(i)
+	}
+	wg.Wait()
+	assert.Equal(t, 1, wins)
+}
+
+func TestSelectionHashDeterministic(t *testing.T) {
+	a := SelectionHashFromIDs([]string{"b", "a", "c"}, map[string]string{"z": "1", "y": "2"})
+	b := SelectionHashFromIDs([]string{"c", "a", "b"}, map[string]string{"y": "2", "z": "1"})
+	c := SelectionHashFromIDs([]string{"a", "b"}, map[string]string{"y": "2", "z": "1"})
+	assert.Equal(t, a, b)
+	assert.NotEqual(t, a, c)
+	assert.Len(t, a, 64)
+}
+
+func TestBulkCutoverWriteNoPerRowRevisionBumpAndRollback(t *testing.T) {
+	preparePricingCutoverApply(t)
+
+	complete, err := NormalizeCompleteModelPricingConfig(ModelPricingConfig{
+		Mode:  ModelPricingModePerToken,
+		Ratio: floatPtr(1.5),
+	})
+	require.NoError(t, err)
+
+	before, err := GetPricingRuntimeRevision()
+	require.NoError(t, err)
+
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		if _, err := WriteLocalCompletePriceForCutoverTx(tx, LocalPriceWriteOptions{
+			CanonicalModelID: "cutover-a",
+			Config:           complete,
+			Actor:            "tester",
+		}, before+1); err != nil {
+			return err
+		}
+		next, err := NormalizeCompleteModelPricingConfig(ModelPricingConfig{
+			Mode:  ModelPricingModePerToken,
+			Ratio: floatPtr(2.5),
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := WriteLocalCompletePriceForCutoverTx(tx, LocalPriceWriteOptions{
+			CanonicalModelID: "cutover-b",
+			Config:           next,
+			Actor:            "tester",
+		}, before+1); err != nil {
+			return err
+		}
+		// Single CAS bump owned by caller.
+		_, err = BumpPricingRuntimeRevisionTx(tx)
+		return err
+	})
+	require.NoError(t, err)
+
+	after, err := GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	assert.Equal(t, before+1, after)
+
+	var audits int64
+	require.NoError(t, DB.Model(&ModelPricingRevision{}).Count(&audits).Error)
+	assert.Equal(t, int64(2), audits)
+
+	// Tx rollback leaves no rows / no bump.
+	before2, err := GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		if _, err := WriteLocalCompletePriceForCutoverTx(tx, LocalPriceWriteOptions{
+			CanonicalModelID: "cutover-rollback",
+			Config:           complete,
+			Actor:            "tester",
+		}, before2+1); err != nil {
+			return err
+		}
+		return fmt.Errorf("force rollback")
+	})
+	require.Error(t, err)
+	var count int64
+	require.NoError(t, DB.Model(&ModelPricingOverride{}).Where("model_name = ?", "cutover-rollback").Count(&count).Error)
+	assert.Equal(t, int64(0), count)
+	after2, err := GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	assert.Equal(t, before2, after2)
+}
+
+func TestTaskBillingContextCaptureAndSnapshotRoundtrip(t *testing.T) {
+	preparePricingCutoverApply(t)
+
+	task := &Task{
+		TaskID:     "task_cutover_1",
+		Platform:   "test",
+		Status:     TaskStatusInProgress,
+		SubmitTime: time.Now().Unix(),
+		PrivateData: TaskPrivateData{
+			BillingContext: &TaskBillingContext{
+				ModelPrice:      1.2,
+				OriginModelName: "alias-model",
+			},
+		},
+	}
+	require.NoError(t, task.Insert())
+
+	capture := PricingCutoverTaskCapture{
+		TaskRowID:        task.ID,
+		TaskID:           task.TaskID,
+		ModelName:        "alias-model",
+		CanonicalModelID: "canonical-model",
+		ConfigHash:       "cfghash",
+		PolicyHash:       "polhash",
+		PricingRevision:  42,
+	}
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		return ApplyTaskSettlementCaptureTx(tx, capture)
+	}))
+
+	var reloaded Task
+	require.NoError(t, DB.First(&reloaded, task.ID).Error)
+	require.NotNil(t, reloaded.PrivateData.BillingContext)
+	assert.Equal(t, "canonical-model", reloaded.PrivateData.BillingContext.CanonicalModelID)
+	assert.Equal(t, "cfghash", reloaded.PrivateData.BillingContext.CapturedConfigHash)
+	assert.Equal(t, "polhash", reloaded.PrivateData.BillingContext.CapturedPolicyHash)
+	assert.Equal(t, int64(42), reloaded.PrivateData.BillingContext.CapturedPricingRevision)
+	assert.Equal(t, "alias-model", reloaded.PrivateData.BillingContext.OriginModelName)
+
+	snap := PricingCutoverRollbackSnapshot{
+		PricingRevision:    42,
+		OfficialSnapshotID: "op_snap",
+		Overrides: []ModelPricingOverride{
+			{ModelName: "m2", PricingConfig: `{"mode":"per_token"}`, ConfigHash: "h2"},
+			{ModelName: "m1", PricingConfig: `{"mode":"per_token"}`, ConfigHash: "h1"},
+		},
+		Policies: []BillingModifierPolicy{
+			{PolicyKey: "default", PolicyJSON: `{}`, PolicyHash: "p"},
+		},
+		TaskCaptures:       []PricingCutoverTaskCapture{capture},
+		DeletedAliasKeys:   []string{"old-alias"},
+		MaterializedModels: []string{"m1", "m2"},
+		PointerProvenance:  "active=op_snap",
+	}
+	raw, err := MarshalRollbackSnapshot(snap)
+	require.NoError(t, err)
+	raw2, err := MarshalRollbackSnapshot(snap)
+	require.NoError(t, err)
+	assert.Equal(t, raw, raw2)
+
+	back, err := UnmarshalRollbackSnapshot(raw)
+	require.NoError(t, err)
+	assert.Equal(t, snap.PricingRevision, back.PricingRevision)
+	assert.Equal(t, snap.OfficialSnapshotID, back.OfficialSnapshotID)
+	assert.Equal(t, snap.PointerProvenance, back.PointerProvenance)
+	require.Len(t, back.TaskCaptures, 1)
+	assert.Equal(t, "canonical-model", back.TaskCaptures[0].CanonicalModelID)
+}
+
+func TestAppliedPricingManifestUniqueness(t *testing.T) {
+	preparePricingCutoverApply(t)
+
+	row := AppliedPricingManifest{
+		ManifestHash:    "mh-1",
+		SelectionHash:   "sh-1",
+		SchemaVersion:   1,
+		BackupReference: "backup/ref-001",
+		Status:          AppliedPricingManifestStatusPrepared,
+		Actor:           "tester",
+	}
+	require.NoError(t, DB.Create(&row).Error)
+
+	dup := row
+	dup.ID = 0
+	err := DB.Create(&dup).Error
+	require.Error(t, err)
+
+	got, err := GetAppliedPricingManifestByHash("mh-1")
+	require.NoError(t, err)
+	assert.Equal(t, "sh-1", got.SelectionHash)
+	assert.Equal(t, AppliedPricingManifestStatusPrepared, got.Status)
+
+	_, err = GetAppliedPricingManifestByHash("missing")
+	assert.ErrorIs(t, err, ErrPricingCutoverNotFound)
+
+	require.NoError(t, MarkAppliedPricingManifestPublishResult("mh-1", false, "publish pending"))
+	got, err = GetAppliedPricingManifestByHash("mh-1")
+	require.NoError(t, err)
+	assert.Equal(t, AppliedPricingManifestStatusCommittedPublishPending, got.Status)
+
+	pending, err := ListCommittedPublishPendingAppliedManifests(10)
+	require.NoError(t, err)
+	require.Len(t, pending, 1)
+
+	require.NoError(t, MarkAppliedPricingManifestPublishResult("mh-1", true, ""))
+	got, err = GetAppliedPricingManifestByHash("mh-1")
+	require.NoError(t, err)
+	assert.Equal(t, AppliedPricingManifestStatusSucceeded, got.Status)
+}
