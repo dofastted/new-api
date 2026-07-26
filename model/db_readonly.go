@@ -14,7 +14,41 @@ import (
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
+
+var maintenanceDBLogger = logger.Default.LogMode(logger.Silent)
+
+func maintenanceGormConfig(prepare bool) *gorm.Config {
+	return &gorm.Config{PrepareStmt: prepare, Logger: maintenanceDBLogger}
+}
+
+func chooseDBMaintenanceWrite() (*gorm.DB, common.DatabaseType, error) {
+	dsn := os.Getenv("SQL_DSN")
+	if dsn == "" || strings.HasPrefix(dsn, "local") {
+		common.SysLog("using SQLite as gated maintenance database")
+		db, err := gorm.Open(sqlite.Open(common.SQLitePath), maintenanceGormConfig(true))
+		return db, common.DatabaseTypeSQLite, err
+	}
+	if isClickHouseDSN(dsn) {
+		return nil, "", fmt.Errorf("SQL_DSN does not support ClickHouse for the primary maintenance database")
+	}
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		common.SysLog("using PostgreSQL as gated maintenance database")
+		db, err := gorm.Open(postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true}), maintenanceGormConfig(true))
+		return db, common.DatabaseTypePostgreSQL, err
+	}
+	common.SysLog("using MySQL as gated maintenance database")
+	if !strings.Contains(dsn, "parseTime") {
+		if strings.Contains(dsn, "?") {
+			dsn += "&parseTime=true"
+		} else {
+			dsn += "?parseTime=true"
+		}
+	}
+	db, err := gorm.Open(mysql.Open(dsn), maintenanceGormConfig(true))
+	return db, common.DatabaseTypeMySQL, err
+}
 
 const readOnlyWriteGuardName = "newapi:read_only_write_guard"
 
@@ -49,6 +83,31 @@ func InitDBReadOnly() error {
 	}
 	DB = db
 	common.SysLog("primary database opened read-only (no migrate/seed)")
+	return nil
+}
+
+// InitDBMaintenanceWrite opens the primary database for an explicitly gated
+// maintenance command. It configures the pool and publishes DB, but never runs
+// migrateDB, AutoMigrate, Ensure*, schema creation, or startup seeding.
+func InitDBMaintenanceWrite() error {
+	db, dbType, err := chooseDBMaintenanceWrite()
+	if err != nil {
+		return err
+	}
+	common.SetMainDatabaseType(dbType)
+	if os.Getenv("LOG_SQL_DSN") == "" {
+		common.SetLogDatabaseType(dbType)
+	}
+	initCol()
+	if common.DebugEnabled {
+		db = db.Debug()
+	}
+	if err := configureDBPool(db, dbType); err != nil {
+		_ = closeDBQuietly(db)
+		return err
+	}
+	DB = db
+	common.SysLog("primary database opened for gated maintenance (no migrate/seed)")
 	return nil
 }
 
@@ -99,9 +158,7 @@ func chooseDBReadOnly(envName string, isLog bool) (*gorm.DB, common.DatabaseType
 				return nil, "", fmt.Errorf("%s does not support ClickHouse; use SQLite, MySQL, or PostgreSQL for the primary database and LOG_SQL_DSN for ClickHouse logs", envName)
 			}
 			common.SysLog("using ClickHouse as log database (read-only maintenance)")
-			db, err := gorm.Open(clickhouse.Open(normalizeClickHouseDSN(dsn)), &gorm.Config{
-				PrepareStmt: false,
-			})
+			db, err := gorm.Open(clickhouse.Open(normalizeClickHouseDSN(dsn)), maintenanceGormConfig(false))
 			return db, common.DatabaseTypeClickHouse, err
 		}
 		if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
@@ -113,16 +170,12 @@ func chooseDBReadOnly(envName string, isLog bool) (*gorm.DB, common.DatabaseType
 			db, err := gorm.Open(postgres.New(postgres.Config{
 				DSN:                  roDSN,
 				PreferSimpleProtocol: true,
-			}), &gorm.Config{
-				PrepareStmt: true,
-			})
+			}), maintenanceGormConfig(true))
 			return db, common.DatabaseTypePostgreSQL, err
 		}
 		if strings.HasPrefix(dsn, "local") {
 			common.SysLog("SQL_DSN is local, using SQLite as database (read-only)")
-			db, err := gorm.Open(sqlite.Open(forceSQLiteReadOnlyPath(common.SQLitePath)), &gorm.Config{
-				PrepareStmt: true,
-			})
+			db, err := gorm.Open(sqlite.Open(forceSQLiteReadOnlyPath(common.SQLitePath)), maintenanceGormConfig(true))
 			return db, common.DatabaseTypeSQLite, err
 		}
 		// MySQL — session RO is applied after open; keep parseTime.
@@ -135,16 +188,12 @@ func chooseDBReadOnly(envName string, isLog bool) (*gorm.DB, common.DatabaseType
 				mysqlDSN += "?parseTime=true"
 			}
 		}
-		db, err := gorm.Open(mysql.Open(mysqlDSN), &gorm.Config{
-			PrepareStmt: true,
-		})
+		db, err := gorm.Open(mysql.Open(mysqlDSN), maintenanceGormConfig(true))
 		return db, common.DatabaseTypeMySQL, err
 	}
 
 	common.SysLog("SQL_DSN not set, using SQLite as database (read-only)")
-	db, err := gorm.Open(sqlite.Open(forceSQLiteReadOnlyPath(common.SQLitePath)), &gorm.Config{
-		PrepareStmt: true,
-	})
+	db, err := gorm.Open(sqlite.Open(forceSQLiteReadOnlyPath(common.SQLitePath)), maintenanceGormConfig(true))
 	return db, common.DatabaseTypeSQLite, err
 }
 

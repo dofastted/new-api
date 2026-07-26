@@ -109,6 +109,68 @@ type LogEvidenceProvider interface {
 	SamplePricingCutoverLogEvidence(context.Context) (PricingCutoverLogEvidence, error)
 }
 
+// DBPricingCutoverLogEvidenceProvider samples credential-free evidence from the
+// already-opened LOG_DB. QuiescenceMode is an explicit operator assertion; the
+// fingerprint, count, usage index, and max-id watermark are derived afresh.
+type DBPricingCutoverLogEvidenceProvider struct {
+	QuiescenceMode string
+}
+
+// SamplePricingCutoverLogEvidence performs read-only aggregate queries only.
+func (p DBPricingCutoverLogEvidenceProvider) SamplePricingCutoverLogEvidence(_ context.Context) (PricingCutoverLogEvidence, error) {
+	if model.LOG_DB == nil {
+		return PricingCutoverLogEvidence{}, errors.New("LOG_DB is not initialized")
+	}
+	if strings.TrimSpace(p.QuiescenceMode) == "" {
+		return PricingCutoverLogEvidence{}, errors.New("LOG quiescence mode is required")
+	}
+	if !model.LOG_DB.Migrator().HasTable(&model.Log{}) {
+		return PricingCutoverLogEvidence{}, errors.New("LOG schema is unavailable")
+	}
+
+	var count int64
+	if err := model.LOG_DB.Model(&model.Log{}).Count(&count).Error; err != nil {
+		return PricingCutoverLogEvidence{}, errors.New("LOG count query failed")
+	}
+	type usageRow struct {
+		ModelName string
+		Cnt       int64
+	}
+	var rows []usageRow
+	if err := model.LOG_DB.Table("logs").
+		Select("model_name as model_name, count(*) as cnt").
+		Group("model_name").Order("model_name ASC").Scan(&rows).Error; err != nil {
+		return PricingCutoverLogEvidence{}, errors.New("LOG usage index query failed")
+	}
+	lines := make([]string, 0, len(rows))
+	for _, row := range rows {
+		lines = append(lines, fmt.Sprintf("%s=%d", strings.TrimSpace(row.ModelName), row.Cnt))
+	}
+	usageSum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
+	parts := []string{
+		"dialect=" + string(common.LogDatabaseType()),
+		fmt.Sprintf("logs count=%d hash=%x", count, usageSum),
+	}
+	fingerprintSum := sha256.Sum256([]byte(strings.Join(parts, "\n")))
+	fingerprint := fmt.Sprintf("%x", fingerprintSum)
+
+	type watermarkRow struct {
+		ID int `gorm:"column:id"`
+	}
+	var watermark watermarkRow
+	if err := model.LOG_DB.Table("logs").Select("id").Order("id DESC").Limit(1).Scan(&watermark).Error; err != nil {
+		return PricingCutoverLogEvidence{}, errors.New("LOG watermark query failed")
+	}
+	return PricingCutoverLogEvidence{
+		Status:                PricingCutoverLogEvidenceKnown,
+		Fingerprint:           fingerprint,
+		Count:                 count,
+		Watermark:             fmt.Sprintf("logs:max-id=%d", watermark.ID),
+		QuiescenceMode:        strings.TrimSpace(p.QuiescenceMode),
+		UsageIndexFingerprint: fingerprint,
+	}, nil
+}
+
 // PricingCutoverDryRunPlan is a canonical, write-free plan for a later Apply.
 // Apply must reject any mismatch during its final state and LOG evidence recheck.
 type PricingCutoverDryRunPlan struct {
@@ -1396,6 +1458,12 @@ func rollbackExpectationEvidence(expectation PricingCutoverLogEvidenceExpectatio
 		Watermark: expectation.Watermark, QuiescenceMode: expectation.QuiescenceMode,
 		UsageIndexFingerprint: expectation.UsageIndexFingerprint,
 	}
+}
+
+// ValidatePricingCutoverRollbackRequest validates every rollback authorization
+// gate without accessing either database.
+func ValidatePricingCutoverRollbackRequest(req PricingCutoverRollbackRequest) error {
+	return validatePricingCutoverRollbackRequest(req)
 }
 
 func validatePricingCutoverRollbackRequest(req PricingCutoverRollbackRequest) error {

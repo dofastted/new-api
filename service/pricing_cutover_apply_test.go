@@ -1094,3 +1094,29 @@ func TestRollbackPricingCutoverExactRestoreIdempotentAndRecoverable(t *testing.T
 		assert.Equal(t, rollbackRevision, afterRevision)
 	})
 }
+
+func TestDBPricingCutoverLogEvidenceProviderSamplesCurrentLOGState(t *testing.T) {
+	setupPricingCutoverDryRunTestDB(t)
+	require.NoError(t, model.LOG_DB.Create(&model.Log{Id: 7, ModelName: "model-b"}).Error)
+	require.NoError(t, model.LOG_DB.Create(&model.Log{Id: 9, ModelName: "model-a"}).Error)
+	require.NoError(t, model.LOG_DB.Create(&model.Log{Id: 10, ModelName: "model-a"}).Error)
+	manifest, err := GeneratePricingCutoverManifest(PricingCutoverInventoryOptions{})
+	require.NoError(t, err)
+
+	evidence, err := (DBPricingCutoverLogEvidenceProvider{QuiescenceMode: "maintenance_read_only"}).SamplePricingCutoverLogEvidence(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, PricingCutoverLogEvidenceKnown, evidence.Status)
+	assert.Equal(t, manifest.LogDBFingerprint, evidence.Fingerprint)
+	assert.Equal(t, manifest.LogDBFingerprint, evidence.UsageIndexFingerprint)
+	assert.Equal(t, int64(3), evidence.Count)
+	assert.Equal(t, "logs:max-id=10", evidence.Watermark)
+	assert.Equal(t, "maintenance_read_only", evidence.QuiescenceMode)
+}
+
+func TestDBPricingCutoverLogEvidenceProviderFailsClosed(t *testing.T) {
+	old := model.LOG_DB
+	model.LOG_DB = nil
+	t.Cleanup(func() { model.LOG_DB = old })
+	_, err := (DBPricingCutoverLogEvidenceProvider{QuiescenceMode: "maintenance_read_only"}).SamplePricingCutoverLogEvidence(context.Background())
+	require.Error(t, err)
+}

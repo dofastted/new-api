@@ -285,6 +285,35 @@ func TestInitDBReadOnlyZeroWriteEvenWhenMaster(t *testing.T) {
 	assert.Equal(t, before, after, "read-only open/load must not mutate table content")
 }
 
+func TestInitDBMaintenanceWriteNeverMigrates(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "maintenance-write.db")
+	oldDB, oldLogDB := DB, LOG_DB
+	oldSQLite := common.SQLitePath
+	oldMainType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	oldMaster := common.IsMasterNode
+	t.Cleanup(func() {
+		if DB != nil && DB != oldDB {
+			_ = closeDBQuietly(DB)
+		}
+		DB, LOG_DB = oldDB, oldLogDB
+		common.SQLitePath = oldSQLite
+		common.IsMasterNode = oldMaster
+		common.SetDatabaseTypes(oldMainType, oldLogType)
+	})
+	t.Setenv("SQL_DSN", "local")
+	t.Setenv("LOG_SQL_DSN", "")
+	common.SQLitePath = dbPath
+	common.IsMasterNode = true
+
+	require.NoError(t, InitDBMaintenanceWrite())
+	require.NotNil(t, DB)
+	var tables int64
+	require.NoError(t, DB.Raw("SELECT count(*) FROM sqlite_master WHERE type = 'table'").Scan(&tables).Error)
+	assert.Zero(t, tables, "maintenance opener must not create application or lease tables")
+	assert.False(t, DB.Migrator().HasTable(&PricingMaintenanceLease{}))
+	assert.False(t, DB.Migrator().HasTable(&AppliedPricingManifest{}))
+}
+
 func TestLoadOptionAuthorityReadOnlyRequiresDB(t *testing.T) {
 	old := DB
 	DB = nil
