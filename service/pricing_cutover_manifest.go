@@ -1279,10 +1279,10 @@ func hashAliasRows() (string, error) {
 }
 
 func hashPricingOptionRows() (string, error) {
-	keys := []string{
-		"ModelPrice", "ModelRatio", "CompletionRatio", "CacheRatio",
-		"CreateCacheRatio", "ImageRatio", "AudioRatio", "AudioCompletionRatio",
-	}
+	// Same allowlist as LoadOptionAuthorityReadOnly / legacy pricing loaders.
+	// Fingerprint hashes raw option rows for all relevant keys without requiring
+	// them to be applied into process globals.
+	keys := append([]string(nil), ratio_setting.CutoverPricingOptionKeys...)
 	var rows []model.Option
 	if err := model.DB.Where("key IN ?", keys).Order("`key` ASC").Find(&rows).Error; err != nil {
 		if err2 := model.DB.Where("key IN ?", keys).Find(&rows).Error; err2 != nil {

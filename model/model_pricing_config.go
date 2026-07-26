@@ -630,16 +630,7 @@ func floatPointerFromMap(values map[string]float64, key string) *float64 {
 }
 
 func loadLegacyModelPricingOptions() (legacyModelPricingOptions, error) {
-	keys := []string{
-		"ModelPrice",
-		"ModelRatio",
-		"CompletionRatio",
-		"CacheRatio",
-		"CreateCacheRatio",
-		"ImageRatio",
-		"AudioRatio",
-		"AudioCompletionRatio",
-	}
+	keys := append([]string(nil), ratio_setting.CutoverPricingOptionKeys...)
 	var options []Option
 	if err := DB.Where("key IN ?", keys).Find(&options).Error; err != nil {
 		return legacyModelPricingOptions{}, err

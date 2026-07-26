@@ -18,24 +18,12 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-var completionRatioMetaOptionKeys = []string{
-	"ModelPrice",
-	"ModelRatio",
-	"CompletionRatio",
-	"CacheRatio",
-	"CreateCacheRatio",
-	"ImageRatio",
-	"AudioRatio",
-	"AudioCompletionRatio",
-}
+// completionRatioMetaOptionKeys reuses the cutover pricing option allowlist so
+// UI meta aggregation stays aligned with inventory authority keys.
+var completionRatioMetaOptionKeys = append([]string(nil), ratio_setting.CutoverPricingOptionKeys...)
 
 func isLegacyModelPricingOptionKey(key string) bool {
-	for _, pricingKey := range completionRatioMetaOptionKeys {
-		if key == pricingKey {
-			return true
-		}
-	}
-	return false
+	return ratio_setting.IsCutoverPricingOptionKey(key)
 }
 
 func isPaymentComplianceOptionKey(key string) bool {
