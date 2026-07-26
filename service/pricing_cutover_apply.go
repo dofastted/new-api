@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -12,14 +11,18 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/pricingruntime"
 	"gorm.io/gorm"
 )
 
 const (
-	PricingCutoverApplyRequestSchemaV1 = 1
-	PricingCutoverDryRunPlanSchemaV1   = 1
+	PricingCutoverApplyRequestSchemaV2 = 2
+	PricingCutoverDryRunPlanSchemaV2   = 2
+	// Source compatibility aliases; serialized version 1 is fail-closed.
+	PricingCutoverApplyRequestSchemaV1 = PricingCutoverApplyRequestSchemaV2
+	PricingCutoverDryRunPlanSchemaV1   = PricingCutoverDryRunPlanSchemaV2
 
 	PricingCutoverLogEvidenceKnown   = "known"
 	PricingCutoverLogEvidenceUnknown = "unknown"
@@ -51,8 +54,9 @@ type PricingCutoverApplyRequest struct {
 	Actor              string `json:"actor"`
 	Reason             string `json:"reason"`
 
-	Selections               []PricingCutoverCandidateSelection      `json:"selections"`
-	AliasConflictResolutions []PricingCutoverAliasConflictResolution `json:"alias_conflict_resolutions"`
+	Selections                []PricingCutoverCandidateSelection       `json:"selections"`
+	AliasConflictResolutions  []PricingCutoverAliasConflictResolution  `json:"alias_conflict_resolutions"`
+	SourceConflictResolutions []PricingCutoverSourceConflictResolution `json:"source_conflict_resolutions"`
 
 	ExpectedPrimaryDBFingerprint  string               `json:"expected_primary_db_fingerprint"`
 	ExpectedLogDBFingerprint      string               `json:"expected_log_db_fingerprint"`
@@ -79,6 +83,15 @@ type PricingCutoverAliasConflictResolution struct {
 	CandidateID     string `json:"candidate_id"`
 	WinnerModelName string `json:"winner_model_name"`
 	Reason          string `json:"reason"`
+}
+
+// PricingCutoverSourceConflictResolution is the E3 approval for a canonical
+// family with different complete non-local source configs. The winner must be
+// one provenance candidate in the manifest authority group.
+type PricingCutoverSourceConflictResolution struct {
+	CanonicalTarget   string `json:"canonical_target"`
+	WinnerCandidateID string `json:"winner_candidate_id"`
+	Reason            string `json:"reason"`
 }
 
 // PricingCutoverLogEvidenceExpectation is recorded by the reviewer and compared
@@ -132,27 +145,10 @@ func (p DBPricingCutoverLogEvidenceProvider) SamplePricingCutoverLogEvidence(_ c
 	if err := model.LOG_DB.Model(&model.Log{}).Count(&count).Error; err != nil {
 		return PricingCutoverLogEvidence{}, errors.New("LOG count query failed")
 	}
-	type usageRow struct {
-		ModelName string
-		Cnt       int64
+	fingerprint, err := fingerprintLogDB(model.LOG_DB, PricingCutoverInventoryOptions{})
+	if err != nil {
+		return PricingCutoverLogEvidence{}, errors.New("LOG fingerprint query failed")
 	}
-	var rows []usageRow
-	if err := model.LOG_DB.Table("logs").
-		Select("model_name as model_name, count(*) as cnt").
-		Group("model_name").Order("model_name ASC").Scan(&rows).Error; err != nil {
-		return PricingCutoverLogEvidence{}, errors.New("LOG usage index query failed")
-	}
-	lines := make([]string, 0, len(rows))
-	for _, row := range rows {
-		lines = append(lines, fmt.Sprintf("%s=%d", strings.TrimSpace(row.ModelName), row.Cnt))
-	}
-	usageSum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
-	parts := []string{
-		"dialect=" + string(common.LogDatabaseType()),
-		fmt.Sprintf("logs count=%d hash=%x", count, usageSum),
-	}
-	fingerprintSum := sha256.Sum256([]byte(strings.Join(parts, "\n")))
-	fingerprint := fmt.Sprintf("%x", fingerprintSum)
 
 	type watermarkRow struct {
 		ID int `gorm:"column:id"`
@@ -197,11 +193,12 @@ type PricingCutoverDryRunPlan struct {
 	Evidence     PricingCutoverLogEvidence `json:"evidence"`
 	EvidenceHash string                    `json:"evidence_hash"`
 
-	Actions      []PricingCutoverPlannedAction     `json:"actions"`
-	Aliases      []PricingCutoverPlannedAlias      `json:"aliases"`
-	Policies     []PricingCutoverPlannedPolicy     `json:"policies"`
-	TaskCaptures []model.PricingCutoverTaskCapture `json:"task_captures"`
-	Gates        []PricingCutoverDryRunGate        `json:"gates"`
+	Actions                   []PricingCutoverPlannedAction            `json:"actions"`
+	Aliases                   []PricingCutoverPlannedAlias             `json:"aliases"`
+	Policies                  []PricingCutoverPlannedPolicy            `json:"policies"`
+	TaskCaptures              []model.PricingCutoverTaskCapture        `json:"task_captures"`
+	Gates                     []PricingCutoverDryRunGate               `json:"gates"`
+	SourceConflictResolutions []PricingCutoverSourceConflictResolution `json:"source_conflict_resolutions"`
 
 	RequiresFinalStateRecheck       bool `json:"requires_final_state_recheck"`
 	RequiresFinalLogEvidenceRecheck bool `json:"requires_final_log_evidence_recheck"`
@@ -209,40 +206,46 @@ type PricingCutoverDryRunPlan struct {
 
 // PricingCutoverPlannedAction is the canonical action record consumed by Apply.
 type PricingCutoverPlannedAction struct {
-	CandidateID           string                    `json:"candidate_id"`
-	Source                string                    `json:"source"`
-	ModelName             string                    `json:"model_name"`
-	CanonicalTarget       string                    `json:"canonical_target"`
-	Action                string                    `json:"action"`
-	CompleteConfig        *model.ModelPricingConfig `json:"complete_config,omitempty"`
-	ConfigHash            string                    `json:"config_hash,omitempty"`
-	PolicyHash            string                    `json:"policy_hash,omitempty"`
-	ExpectedOldCount      int                       `json:"expected_old_count"`
-	ExpectedOldRevision   int64                     `json:"expected_old_revision"`
-	TargetPricingRevision int64                     `json:"target_pricing_revision"`
+	CandidateID               string                              `json:"candidate_id"`
+	Source                    string                              `json:"source"`
+	ModelName                 string                              `json:"model_name"`
+	CanonicalTarget           string                              `json:"canonical_target"`
+	Action                    string                              `json:"action"`
+	CompleteConfig            *model.ModelPricingConfig           `json:"complete_config,omitempty"`
+	ConfigHash                string                              `json:"config_hash,omitempty"`
+	PolicyHash                string                              `json:"policy_hash,omitempty"`
+	AuthorityHash             string                              `json:"authority_hash"`
+	AuthorityProvenance       []PricingCutoverAuthorityProvenance `json:"authority_provenance"`
+	ExpectedCurrentConfigHash string                              `json:"expected_current_config_hash"`
+	ResolutionReason          string                              `json:"resolution_reason,omitempty"`
+	ExpectedOldCount          int                                 `json:"expected_old_count"`
+	ExpectedOldRevision       int64                               `json:"expected_old_revision"`
+	TargetPricingRevision     int64                               `json:"target_pricing_revision"`
 }
 
 // PricingCutoverPlannedAlias freezes deterministic equal-price collapses and
 // explicit unequal-price decisions.
 type PricingCutoverPlannedAlias struct {
-	CandidateID        string                    `json:"candidate_id"`
-	AliasModelName     string                    `json:"alias_model_name"`
-	CanonicalModelName string                    `json:"canonical_model_name"`
-	WinnerModelName    string                    `json:"winner_model_name"`
-	Action             string                    `json:"action"`
-	CompleteConfig     *model.ModelPricingConfig `json:"complete_config,omitempty"`
-	ConfigHash         string                    `json:"config_hash,omitempty"`
-	ResolutionReason   string                    `json:"resolution_reason,omitempty"`
+	CandidateID              string                    `json:"candidate_id"`
+	AliasModelName           string                    `json:"alias_model_name"`
+	CanonicalModelName       string                    `json:"canonical_model_name"`
+	WinnerModelName          string                    `json:"winner_model_name"`
+	Action                   string                    `json:"action"`
+	CompleteConfig           *model.ModelPricingConfig `json:"complete_config,omitempty"`
+	ConfigHash               string                    `json:"config_hash,omitempty"`
+	ResolutionReason         string                    `json:"resolution_reason,omitempty"`
+	ExpectedCurrentAliasHash string                    `json:"expected_current_alias_hash"`
 }
 
 // PricingCutoverPlannedPolicy freezes policy identity reviewed by dry-run.
 type PricingCutoverPlannedPolicy struct {
-	CandidateID  string                               `json:"candidate_id"`
-	PolicyKey    string                               `json:"policy_key"`
-	PolicyHash   string                               `json:"policy_hash"`
-	Version      int64                                `json:"version"`
-	Action       string                               `json:"action"`
-	SeedDocument *model.BillingModifierPolicyDocument `json:"seed_document,omitempty"`
+	CandidateID               string                               `json:"candidate_id"`
+	PolicyKey                 string                               `json:"policy_key"`
+	PolicyHash                string                               `json:"policy_hash"`
+	Version                   int64                                `json:"version"`
+	Action                    string                               `json:"action"`
+	SeedDocument              *model.BillingModifierPolicyDocument `json:"seed_document,omitempty"`
+	ExpectedCurrentPolicyHash string                               `json:"expected_current_policy_hash"`
 }
 
 // PricingCutoverDryRunGate is included in the plan so Apply can require the same
@@ -397,6 +400,9 @@ func validatePricingCutoverApplyRequest(req *PricingCutoverApplyRequest) (map[st
 	if err := validatePricingCutoverAliases(req, candidatesByID); err != nil {
 		return nil, nil, err
 	}
+	if err := validatePricingCutoverSourceConflicts(req, candidatesByID); err != nil {
+		return nil, nil, err
+	}
 	if err := validatePricingCutoverBlockers(req, candidatesByID); err != nil {
 		return nil, nil, err
 	}
@@ -471,10 +477,17 @@ func validatePricingCutoverManifestInternals(manifest *PricingCutoverManifest) e
 			counts.LegacyOption++
 		case CutoverSourceModelsPricingConfig:
 			counts.ModelsPricingConfig++
+		case CutoverSourceChannelImport:
+			counts.ChannelImport++
 		case CutoverSourceUnfinishedTask:
 			counts.UnfinishedTasks++
 		case CutoverSourceUnclassified:
 			counts.UnclassifiedRoutable++
+		}
+	}
+	for _, authority := range manifest.Authorities {
+		if authority.RequiresExplicitSourceWinner {
+			counts.SourceConflicts++
 		}
 	}
 	counts.Routable = manifest.Counts.Routable
@@ -482,6 +495,10 @@ func validatePricingCutoverManifestInternals(manifest *PricingCutoverManifest) e
 	counts.ExactUnpriced = len(exactUnpriced)
 	if manifest.Counts.RoutableClassified+manifest.Counts.UnclassifiedRoutable != manifest.Counts.Routable {
 		return cutoverValidationError("manifest routable counts are inconsistent")
+	}
+	expectedAuthorities, err := buildPricingCutoverCanonicalAuthorities(manifest.Candidates)
+	if err != nil || !reflect.DeepEqual(expectedAuthorities, manifest.Authorities) {
+		return cutoverValidationError("manifest canonical authorities are inconsistent")
 	}
 	if counts != manifest.Counts || !reflect.DeepEqual(blockers, manifest.Blockers) {
 		return cutoverValidationError("manifest counts or blockers are inconsistent")
@@ -535,6 +552,7 @@ func validatePricingCutoverCandidate(candidate PricingCutoverCandidate, manifest
 func isKnownPricingCutoverSource(source string) bool {
 	switch source {
 	case CutoverSourceLocalOverride, CutoverSourceModelsPricingConfig, CutoverSourceLegacyOption,
+		CutoverSourceChannelImport,
 		CutoverSourceFallbackOnly, CutoverSourceImplicit37_5, CutoverSourceTaskPricePatch,
 		CutoverSourceTaskPerCall, CutoverSourceAliasConflict, CutoverSourceOfficialFresh,
 		CutoverSourceOfficialStale, CutoverSourceModifierPolicy, CutoverSourceModifierFormula,
@@ -629,6 +647,73 @@ func validatePricingCutoverAliases(req *PricingCutoverApplyRequest, candidatesBy
 	return nil
 }
 
+func validatePricingCutoverSourceConflicts(req *PricingCutoverApplyRequest, candidatesByID map[string]PricingCutoverCandidate) error {
+	authorities := make(map[string]PricingCutoverCanonicalAuthority, len(req.Manifest.Authorities))
+	for _, authority := range req.Manifest.Authorities {
+		canonical := strings.TrimSpace(authority.CanonicalTarget)
+		if canonical == "" || !isCanonicalPricingCutoverHash(authority.AuthorityHash) {
+			return cutoverValidationError("canonical authority is incomplete")
+		}
+		if _, duplicate := authorities[canonical]; duplicate {
+			return cutoverValidationError("duplicate canonical authority")
+		}
+		authorities[canonical] = authority
+		if authority.WinnerCandidateID != "" {
+			winner, ok := candidatesByID[authority.WinnerCandidateID]
+			if !ok || winner.CanonicalTarget != canonical || winner.ConfigHash != authority.WinnerConfigHash || winner.Source != authority.WinnerSource {
+				return cutoverValidationError("canonical authority winner is inconsistent")
+			}
+			if winner.Source == CutoverSourceModelsPricingConfig {
+				for _, provenance := range authority.Provenance {
+					if provenance.Source == CutoverSourceLocalOverride || provenance.Source == CutoverSourceAliasConflict {
+						return cutoverValidationError("projection cannot win over existing local authority")
+					}
+				}
+			}
+		}
+	}
+	resolutions := make(map[string]PricingCutoverSourceConflictResolution, len(req.SourceConflictResolutions))
+	for _, resolution := range req.SourceConflictResolutions {
+		canonical := strings.TrimSpace(resolution.CanonicalTarget)
+		winnerID := strings.TrimSpace(resolution.WinnerCandidateID)
+		if canonical == "" || winnerID == "" || strings.TrimSpace(resolution.Reason) == "" {
+			return cutoverValidationError("source conflict resolution is incomplete")
+		}
+		if _, duplicate := resolutions[canonical]; duplicate {
+			return cutoverValidationError("duplicate source conflict resolution")
+		}
+		authority, ok := authorities[canonical]
+		if !ok || !authority.RequiresExplicitSourceWinner {
+			return cutoverValidationError("source resolution references an unknown or already-decided authority")
+		}
+		winner, ok := candidatesByID[winnerID]
+		if !ok || winner.CanonicalTarget != canonical || winner.CompleteConfig == nil {
+			return cutoverValidationError("source resolution winner is unknown or outside the canonical authority")
+		}
+		member := false
+		for _, provenance := range authority.Provenance {
+			if provenance.CandidateID == winnerID {
+				member = true
+				break
+			}
+		}
+		if !member || isPricingCutoverOfficialSource(winner.Source) {
+			return cutoverValidationError("source resolution winner is a loser or official fallback")
+		}
+		resolutions[canonical] = resolution
+	}
+	for canonical, authority := range authorities {
+		_, resolved := resolutions[canonical]
+		if authority.RequiresExplicitSourceWinner != resolved {
+			if authority.RequiresExplicitSourceWinner {
+				return cutoverValidationError("canonical source conflict requires explicit winner resolution")
+			}
+			return cutoverValidationError("unexpected source conflict resolution")
+		}
+	}
+	return nil
+}
+
 func validatePricingCutoverBlockers(req *PricingCutoverApplyRequest, candidatesByID map[string]PricingCutoverCandidate) error {
 	resolved := make(map[string]struct{}, len(req.AliasConflictResolutions))
 	for _, resolution := range req.AliasConflictResolutions {
@@ -692,53 +777,45 @@ func buildPricingCutoverDryRunPlan(req *PricingCutoverApplyRequest, candidatesBy
 	for id := range candidatesByID {
 		ids = append(ids, id)
 	}
-	sort.Slice(ids, func(i, j int) bool {
-		a, b := candidatesByID[ids[i]], candidatesByID[ids[j]]
-		if a.Source != b.Source {
-			return a.Source < b.Source
-		}
-		if a.ModelName != b.ModelName {
-			return a.ModelName < b.ModelName
-		}
-		if a.CanonicalTarget != b.CanonicalTarget {
-			return a.CanonicalTarget < b.CanonicalTarget
-		}
-		return ids[i] < ids[j]
-	})
+	sort.Strings(ids)
 
-	resolutionByID := make(map[string]PricingCutoverAliasConflictResolution, len(req.AliasConflictResolutions))
-	selectionAliasHash := make(map[string]string, len(req.AliasConflictResolutions))
+	aliasByID := make(map[string]PricingCutoverAliasConflictResolution, len(req.AliasConflictResolutions))
+	selectionBindings := make(map[string]string, len(req.AliasConflictResolutions)+len(req.SourceConflictResolutions))
 	for _, resolution := range req.AliasConflictResolutions {
-		resolutionByID[resolution.CandidateID] = resolution
-		selectionAliasHash[resolution.CandidateID] = resolution.WinnerModelName
+		aliasByID[resolution.CandidateID] = resolution
+		selectionBindings["alias:"+resolution.CandidateID] = resolution.WinnerModelName + "|" + strings.TrimSpace(resolution.Reason)
+	}
+	sourceByCanonical := make(map[string]PricingCutoverSourceConflictResolution, len(req.SourceConflictResolutions))
+	resolvedSources := append([]PricingCutoverSourceConflictResolution(nil), req.SourceConflictResolutions...)
+	sort.Slice(resolvedSources, func(i, j int) bool { return resolvedSources[i].CanonicalTarget < resolvedSources[j].CanonicalTarget })
+	for _, resolution := range resolvedSources {
+		sourceByCanonical[resolution.CanonicalTarget] = resolution
+		selectionBindings["source:"+resolution.CanonicalTarget] = resolution.WinnerCandidateID + "|" + strings.TrimSpace(resolution.Reason)
 	}
 
-	actions := make([]PricingCutoverPlannedAction, 0, len(ids))
+	actions := make([]PricingCutoverPlannedAction, 0, len(req.Manifest.Authorities))
 	aliases := make([]PricingCutoverPlannedAlias, 0)
 	policies := make([]PricingCutoverPlannedPolicy, 0)
 	taskCaptures := make([]model.PricingCutoverTaskCapture, 0)
 	for _, id := range ids {
 		candidate := candidatesByID[id]
 		selection := selectionsByID[id]
-		actions = append(actions, PricingCutoverPlannedAction{
-			CandidateID: id, Source: candidate.Source, ModelName: candidate.ModelName,
-			CanonicalTarget: candidate.CanonicalTarget, Action: selection.Action,
-			CompleteConfig: candidate.CompleteConfig, ConfigHash: candidate.ConfigHash,
-			PolicyHash: candidate.PolicyHash, ExpectedOldCount: candidate.ExpectedOldCount,
-			ExpectedOldRevision:   candidate.ExpectedOldRevision,
-			TargetPricingRevision: candidate.TargetPricingRevision,
-		})
 		if candidate.Source == CutoverSourceAliasConflict {
-			alias, err := buildPricingCutoverPlannedAlias(id, candidate, candidatesByID, resolutionByID)
+			alias, err := buildPricingCutoverPlannedAlias(id, candidate, candidatesByID, aliasByID)
 			if err != nil {
 				return nil, err
 			}
 			aliases = append(aliases, alias)
 		}
 		if candidate.Source == CutoverSourceModifierPolicy {
+			currentHash, err := hashCurrentPricingCutoverPolicyTx(model.DB, candidate.ModelName)
+			if err != nil {
+				return nil, err
+			}
 			policy := PricingCutoverPlannedPolicy{
 				CandidateID: id, PolicyKey: candidate.ModelName, PolicyHash: candidate.PolicyHash,
 				Version: req.ExpectedModifierPolicyVersion, Action: selection.Action,
+				ExpectedCurrentPolicyHash: currentHash,
 			}
 			if selection.Action == CutoverActionSeedPolicy {
 				doc := model.BuildBillingModifierMigrationTemplate()
@@ -758,33 +835,75 @@ func buildPricingCutoverDryRunPlan(req *PricingCutoverApplyRequest, candidatesBy
 			taskCaptures = append(taskCaptures, capture)
 		}
 	}
+	for _, authority := range req.Manifest.Authorities {
+		winnerID := authority.WinnerCandidateID
+		resolutionReason := ""
+		if resolution, ok := sourceByCanonical[authority.CanonicalTarget]; ok {
+			winnerID, resolutionReason = resolution.WinnerCandidateID, resolution.Reason
+		}
+		if winnerID == "" {
+			// Unequal alias-local conflict is resolved by the pre-existing alias
+			// decision, then represented by this one canonical action.
+			for id, resolution := range aliasByID {
+				candidate := candidatesByID[id]
+				if candidate.CanonicalTarget != authority.CanonicalTarget {
+					continue
+				}
+				winner, ok := findPricingCutoverConfigCandidate(resolution.WinnerModelName, candidatesByID)
+				if ok {
+					winnerID, resolutionReason = pricingCutoverCandidateIDMustFind(winner, candidatesByID), resolution.Reason
+					break
+				}
+			}
+		}
+		winner, ok := candidatesByID[winnerID]
+		if !ok || winner.CompleteConfig == nil {
+			return nil, cutoverValidationError("canonical authority winner is missing")
+		}
+		currentHash, err := hashCurrentCanonicalConfigStateTx(model.DB, authority.CanonicalTarget, authority.Provenance)
+		if err != nil {
+			return nil, err
+		}
+		action := CutoverActionMaterializeLocal
+		if isPricingCutoverOfficialSource(winner.Source) {
+			action = CutoverActionKeepOfficial
+		}
+		actions = append(actions, PricingCutoverPlannedAction{
+			CandidateID: winnerID, Source: winner.Source, ModelName: winner.ModelName,
+			CanonicalTarget: authority.CanonicalTarget, Action: action,
+			CompleteConfig: winner.CompleteConfig, ConfigHash: winner.ConfigHash, PolicyHash: winner.PolicyHash,
+			AuthorityHash: authority.AuthorityHash, AuthorityProvenance: authority.Provenance,
+			ExpectedCurrentConfigHash: currentHash, ResolutionReason: resolutionReason,
+			ExpectedOldCount: winner.ExpectedOldCount, ExpectedOldRevision: winner.ExpectedOldRevision,
+			TargetPricingRevision: winner.TargetPricingRevision,
+		})
+	}
+	sort.Slice(actions, func(i, j int) bool { return actions[i].CanonicalTarget < actions[j].CanonicalTarget })
 
 	evidencePayload, err := marshalStableJSON(evidence)
 	if err != nil {
 		return nil, err
 	}
 	evidenceSum := sha256.Sum256(evidencePayload)
-	selectionHash := model.SelectionHashFromIDs(ids, selectionAliasHash)
+	selectionHash := model.SelectionHashFromIDs(ids, selectionBindings)
 	plan := &PricingCutoverDryRunPlan{
-		SchemaVersion: PricingCutoverDryRunPlanSchemaV1,
+		SchemaVersion: PricingCutoverDryRunPlanSchemaV2,
 		ManifestHash:  req.ManifestHash, SelectionHash: selectionHash,
 		BackupReference: req.BackupReference, ConfirmationPhrase: req.ConfirmationPhrase,
 		ConfirmationToken: req.ConfirmationToken, Actor: req.Actor, Reason: req.Reason,
-		PrimaryDBFingerprint: req.ExpectedPrimaryDBFingerprint,
-		LogDBFingerprint:     req.ExpectedLogDBFingerprint, ExpectedCounts: req.ExpectedCounts,
-		PricingRevision: req.ExpectedPricingRevision, ActiveSnapshotID: req.ExpectedActiveSnapshotID,
-		ModifierPolicyHash: req.ExpectedModifierPolicyHash, ModifierPolicyVersion: req.ExpectedModifierPolicyVersion,
-		Evidence: evidence, EvidenceHash: fmt.Sprintf("%x", evidenceSum), Actions: actions,
+		PrimaryDBFingerprint: req.ExpectedPrimaryDBFingerprint, LogDBFingerprint: req.ExpectedLogDBFingerprint,
+		ExpectedCounts: req.ExpectedCounts, PricingRevision: req.ExpectedPricingRevision,
+		ActiveSnapshotID: req.ExpectedActiveSnapshotID, ModifierPolicyHash: req.ExpectedModifierPolicyHash,
+		ModifierPolicyVersion: req.ExpectedModifierPolicyVersion,
+		Evidence:              evidence, EvidenceHash: fmt.Sprintf("%x", evidenceSum), Actions: actions,
 		Aliases: aliases, Policies: policies, TaskCaptures: taskCaptures,
+		SourceConflictResolutions: resolvedSources,
 		Gates: []PricingCutoverDryRunGate{
-			{Name: "request_and_manifest_schema", Passed: true},
-			{Name: "canonical_manifest_hash", Passed: true},
-			{Name: "backup_confirmation_actor_reason", Passed: true},
-			{Name: "complete_candidate_selection", Passed: true},
-			{Name: "alias_conflicts_resolved", Passed: true},
-			{Name: "no_blockers_or_unknown_usage", Passed: true},
-			{Name: "primary_state_exact_match", Passed: true},
-			{Name: "log_evidence_exact_match", Passed: true},
+			{Name: "request_and_manifest_schema", Passed: true}, {Name: "canonical_manifest_hash", Passed: true},
+			{Name: "backup_confirmation_actor_reason", Passed: true}, {Name: "complete_candidate_selection", Passed: true},
+			{Name: "alias_conflicts_resolved", Passed: true}, {Name: "source_conflicts_resolved", Passed: true},
+			{Name: "one_action_per_canonical", Passed: true}, {Name: "no_blockers_or_unknown_usage", Passed: true},
+			{Name: "primary_state_exact_match", Passed: true}, {Name: "log_evidence_exact_match", Passed: true},
 		},
 		RequiresFinalStateRecheck: true, RequiresFinalLogEvidenceRecheck: true,
 	}
@@ -794,6 +913,15 @@ func buildPricingCutoverDryRunPlan(req *PricingCutoverApplyRequest, candidatesBy
 	}
 	plan.PlanHash = planHash
 	return plan, nil
+}
+
+func pricingCutoverCandidateIDMustFind(candidate PricingCutoverCandidate, candidatesByID map[string]PricingCutoverCandidate) string {
+	for id, item := range candidatesByID {
+		if reflect.DeepEqual(item, candidate) {
+			return id
+		}
+	}
+	return ""
 }
 
 func buildPricingCutoverPlannedAlias(id string, candidate PricingCutoverCandidate, candidatesByID map[string]PricingCutoverCandidate, resolutions map[string]PricingCutoverAliasConflictResolution) (PricingCutoverPlannedAlias, error) {
@@ -810,10 +938,14 @@ func buildPricingCutoverPlannedAlias(id string, candidate PricingCutoverCandidat
 	if !ok || winnerCandidate.CompleteConfig == nil {
 		return PricingCutoverPlannedAlias{}, cutoverValidationError("alias winner has no complete config")
 	}
+	aliasHash, err := hashCurrentPricingCutoverAliasTx(model.DB, candidate.ModelName, candidate.CanonicalTarget)
+	if err != nil {
+		return PricingCutoverPlannedAlias{}, err
+	}
 	return PricingCutoverPlannedAlias{
 		CandidateID: id, AliasModelName: candidate.ModelName, CanonicalModelName: candidate.CanonicalTarget,
 		WinnerModelName: winner, Action: candidate.ProposedAction, CompleteConfig: winnerCandidate.CompleteConfig,
-		ConfigHash: winnerCandidate.ConfigHash, ResolutionReason: reason,
+		ConfigHash: winnerCandidate.ConfigHash, ResolutionReason: reason, ExpectedCurrentAliasHash: aliasHash,
 	}, nil
 }
 
@@ -850,17 +982,187 @@ func buildPricingCutoverTaskCapture(candidate PricingCutoverCandidate) (model.Pr
 	if model.DB == nil || model.DB.Where("id = ?", taskRowID).First(&task).Error != nil {
 		return model.PricingCutoverTaskCapture{}, fmt.Errorf("%w: unfinished task target changed", ErrPricingCutoverDryRunDrift)
 	}
+	taskHash, err := hashCurrentPricingCutoverTask(task)
+	if err != nil {
+		return model.PricingCutoverTaskCapture{}, err
+	}
 	return model.PricingCutoverTaskCapture{
 		TaskRowID: task.ID, TaskID: task.TaskID, ModelName: candidate.ModelName,
 		CanonicalModelID: candidate.CanonicalTarget, ConfigHash: candidate.ConfigHash,
 		PolicyHash: candidate.PolicyHash, PricingRevision: candidate.TargetPricingRevision,
+		ExpectedTaskHash: taskHash,
 	}, nil
+}
+
+func hashCurrentCanonicalConfigStateTx(tx *gorm.DB, canonical string, provenance []PricingCutoverAuthorityProvenance) (string, error) {
+	if tx == nil {
+		return "", fmt.Errorf("database is not initialized")
+	}
+	type sourceRow struct {
+		CandidateID    string `json:"candidate_id"`
+		Source         string `json:"source"`
+		ModelName      string `json:"model_name"`
+		SourceRecordID string `json:"source_record_id,omitempty"`
+		ContentHash    string `json:"content_hash"`
+	}
+	rows := make([]sourceRow, 0, len(provenance))
+	for _, item := range provenance {
+		var current any
+		switch item.Source {
+		case CutoverSourceLocalOverride, CutoverSourceAliasConflict:
+			var row model.ModelPricingOverride
+			if err := tx.Where("model_name = ?", item.ModelName).First(&row).Error; err != nil {
+				return "", err
+			}
+			current = struct {
+				ModelName     string `json:"model_name"`
+				PricingConfig string `json:"pricing_config"`
+				ConfigHash    string `json:"config_hash"`
+				Origin        string `json:"origin"`
+				ChannelID     *int   `json:"channel_id"`
+				CandidateHash string `json:"candidate_hash"`
+				Version       int64  `json:"version"`
+			}{row.ModelName, row.PricingConfig, row.ConfigHash, row.Origin, row.ChannelID, row.CandidateHash, row.Version}
+		case CutoverSourceModelsPricingConfig:
+			var row model.Model
+			if err := tx.Where("model_name = ?", item.ModelName).First(&row).Error; err != nil {
+				return "", err
+			}
+			current = struct {
+				ModelName     string `json:"model_name"`
+				PricingConfig string `json:"pricing_config"`
+				Status        int    `json:"status"`
+				SyncOfficial  int    `json:"sync_official"`
+				NameRule      int    `json:"name_rule"`
+			}{row.ModelName, row.PricingConfig, row.Status, row.SyncOfficial, row.NameRule}
+		case CutoverSourceChannelImport:
+			var row model.ChannelPricingImportCandidate
+			if err := tx.Where("candidate_id = ?", item.SourceRecordID).First(&row).Error; err != nil {
+				return "", err
+			}
+			current = struct {
+				CandidateID           string `json:"candidate_id"`
+				ChannelID             int    `json:"channel_id"`
+				CandidateHash         string `json:"candidate_hash"`
+				PayloadJSON           string `json:"payload_json"`
+				ObservedAuthorityJSON string `json:"observed_authority_json"`
+				ExpiresAt             int64  `json:"expires_at"`
+			}{row.CandidateID, row.ChannelID, row.CandidateHash, row.PayloadJSON, row.ObservedAuthorityJSON, row.ExpiresAt}
+		case CutoverSourceOfficialFresh, CutoverSourceOfficialStale:
+			var row model.OfficialModelPrice
+			if err := tx.Where("active = ? AND model_name = ?", true, item.ModelName).Order("snapshot_id ASC, provider ASC, id ASC").First(&row).Error; err != nil {
+				return "", err
+			}
+			current = row
+		case CutoverSourceTaskPricePatch, CutoverSourceTaskPerCall:
+			cfg, hash, ok := derivePerCallCompleteTarget(item.ModelName)
+			if !ok {
+				return "", fmt.Errorf("current task price source missing for %s", item.ModelName)
+			}
+			current = struct {
+				Config     model.ModelPricingConfig `json:"config"`
+				ConfigHash string                   `json:"config_hash"`
+			}{cfg, hash}
+		case CutoverSourceLegacyOption, CutoverSourceFallbackOnly:
+			cfg, ok := lookupLegacyComplete(item.ModelName)
+			if !ok {
+				return "", fmt.Errorf("current legacy price source missing for %s", item.ModelName)
+			}
+			hash, err := model.ModelPricingConfigHash(cfg)
+			if err != nil {
+				return "", err
+			}
+			current = struct {
+				Config     model.ModelPricingConfig `json:"config"`
+				ConfigHash string                   `json:"config_hash"`
+			}{cfg, hash}
+		default:
+			return "", fmt.Errorf("unsupported canonical provenance source %s", item.Source)
+		}
+		hash, err := hashPricingCutoverContent(current)
+		if err != nil {
+			return "", err
+		}
+		rows = append(rows, sourceRow{item.CandidateID, item.Source, item.ModelName, item.SourceRecordID, hash})
+	}
+	return hashPricingCutoverContent(struct {
+		Canonical string      `json:"canonical"`
+		Rows      []sourceRow `json:"rows"`
+	}{canonical, rows})
+}
+
+func hashCurrentPricingCutoverAliasTx(tx *gorm.DB, alias, canonical string) (string, error) {
+	if tx == nil {
+		return "", fmt.Errorf("database is not initialized")
+	}
+	var aliases []model.CatalogModelAlias
+	if err := tx.Where("normalized_expression IN ? OR canonical_model_id IN ?", []string{alias, canonical}, []string{alias, canonical}).
+		Order("snapshot_id ASC, normalized_expression ASC, match_kind ASC, precedence DESC, id ASC").Find(&aliases).Error; err != nil {
+		return "", err
+	}
+	var overrides []model.ModelPricingOverride
+	if err := tx.Where("model_name IN ?", []string{alias, canonical}).Order("model_name ASC, id ASC").Find(&overrides).Error; err != nil {
+		return "", err
+	}
+	return hashPricingCutoverContent(struct {
+		Alias     string                       `json:"alias"`
+		Canonical string                       `json:"canonical"`
+		Aliases   []model.CatalogModelAlias    `json:"aliases"`
+		Overrides []model.ModelPricingOverride `json:"overrides"`
+	}{alias, canonical, aliases, overrides})
+}
+
+func hashCurrentPricingCutoverPolicyTx(tx *gorm.DB, key string) (string, error) {
+	if tx == nil {
+		return "", fmt.Errorf("database is not initialized")
+	}
+	var row model.BillingModifierPolicy
+	err := tx.Where("policy_key = ?", key).First(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return hashPricingCutoverContent(struct {
+			PolicyKey string `json:"policy_key"`
+			Missing   bool   `json:"missing"`
+		}{key, true})
+	}
+	if err != nil {
+		return "", err
+	}
+	return hashPricingCutoverContent(struct {
+		PolicyKey     string `json:"policy_key"`
+		SchemaVersion int    `json:"schema_version"`
+		PolicyJSON    string `json:"policy_json"`
+		PolicyHash    string `json:"policy_hash"`
+		Version       int64  `json:"version"`
+	}{row.PolicyKey, row.SchemaVersion, row.PolicyJSON, row.PolicyHash, row.Version})
+}
+
+func hashCurrentPricingCutoverTask(task model.Task) (string, error) {
+	return hashPricingCutoverContent(struct {
+		ID             int64                     `json:"id"`
+		TaskID         string                    `json:"task_id"`
+		PrivateData    model.TaskPrivateData     `json:"private_data"`
+		BillingContext *model.TaskBillingContext `json:"billing_context"`
+		Model          string                    `json:"model"`
+		Status         model.TaskStatus          `json:"status"`
+		Platform       constant.TaskPlatform     `json:"platform"`
+	}{task.ID, task.TaskID, task.PrivateData, task.PrivateData.BillingContext, pricingCutoverTaskModelName(task), task.Status, task.Platform})
+}
+
+func pricingCutoverTaskModelName(task model.Task) string {
+	name := strings.TrimSpace(task.Properties.OriginModelName)
+	if name == "" {
+		name = strings.TrimSpace(task.Properties.UpstreamModelName)
+	}
+	if name == "" && task.PrivateData.BillingContext != nil {
+		name = strings.TrimSpace(task.PrivateData.BillingContext.OriginModelName)
+	}
+	return name
 }
 
 func hashPricingCutoverDryRunPlan(plan *PricingCutoverDryRunPlan) (string, error) {
 	clone := *plan
 	clone.PlanHash = ""
-	payload, err := json.Marshal(&clone)
+	payload, err := common.Marshal(&clone)
 	if err != nil {
 		return "", err
 	}
@@ -1050,6 +1352,9 @@ func ApplyPricingCutover(ctx context.Context, req *PricingCutoverApplyRequest, a
 		}
 		if fingerprint != approved.PrimaryDBFingerprint {
 			return fmt.Errorf("%w: primary fingerprint changed inside transaction", model.ErrPricingCutoverManifestDrift)
+		}
+		if err := validatePricingCutoverActionStateTx(tx, req, approved); err != nil {
+			return err
 		}
 
 		targets := pricingCutoverTargetNames(approved)
@@ -1438,6 +1743,78 @@ func validatePricingCutoverApprovedPlan(req *PricingCutoverApplyRequest, plan *P
 			return cutoverValidationError("approved plan contains failed gate")
 		}
 	}
+	if err := validatePricingCutoverPlanActions(req, plan); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validatePricingCutoverPlanActions(req *PricingCutoverApplyRequest, plan *PricingCutoverDryRunPlan) error {
+	if len(plan.Actions) != len(req.Manifest.Authorities) {
+		return cutoverValidationError("approved plan must contain exactly one action per canonical authority")
+	}
+	candidates := make(map[string]PricingCutoverCandidate, len(req.Manifest.Candidates))
+	for _, candidate := range req.Manifest.Candidates {
+		id, err := PricingCutoverCandidateID(candidate)
+		if err != nil {
+			return cutoverValidationError("candidate ID cannot be derived")
+		}
+		candidates[id] = candidate
+	}
+	sourceWinners := make(map[string]string, len(req.SourceConflictResolutions))
+	for _, resolution := range req.SourceConflictResolutions {
+		sourceWinners[resolution.CanonicalTarget] = resolution.WinnerCandidateID
+	}
+	aliasWinners := make(map[string]string)
+	for _, resolution := range req.AliasConflictResolutions {
+		candidate, ok := candidates[resolution.CandidateID]
+		if !ok {
+			return cutoverValidationError("alias resolution candidate is unknown")
+		}
+		winner, ok := findPricingCutoverConfigCandidate(resolution.WinnerModelName, candidates)
+		if !ok {
+			return cutoverValidationError("alias resolution winner is unknown")
+		}
+		aliasWinners[candidate.CanonicalTarget] = pricingCutoverCandidateIDMustFind(winner, candidates)
+	}
+	seen := make(map[string]struct{}, len(plan.Actions))
+	for _, action := range plan.Actions {
+		if _, duplicate := seen[action.CanonicalTarget]; duplicate {
+			return cutoverValidationError("duplicate canonical action")
+		}
+		seen[action.CanonicalTarget] = struct{}{}
+		var authority *PricingCutoverCanonicalAuthority
+		for i := range req.Manifest.Authorities {
+			if req.Manifest.Authorities[i].CanonicalTarget == action.CanonicalTarget {
+				authority = &req.Manifest.Authorities[i]
+				break
+			}
+		}
+		if authority == nil || action.AuthorityHash != authority.AuthorityHash || !reflect.DeepEqual(action.AuthorityProvenance, authority.Provenance) {
+			return cutoverValidationError("action references unknown canonical authority")
+		}
+		expectedWinner := authority.WinnerCandidateID
+		if winner := sourceWinners[action.CanonicalTarget]; winner != "" {
+			expectedWinner = winner
+		}
+		if expectedWinner == "" {
+			expectedWinner = aliasWinners[action.CanonicalTarget]
+		}
+		if expectedWinner == "" || action.CandidateID != expectedWinner {
+			return cutoverValidationError("action references a loser authority candidate")
+		}
+		candidate, ok := candidates[action.CandidateID]
+		if !ok || candidate.CanonicalTarget != action.CanonicalTarget || candidate.Source != action.Source || candidate.ConfigHash != action.ConfigHash || !reflect.DeepEqual(candidate.CompleteConfig, action.CompleteConfig) {
+			return cutoverValidationError("canonical action content differs from winner candidate")
+		}
+		expectedAction := CutoverActionMaterializeLocal
+		if isPricingCutoverOfficialSource(candidate.Source) {
+			expectedAction = CutoverActionKeepOfficial
+		}
+		if action.Action != expectedAction || !isCanonicalPricingCutoverHash(action.ExpectedCurrentConfigHash) {
+			return cutoverValidationError("canonical winner action is invalid")
+		}
+	}
 	return nil
 }
 
@@ -1554,12 +1931,64 @@ func pricingCutoverExistingResult(item *model.AppliedPricingManifest, selectionH
 	}
 }
 
+func validatePricingCutoverActionStateTx(tx *gorm.DB, req *PricingCutoverApplyRequest, plan *PricingCutoverDryRunPlan) error {
+	if err := validatePricingCutoverPlanActions(req, plan); err != nil {
+		return err
+	}
+	seen := make(map[string]struct{}, len(plan.Actions))
+	for _, action := range plan.Actions {
+		if _, duplicate := seen[action.CanonicalTarget]; duplicate {
+			return fmt.Errorf("%w: duplicate canonical action %s", model.ErrPricingCutoverSelection, action.CanonicalTarget)
+		}
+		seen[action.CanonicalTarget] = struct{}{}
+		currentHash, err := hashCurrentCanonicalConfigStateTx(tx, action.CanonicalTarget, action.AuthorityProvenance)
+		if err != nil {
+			return err
+		}
+		if currentHash != action.ExpectedCurrentConfigHash {
+			return fmt.Errorf("%w: canonical config changed for %s", model.ErrPricingCutoverManifestDrift, action.CanonicalTarget)
+		}
+	}
+	if len(seen) != len(req.Manifest.Authorities) {
+		return fmt.Errorf("%w: canonical action coverage changed", model.ErrPricingCutoverSelection)
+	}
+	for _, alias := range plan.Aliases {
+		currentHash, err := hashCurrentPricingCutoverAliasTx(tx, alias.AliasModelName, alias.CanonicalModelName)
+		if err != nil {
+			return err
+		}
+		if currentHash != alias.ExpectedCurrentAliasHash {
+			return fmt.Errorf("%w: alias state changed for %s", model.ErrPricingCutoverManifestDrift, alias.AliasModelName)
+		}
+	}
+	for _, policy := range plan.Policies {
+		currentHash, err := hashCurrentPricingCutoverPolicyTx(tx, policy.PolicyKey)
+		if err != nil {
+			return err
+		}
+		if currentHash != policy.ExpectedCurrentPolicyHash {
+			return fmt.Errorf("%w: policy state changed for %s", model.ErrPricingCutoverManifestDrift, policy.PolicyKey)
+		}
+	}
+	for _, capture := range plan.TaskCaptures {
+		var task model.Task
+		if err := tx.Where("id = ?", capture.TaskRowID).First(&task).Error; err != nil {
+			return err
+		}
+		currentHash, err := hashCurrentPricingCutoverTask(task)
+		if err != nil {
+			return err
+		}
+		if currentHash != capture.ExpectedTaskHash {
+			return fmt.Errorf("%w: task state changed for %d", model.ErrPricingCutoverManifestDrift, capture.TaskRowID)
+		}
+	}
+	return nil
+}
+
 func applyPricingCutoverActionTx(tx *gorm.DB, action PricingCutoverPlannedAction, actor string, revision int64) error {
 	switch action.Action {
 	case CutoverActionMaterializeLocal:
-		if action.Source == CutoverSourceAliasConflict {
-			return nil
-		}
 		if action.CompleteConfig == nil {
 			return fmt.Errorf("%w: complete local config missing for %s", model.ErrPricingCutoverManifestDrift, action.ModelName)
 		}
@@ -1592,13 +2021,6 @@ func applyPricingCutoverAliasTx(tx *gorm.DB, alias PricingCutoverPlannedAlias, a
 	if err != nil || hash != alias.ConfigHash {
 		return fmt.Errorf("%w: alias winner config hash changed", model.ErrPricingCutoverManifestDrift)
 	}
-	if _, err := model.WriteLocalCompletePriceForCutoverTx(tx, model.LocalPriceWriteOptions{
-		CanonicalModelID: alias.CanonicalModelName, Config: *alias.CompleteConfig,
-		Origin: model.ModelPricingOverrideOriginCutover, Actor: actor,
-		CandidateHash: alias.CandidateID, Reason: model.ModelPricingRevisionReasonCutover,
-	}, revision); err != nil {
-		return err
-	}
 	_, err = model.DeleteLocalPriceForCutoverTx(tx, alias.AliasModelName, actor, revision)
 	return err
 }
@@ -1609,6 +2031,13 @@ func capturePricingCutoverTasksTx(tx *gorm.DB, planned []model.PricingCutoverTas
 		var task model.Task
 		if err := tx.Where("id = ?", capture.TaskRowID).First(&task).Error; err != nil {
 			return nil, err
+		}
+		currentTaskHash, hashErr := hashCurrentPricingCutoverTask(task)
+		if hashErr != nil {
+			return nil, hashErr
+		}
+		if currentTaskHash != capture.ExpectedTaskHash {
+			return nil, fmt.Errorf("%w: task %d content changed", model.ErrPricingCutoverManifestDrift, task.ID)
 		}
 		status := strings.TrimSpace(string(task.Status))
 		if status == string(model.TaskStatusSuccess) || status == string(model.TaskStatusFailure) || status == string(model.TaskStatusUnknown) {

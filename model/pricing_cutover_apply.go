@@ -138,6 +138,7 @@ type PricingCutoverTaskCapture struct {
 	CanonicalModelID    string `json:"canonical_model_id"`
 	ConfigHash          string `json:"config_hash"`
 	PolicyHash          string `json:"policy_hash"`
+	ExpectedTaskHash    string `json:"expected_task_hash"`
 	PricingRevision     int64  `json:"pricing_revision"`
 	PreviousBillingJSON string `json:"previous_billing_json,omitempty"`
 }

@@ -132,6 +132,13 @@ func preparePricingCutoverApplyPlan(t *testing.T) (*PricingCutoverApplyRequest, 
 		MatchKind: model.CatalogAliasMatchExact, CanonicalModelID: "cutover-canonical",
 		Source: model.CatalogAliasSourceOfficial,
 	}).Error)
+	require.NoError(t, model.DB.Create(&model.OfficialModelPrice{
+		SnapshotID: "op_cutover_apply", Provider: "openai", ModelName: "cutover-official-fingerprint",
+		InputUSDPerMTokens: 1, OutputUSDPerMTokens: 2, ModelRatio: 1, CompletionRatio: 2,
+		Active: true, Lifecycle: model.OfficialPriceLifecycleFresh,
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 777, Name: "cutover-fingerprint-channel", Status: common.ChannelStatusAutoDisabled}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "cutover-disabled-route", ChannelId: 777, Enabled: false}).Error)
 	ratio := 2.5
 	cfg := model.ModelPricingConfig{Mode: model.ModelPricingModePerToken, Ratio: &ratio}
 	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
@@ -277,6 +284,13 @@ func rebuildPricingCutoverSelections(t *testing.T, req *PricingCutoverApplyReque
 	}
 }
 
+func rebuildPricingCutoverAuthorities(t *testing.T, manifest *PricingCutoverManifest) {
+	t.Helper()
+	authorities, err := buildPricingCutoverCanonicalAuthorities(manifest.Candidates)
+	require.NoError(t, err)
+	manifest.Authorities = authorities
+}
+
 func rehashPricingCutoverRequest(t *testing.T, req *PricingCutoverApplyRequest) {
 	t.Helper()
 	req.Manifest.ManifestHash = ""
@@ -334,7 +348,7 @@ func TestDryRunPricingCutoverDeterministicAndZeroWrite(t *testing.T) {
 	assert.NotEmpty(t, plan1.SelectionHash)
 	assert.NotEmpty(t, plan1.PlanHash)
 	assert.NotEmpty(t, plan1.EvidenceHash)
-	assert.Len(t, plan1.Actions, len(req.Manifest.Candidates))
+	assert.Len(t, plan1.Actions, len(req.Manifest.Authorities))
 	assert.True(t, plan1.RequiresFinalStateRecheck)
 	assert.True(t, plan1.RequiresFinalLogEvidenceRecheck)
 	for _, gate := range plan1.Gates {
@@ -469,6 +483,8 @@ func rebuildPricingCutoverManifestCounts(manifest *PricingCutoverManifest) {
 	manifest.Counts.ModelsPricingConfig = 0
 	manifest.Counts.UnfinishedTasks = 0
 	manifest.Counts.UnclassifiedRoutable = 0
+	manifest.Counts.SourceConflicts = 0
+	manifest.Counts.ChannelImport = 0
 	exactUnpriced := map[string]struct{}{}
 	for _, candidate := range manifest.Candidates {
 		if candidate.Blocker {
@@ -499,10 +515,17 @@ func rebuildPricingCutoverManifestCounts(manifest *PricingCutoverManifest) {
 			manifest.Counts.LegacyOption++
 		case CutoverSourceModelsPricingConfig:
 			manifest.Counts.ModelsPricingConfig++
+		case CutoverSourceChannelImport:
+			manifest.Counts.ChannelImport++
 		case CutoverSourceUnfinishedTask:
 			manifest.Counts.UnfinishedTasks++
 		case CutoverSourceUnclassified:
 			manifest.Counts.UnclassifiedRoutable++
+		}
+	}
+	for _, authority := range manifest.Authorities {
+		if authority.RequiresExplicitSourceWinner {
+			manifest.Counts.SourceConflicts++
 		}
 	}
 	manifest.Counts.ExactUnpriced = len(exactUnpriced)
@@ -562,6 +585,7 @@ func TestValidatePricingCutoverAliasRules(t *testing.T) {
 		canonical.ProposedAction = CutoverActionMaterializeLocal
 		canonical.Reason = "origin=admin"
 		req.Manifest.Candidates[0], req.Manifest.Candidates[1] = alias, canonical
+		rebuildPricingCutoverAuthorities(t, req.Manifest)
 		rebuildPricingCutoverManifestCounts(req.Manifest)
 		rehashPricingCutoverRequest(t, req)
 		return req
@@ -586,6 +610,7 @@ func TestValidatePricingCutoverAliasRules(t *testing.T) {
 		// Make canonical content exactly equal to the alias content.
 		req.Manifest.Candidates[1].CompleteConfig = req.Manifest.Candidates[0].CompleteConfig
 		req.Manifest.Candidates[1].ConfigHash = req.Manifest.Candidates[0].ConfigHash
+		rebuildPricingCutoverAuthorities(t, req.Manifest)
 		rebuildPricingCutoverManifestCounts(req.Manifest)
 		rehashPricingCutoverRequest(t, req)
 		require.NoError(t, ValidatePricingCutoverApplyRequest(req))
@@ -700,6 +725,7 @@ func TestValidatePricingCutoverCompleteConfigExplicitZeroVersusMissing(t *testin
 	candidate.Conflict = false
 	candidate.ProposedAction = CutoverActionMaterializeLocal
 	candidate.Reason = "origin=admin_free"
+	rebuildPricingCutoverAuthorities(t, req.Manifest)
 	rebuildPricingCutoverManifestCounts(req.Manifest)
 	rehashPricingCutoverRequest(t, req)
 	require.NoError(t, ValidatePricingCutoverApplyRequest(req), "explicit zero is a complete local price")
@@ -711,6 +737,7 @@ func TestValidatePricingCutoverCompleteConfigExplicitZeroVersusMissing(t *testin
 	candidate = &req.Manifest.Candidates[0]
 	candidate.CompleteConfig = &missing
 	candidate.ConfigHash = missingHash
+	rebuildPricingCutoverAuthorities(t, req.Manifest)
 	rebuildPricingCutoverManifestCounts(req.Manifest)
 	rehashPricingCutoverRequest(t, req)
 	err = ValidatePricingCutoverApplyRequest(req)
@@ -892,6 +919,45 @@ func TestApplyPricingCutoverPrimaryTransactionDriftFailsClosed(t *testing.T) {
 				require.NoError(t, model.DB.Where("task_id = ?", "cutover-task-1").First(&task).Error)
 				task.PrivateData.BillingContext.ModelRatio = 3.5
 				require.NoError(t, model.DB.Model(&task).Update("private_data", task.PrivateData).Error)
+			},
+		},
+		{
+			name: "official cache price",
+			mutate: func(t *testing.T) {
+				require.NoError(t, model.DB.Model(&model.OfficialModelPrice{}).
+					Where("snapshot_id = ? AND model_name = ?", "op_cutover_apply", "cutover-official-fingerprint").
+					Update("cache_read_usd_per_m_tokens", 0.25).Error)
+			},
+		},
+		{
+			name: "policy JSON",
+			mutate: func(t *testing.T) {
+				require.NoError(t, model.DB.Model(&model.BillingModifierPolicy{}).
+					Where("policy_key = ?", model.BillingModifierPolicyKeyDefault).
+					Update("policy_json", `{"changed":true}`).Error)
+			},
+		},
+		{
+			name: "task PrivateData clear including BillingContext nil",
+			mutate: func(t *testing.T) {
+				var task model.Task
+				require.NoError(t, model.DB.Where("task_id = ?", "cutover-task-1").First(&task).Error)
+				require.NoError(t, model.DB.Model(&task).Update("private_data", model.TaskPrivateData{}).Error)
+			},
+		},
+		{
+			name: "channel status",
+			mutate: func(t *testing.T) {
+				require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", 777).
+					Update("status", common.ChannelStatusManuallyDisabled).Error)
+			},
+		},
+		{
+			name: "alias precedence",
+			mutate: func(t *testing.T) {
+				require.NoError(t, model.DB.Model(&model.CatalogModelAlias{}).
+					Where("snapshot_id = ? AND normalized_expression = ?", "op_cutover_apply", "cutover-alias").
+					Update("precedence", 99).Error)
 			},
 		},
 	}

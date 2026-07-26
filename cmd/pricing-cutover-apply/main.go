@@ -168,6 +168,7 @@ type applyInputFlags struct {
 	expectedPolicyVer int64
 	selections        stringList
 	aliases           stringList
+	sources           stringList
 	logStatus         string
 	logFingerprint    string
 	logCount          int64
@@ -195,6 +196,7 @@ func registerApplyInputFlags(fs *flag.FlagSet, in *applyInputFlags) {
 	fs.Int64Var(&in.expectedPolicyVer, "expected-policy-version", 0, "expected modifier policy version")
 	fs.Var(&in.selections, "selection", "candidate selection JSON; repeatable")
 	fs.Var(&in.aliases, "alias-resolution", "alias resolution JSON; repeatable")
+	fs.Var(&in.sources, "source-resolution", "canonical source winner resolution JSON; repeatable")
 	fs.StringVar(&in.logStatus, "log-status", "", "LOG evidence status")
 	fs.StringVar(&in.logFingerprint, "log-fingerprint", "", "LOG evidence fingerprint")
 	fs.Int64Var(&in.logCount, "log-count", 0, "LOG evidence row count")
@@ -297,6 +299,9 @@ func loadApplyRequest(in applyInputFlags, visited map[string]bool, requireManife
 		if visited["alias-resolution"] {
 			return nil, validationError("request artifact cannot be mixed with explicit alias resolutions")
 		}
+		if visited["source-resolution"] {
+			return nil, validationError("request artifact cannot be mixed with explicit source resolutions")
+		}
 		if !isCanonicalHash(in.requestHash) {
 			return nil, validationError("request artifact hash is required")
 		}
@@ -348,10 +353,19 @@ func loadApplyRequest(in applyInputFlags, visited map[string]bool, requireManife
 		}
 		aliases = append(aliases, item)
 	}
+	sources := make([]service.PricingCutoverSourceConflictResolution, 0, len(in.sources))
+	for _, raw := range in.sources {
+		var item service.PricingCutoverSourceConflictResolution
+		if err := decodeStrictJSON([]byte(raw), &item); err != nil {
+			return nil, validationError("source resolution JSON rejected")
+		}
+		sources = append(sources, item)
+	}
 	req := &service.PricingCutoverApplyRequest{
 		SchemaVersion: service.PricingCutoverApplyRequestSchemaV1, Manifest: manifest, ManifestHash: in.manifestHash,
 		BackupReference: in.backupReference, ConfirmationPhrase: in.confirmation, ConfirmationToken: in.confirmationToken,
 		Actor: in.actor, Reason: in.reason, Selections: selections, AliasConflictResolutions: aliases,
+		SourceConflictResolutions:    sources,
 		ExpectedPrimaryDBFingerprint: in.expectedPrimary, ExpectedLogDBFingerprint: in.expectedLog,
 		ExpectedCounts: counts, ExpectedPricingRevision: in.expectedRevision, ExpectedActiveSnapshotID: in.expectedActive,
 		ExpectedModifierPolicyHash: in.expectedPolicy, ExpectedModifierPolicyVersion: in.expectedPolicyVer,

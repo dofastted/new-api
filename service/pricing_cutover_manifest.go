@@ -3,7 +3,6 @@ package service
 import (
 	"crypto/sha256"
 	"encoding/csv"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,11 +19,15 @@ import (
 )
 
 const (
-	PricingCutoverManifestSchemaV1 = 1
+	PricingCutoverManifestSchemaV2 = 2
+	// PricingCutoverManifestSchemaV1 is retained as a source-compatibility alias.
+	// Serialized schema_version=1 artifacts are rejected; new artifacts use v2.
+	PricingCutoverManifestSchemaV1 = PricingCutoverManifestSchemaV2
 
 	// Candidate sources (stable strings for deterministic inventory).
 	CutoverSourceLocalOverride       = "local_override"
 	CutoverSourceModelsPricingConfig = "models.pricing_config"
+	CutoverSourceChannelImport       = "channel_import_candidate"
 	CutoverSourceLegacyOption        = "legacy_option"
 	CutoverSourceFallbackOnly        = "fallback_only_routable"
 	CutoverSourceImplicit37_5        = "implicit_37_5"
@@ -58,6 +61,7 @@ type PricingCutoverCandidate struct {
 	ModelName             string                    `json:"model_name"`
 	CanonicalTarget       string                    `json:"canonical_target"`
 	CompleteConfig        *model.ModelPricingConfig `json:"complete_config,omitempty"`
+	SourceRecordID        string                    `json:"source_record_id,omitempty"`
 	ConfigHash            string                    `json:"config_hash,omitempty"`
 	PolicyHash            string                    `json:"policy_hash,omitempty"`
 	Reason                string                    `json:"reason"`
@@ -75,22 +79,60 @@ type PricingCutoverCandidate struct {
 	BlocksDestructive     bool                      `json:"blocks_destructive,omitempty"`
 }
 
+// PricingCutoverAuthorityProvenance freezes every complete source observed for
+// one canonical family. CandidateID binds it back to the reviewed manifest row.
+type PricingCutoverAuthorityProvenance struct {
+	CandidateID    string `json:"candidate_id"`
+	Source         string `json:"source"`
+	ModelName      string `json:"model_name"`
+	ConfigHash     string `json:"config_hash"`
+	SourceRecordID string `json:"source_record_id,omitempty"`
+}
+
+// PricingCutoverCanonicalAuthority is the deterministic authority decision for
+// one canonical family. WinnerCandidateID is empty only when E3 must explicitly
+// resolve different complete source configs.
+type PricingCutoverCanonicalAuthority struct {
+	CanonicalTarget              string                              `json:"canonical_target"`
+	AuthorityHash                string                              `json:"authority_hash"`
+	WinnerCandidateID            string                              `json:"winner_candidate_id,omitempty"`
+	WinnerSource                 string                              `json:"winner_source,omitempty"`
+	WinnerConfigHash             string                              `json:"winner_config_hash,omitempty"`
+	Provenance                   []PricingCutoverAuthorityProvenance `json:"provenance"`
+	RequiresExplicitSourceWinner bool                                `json:"requires_explicit_source_winner"`
+	Conflict                     bool                                `json:"conflict"`
+}
+
+// PricingCutoverChannelImportPayload is the versioned server-side payload
+// accepted from ChannelPricingImportCandidate. Client requests only select the
+// stored candidate ID; they never supply pricing content.
+type PricingCutoverChannelImportPayload struct {
+	SchemaVersion int                                `json:"schema_version"`
+	Models        []PricingCutoverChannelImportModel `json:"models"`
+}
+
+type PricingCutoverChannelImportModel struct {
+	ModelName     string                   `json:"model_name"`
+	PricingConfig model.ModelPricingConfig `json:"pricing_config"`
+}
+
 // PricingCutoverManifest is a pure-read, deterministic cutover inventory.
 // Generation never writes primary or LOG_DB rows.
 type PricingCutoverManifest struct {
-	SchemaVersion         int                       `json:"schema_version"`
-	ManifestHash          string                    `json:"manifest_hash"`
-	SourceDBFingerprint   string                    `json:"source_db_fingerprint"`
-	LogDBFingerprint      string                    `json:"log_db_fingerprint"`
-	PricingRevision       int64                     `json:"pricing_revision"`
-	OfficialSnapshotID    string                    `json:"official_snapshot_id,omitempty"`
-	ModifierPolicyHash    string                    `json:"modifier_policy_hash,omitempty"`
-	ModifierPolicyVersion int64                     `json:"modifier_policy_version,omitempty"`
-	Counts                PricingCutoverCounts      `json:"counts"`
-	UsageUnknown          bool                      `json:"usage_unknown"`
-	BlocksDestructive     bool                      `json:"blocks_destructive"`
-	Candidates            []PricingCutoverCandidate `json:"candidates"`
-	Blockers              []PricingCutoverCandidate `json:"blockers"`
+	SchemaVersion         int                                `json:"schema_version"`
+	ManifestHash          string                             `json:"manifest_hash"`
+	SourceDBFingerprint   string                             `json:"source_db_fingerprint"`
+	LogDBFingerprint      string                             `json:"log_db_fingerprint"`
+	PricingRevision       int64                              `json:"pricing_revision"`
+	OfficialSnapshotID    string                             `json:"official_snapshot_id,omitempty"`
+	ModifierPolicyHash    string                             `json:"modifier_policy_hash,omitempty"`
+	ModifierPolicyVersion int64                              `json:"modifier_policy_version,omitempty"`
+	Counts                PricingCutoverCounts               `json:"counts"`
+	UsageUnknown          bool                               `json:"usage_unknown"`
+	BlocksDestructive     bool                               `json:"blocks_destructive"`
+	Candidates            []PricingCutoverCandidate          `json:"candidates"`
+	Blockers              []PricingCutoverCandidate          `json:"blockers"`
+	Authorities           []PricingCutoverCanonicalAuthority `json:"authorities"`
 }
 
 // PricingCutoverCounts summarizes inventory classes.
@@ -111,6 +153,8 @@ type PricingCutoverCounts struct {
 	TaskPerCall          int `json:"task_per_call"`
 	LegacyOption         int `json:"legacy_option"`
 	ModelsPricingConfig  int `json:"models_pricing_config"`
+	SourceConflicts      int `json:"source_conflicts"`
+	ChannelImport        int `json:"channel_import"`
 	UnfinishedTasks      int `json:"unfinished_tasks"`
 }
 
@@ -516,6 +560,14 @@ func GeneratePricingCutoverManifest(opts PricingCutoverInventoryOptions) (*Prici
 		candidates = append(candidates, c)
 	}
 
+	// Approved server-side channel import candidates are inventory only until
+	// the E3 request explicitly selects their source provenance.
+	channelImportCandidates, err := inventoryChannelImportCandidates(revision, policyHash, abilitySet, usageUnknown, usageByModel)
+	if err != nil {
+		return nil, err
+	}
+	candidates = append(candidates, channelImportCandidates...)
+
 	// 6) Live ModelPrice map (operator options + defaults), not compile-time defaults only.
 	for name, price := range ratio_setting.GetModelPriceCopy() {
 		canonical, cerr := model.ResolveCanonicalModelID(name)
@@ -616,6 +668,10 @@ func GeneratePricingCutoverManifest(opts PricingCutoverInventoryOptions) (*Prici
 		}
 		return a.Reason < b.Reason
 	})
+	authorities, err := buildPricingCutoverCanonicalAuthorities(candidates)
+	if err != nil {
+		return nil, err
+	}
 
 	counts := PricingCutoverCounts{Candidates: len(candidates)}
 	blockers := make([]PricingCutoverCandidate, 0)
@@ -649,6 +705,8 @@ func GeneratePricingCutoverManifest(opts PricingCutoverInventoryOptions) (*Prici
 			counts.LegacyOption++
 		case CutoverSourceModelsPricingConfig:
 			counts.ModelsPricingConfig++
+		case CutoverSourceChannelImport:
+			counts.ChannelImport++
 		case CutoverSourceUnfinishedTask:
 			counts.UnfinishedTasks++
 		case CutoverSourceUnclassified:
@@ -656,6 +714,11 @@ func GeneratePricingCutoverManifest(opts PricingCutoverInventoryOptions) (*Prici
 		}
 	}
 	counts.Routable = len(abilitySet)
+	for _, authority := range authorities {
+		if authority.RequiresExplicitSourceWinner {
+			counts.SourceConflicts++
+		}
+	}
 	counts.RoutableClassified = len(classifiedRoutable)
 	counts.ExactUnpriced = len(exactUnpricedSeen)
 	// Unclassified = ability set minus classified names (candidate rows may still list blockers).
@@ -688,6 +751,7 @@ func GeneratePricingCutoverManifest(opts PricingCutoverInventoryOptions) (*Prici
 		UsageUnknown:          usageUnknown,
 		BlocksDestructive:     blocksDestructive,
 		Candidates:            candidates,
+		Authorities:           authorities,
 		Blockers:              blockers,
 	}
 	hash, err := hashPricingCutoverManifest(manifest)
@@ -795,6 +859,229 @@ func lookupLegacyComplete(name string) (model.ModelPricingConfig, bool) {
 		return model.ModelPricingConfig{}, false
 	}
 	return complete, true
+}
+
+func inventoryChannelImportCandidates(
+	revision int64,
+	policyHash string,
+	abilitySet map[string]struct{},
+	usageUnknown bool,
+	usageByModel map[string]int64,
+) ([]PricingCutoverCandidate, error) {
+	if model.DB == nil || !model.DB.Migrator().HasTable(&model.ChannelPricingImportCandidate{}) {
+		return nil, nil
+	}
+	var stored []model.ChannelPricingImportCandidate
+	if err := model.DB.Where("expires_at = 0 OR expires_at > ?", common.GetTimestamp()).Order("candidate_id ASC, id ASC").Find(&stored).Error; err != nil {
+		return nil, err
+	}
+	out := make([]PricingCutoverCandidate, 0)
+	for _, row := range stored {
+		entries, err := decodePricingCutoverChannelImportPayload(row.PayloadJSON)
+		if err != nil || len(entries) == 0 {
+			out = append(out, PricingCutoverCandidate{
+				Source: CutoverSourceChannelImport, SourceRecordID: row.CandidateID,
+				ModelName: "channel-import:" + row.CandidateID, CanonicalTarget: "channel-import:" + row.CandidateID,
+				ExpectedOldRevision: revision, TargetPricingRevision: revision,
+				ProposedAction: CutoverActionBlock, Reason: "invalid_channel_import_payload",
+				PolicyHash: policyHash, Conflict: true, Blocker: true,
+			})
+			continue
+		}
+		for _, entry := range entries {
+			name := strings.TrimSpace(entry.ModelName)
+			canonical, resolveErr := model.ResolveCanonicalModelID(name)
+			complete, normalizeErr := model.NormalizeCompleteModelPricingConfig(entry.PricingConfig)
+			c := PricingCutoverCandidate{
+				Source: CutoverSourceChannelImport, SourceRecordID: row.CandidateID,
+				ModelName: name, CanonicalTarget: canonical,
+				ExpectedOldRevision: revision, ExpectedOldCount: 1, TargetPricingRevision: revision,
+				Routable:       abilitySetContains(abilitySet, name) || abilitySetContains(abilitySet, canonical),
+				ProposedAction: CutoverActionMaterializeLocal,
+				Reason:         fmt.Sprintf("channel_import_candidate=%s channel_id=%d candidate_hash=%s", row.CandidateID, row.ChannelID, row.CandidateHash),
+				PolicyHash:     policyHash,
+			}
+			if name == "" || resolveErr != nil || normalizeErr != nil {
+				c.Blocker, c.Conflict, c.ProposedAction = true, true, CutoverActionBlock
+				c.Reason = "invalid_channel_import_complete_config"
+			} else {
+				hash, hashErr := model.ModelPricingConfigHash(complete)
+				if hashErr != nil {
+					return nil, hashErr
+				}
+				c.CompleteConfig, c.ConfigHash, c.HasExactPrice = &complete, hash, true
+			}
+			if usageUnknown {
+				c.UsageUnknown, c.BlocksDestructive = true, true
+			} else if n, ok := usageByModel[name]; ok {
+				c.UsageCount = &n
+			}
+			out = append(out, c)
+		}
+	}
+	return out, nil
+}
+
+func decodePricingCutoverChannelImportPayload(raw string) ([]PricingCutoverChannelImportModel, error) {
+	var envelope PricingCutoverChannelImportPayload
+	if err := common.Unmarshal([]byte(raw), &envelope); err == nil && len(envelope.Models) > 0 {
+		if envelope.SchemaVersion != 1 {
+			return nil, fmt.Errorf("unsupported channel import payload schema")
+		}
+		return envelope.Models, nil
+	}
+	// Compatibility for server-side candidates created before the envelope was
+	// versioned. The apply request remains schema-v2 and never supplies this body.
+	var entries []PricingCutoverChannelImportModel
+	if err := common.Unmarshal([]byte(raw), &entries); err == nil && len(entries) > 0 {
+		return entries, nil
+	}
+	var single PricingCutoverChannelImportModel
+	if err := common.Unmarshal([]byte(raw), &single); err == nil && strings.TrimSpace(single.ModelName) != "" {
+		return []PricingCutoverChannelImportModel{single}, nil
+	}
+	return nil, fmt.Errorf("invalid channel import payload")
+}
+
+func buildPricingCutoverCanonicalAuthorities(candidates []PricingCutoverCandidate) ([]PricingCutoverCanonicalAuthority, error) {
+	groups := make(map[string][]PricingCutoverAuthorityProvenance)
+	for _, candidate := range candidates {
+		if candidate.CompleteConfig == nil || !isPricingCutoverAuthoritySource(candidate.Source) {
+			continue
+		}
+		id, err := PricingCutoverCandidateID(candidate)
+		if err != nil {
+			return nil, err
+		}
+		groups[candidate.CanonicalTarget] = append(groups[candidate.CanonicalTarget], PricingCutoverAuthorityProvenance{
+			CandidateID: id, Source: candidate.Source, ModelName: candidate.ModelName,
+			ConfigHash: candidate.ConfigHash, SourceRecordID: candidate.SourceRecordID,
+		})
+	}
+	canonicals := make([]string, 0, len(groups))
+	for canonical := range groups {
+		canonicals = append(canonicals, canonical)
+	}
+	sort.Strings(canonicals)
+	out := make([]PricingCutoverCanonicalAuthority, 0, len(canonicals))
+	for _, canonical := range canonicals {
+		provenance := groups[canonical]
+		sort.Slice(provenance, func(i, j int) bool {
+			a, b := provenance[i], provenance[j]
+			if pricingCutoverAuthorityPriority(a.Source) != pricingCutoverAuthorityPriority(b.Source) {
+				return pricingCutoverAuthorityPriority(a.Source) < pricingCutoverAuthorityPriority(b.Source)
+			}
+			if a.Source != b.Source {
+				return a.Source < b.Source
+			}
+			if a.ModelName != b.ModelName {
+				return a.ModelName < b.ModelName
+			}
+			if a.ConfigHash != b.ConfigHash {
+				return a.ConfigHash < b.ConfigHash
+			}
+			return a.CandidateID < b.CandidateID
+		})
+		authority := PricingCutoverCanonicalAuthority{CanonicalTarget: canonical, Provenance: provenance}
+		materializable := make([]PricingCutoverAuthorityProvenance, 0, len(provenance))
+		locals := make([]PricingCutoverAuthorityProvenance, 0)
+		for _, item := range provenance {
+			if isPricingCutoverOfficialSource(item.Source) {
+				continue
+			}
+			materializable = append(materializable, item)
+			if item.Source == CutoverSourceLocalOverride || item.Source == CutoverSourceAliasConflict {
+				locals = append(locals, item)
+			}
+		}
+		pool := materializable
+		if len(locals) > 0 {
+			// Existing complete local authority always beats every projection or
+			// import source. Canonical local beats historical alias-local rows.
+			pool = locals
+			for _, item := range locals {
+				if item.ModelName == canonical {
+					pool = []PricingCutoverAuthorityProvenance{item}
+					break
+				}
+			}
+		}
+		if len(pool) == 0 {
+			pool = provenance // official-only family: keep official, never materialize.
+		}
+		configSet := make(map[string]struct{})
+		for _, item := range pool {
+			configSet[item.ConfigHash] = struct{}{}
+		}
+		if len(configSet) > 1 && len(locals) == 0 {
+			authority.Conflict = true
+			authority.RequiresExplicitSourceWinner = true
+		} else if len(configSet) > 1 {
+			// Unequal alias-local rows remain governed by the existing explicit
+			// alias winner resolution.
+			authority.Conflict = true
+		} else {
+			winner := pool[0]
+			authority.WinnerCandidateID = winner.CandidateID
+			authority.WinnerSource = winner.Source
+			authority.WinnerConfigHash = winner.ConfigHash
+		}
+		payload, err := common.Marshal(struct {
+			CanonicalTarget              string                              `json:"canonical_target"`
+			WinnerCandidateID            string                              `json:"winner_candidate_id,omitempty"`
+			WinnerSource                 string                              `json:"winner_source,omitempty"`
+			WinnerConfigHash             string                              `json:"winner_config_hash,omitempty"`
+			Provenance                   []PricingCutoverAuthorityProvenance `json:"provenance"`
+			RequiresExplicitSourceWinner bool                                `json:"requires_explicit_source_winner"`
+			Conflict                     bool                                `json:"conflict"`
+		}{authority.CanonicalTarget, authority.WinnerCandidateID, authority.WinnerSource, authority.WinnerConfigHash,
+			authority.Provenance, authority.RequiresExplicitSourceWinner, authority.Conflict})
+		if err != nil {
+			return nil, err
+		}
+		sum := sha256.Sum256(payload)
+		authority.AuthorityHash = fmt.Sprintf("%x", sum)
+		out = append(out, authority)
+	}
+	return out, nil
+}
+
+func isPricingCutoverAuthoritySource(source string) bool {
+	switch source {
+	case CutoverSourceLocalOverride, CutoverSourceAliasConflict, CutoverSourceTaskPricePatch,
+		CutoverSourceChannelImport, CutoverSourceModelsPricingConfig, CutoverSourceLegacyOption,
+		CutoverSourceTaskPerCall, CutoverSourceFallbackOnly, CutoverSourceOfficialFresh, CutoverSourceOfficialStale:
+		return true
+	default:
+		return false
+	}
+}
+
+func isPricingCutoverOfficialSource(source string) bool {
+	return source == CutoverSourceOfficialFresh || source == CutoverSourceOfficialStale
+}
+
+func pricingCutoverAuthorityPriority(source string) int {
+	switch source {
+	case CutoverSourceLocalOverride, CutoverSourceAliasConflict:
+		return 0
+	case CutoverSourceTaskPricePatch:
+		return 10
+	case CutoverSourceChannelImport:
+		return 11
+	case CutoverSourceModelsPricingConfig:
+		return 20
+	case CutoverSourceLegacyOption:
+		return 30
+	case CutoverSourceTaskPerCall:
+		return 31
+	case CutoverSourceFallbackOnly:
+		return 40
+	case CutoverSourceOfficialFresh, CutoverSourceOfficialStale:
+		return 90
+	default:
+		return 100
+	}
 }
 
 func inventoryLegacyOptionCandidates(
@@ -1110,88 +1397,85 @@ func abilitySetContains(set map[string]struct{}, name string) bool {
 
 func float64Ptr(v float64) *float64 { return &v }
 
-// fingerprintPrimaryDB builds a credential-free content identity for the source DB.
-// It binds dialect + relevant table names/counts + sorted row content hashes + revision.
+// fingerprintPrimaryDB builds a canonical, credential-free content identity for
+// every primary row that can influence cutover authority or routability. Each
+// section is sorted before common.Marshal; read/marshal errors fail closed.
 func fingerprintPrimaryDB(db *gorm.DB, revision int64) (string, error) {
 	if db == nil {
-		return "nil", nil
+		return "", fmt.Errorf("primary database is not initialized")
 	}
-	parts := []string{
-		"dialect=" + string(common.MainDatabaseType()),
-		fmt.Sprintf("pricing_revision=%d", revision),
+	type section struct {
+		Name        string `json:"name"`
+		Count       int64  `json:"count"`
+		ContentHash string `json:"content_hash"`
 	}
 	type tableSpec struct {
-		name  string
-		model any
-		hash  func() (string, error)
+		name string
+		row  any
+		hash func() (string, error)
 	}
 	specs := []tableSpec{
-		{name: "model_pricing_overrides", model: &model.ModelPricingOverride{}, hash: func() (string, error) { return hashOverrideRows(db) }},
-		{name: "official_model_prices", model: &model.OfficialModelPrice{}, hash: func() (string, error) { return hashOfficialRows(db) }},
-		{name: "abilities", model: &model.Ability{}, hash: func() (string, error) { return hashAbilityRows(db) }},
-		{name: "models", model: &model.Model{}, hash: func() (string, error) { return hashModelRows(db) }},
-		{name: "billing_modifier_policies", model: &model.BillingModifierPolicy{}, hash: func() (string, error) { return hashPolicyRows(db) }},
-		{name: "catalog_model_aliases", model: &model.CatalogModelAlias{}, hash: func() (string, error) { return hashAliasRows(db) }},
-		{name: "options", model: &model.Option{}, hash: func() (string, error) { return hashPricingOptionRows(db) }},
-		{name: "tasks", model: &model.Task{}, hash: func() (string, error) { return hashUnfinishedTaskRows(db) }},
+		{"model_pricing_overrides", &model.ModelPricingOverride{}, func() (string, error) { return hashOverrideRows(db) }},
+		{"official_pricing_snapshots", &model.OfficialPricingSnapshot{}, func() (string, error) { return hashOfficialSnapshotRows(db) }},
+		{"official_model_prices", &model.OfficialModelPrice{}, func() (string, error) { return hashOfficialRows(db) }},
+		{"abilities", &model.Ability{}, func() (string, error) { return hashAbilityRows(db) }},
+		{"models", &model.Model{}, func() (string, error) { return hashModelRows(db) }},
+		{"billing_modifier_policies", &model.BillingModifierPolicy{}, func() (string, error) { return hashPolicyRows(db) }},
+		{"catalog_model_aliases", &model.CatalogModelAlias{}, func() (string, error) { return hashAliasRows(db) }},
+		{"options", &model.Option{}, func() (string, error) { return hashPricingOptionRows(db) }},
+		{"tasks", &model.Task{}, func() (string, error) { return hashUnfinishedTaskRows(db) }},
+		{"channel_pricing_import_candidates", &model.ChannelPricingImportCandidate{}, func() (string, error) { return hashChannelImportRows(db) }},
 	}
+	sections := make([]section, 0, len(specs))
 	for _, spec := range specs {
-		if !db.Migrator().HasTable(spec.model) {
-			parts = append(parts, spec.name+"=missing")
+		if !db.Migrator().HasTable(spec.row) {
+			sections = append(sections, section{Name: spec.name, Count: -1, ContentHash: "missing"})
 			continue
 		}
 		var count int64
-		if err := db.Model(spec.model).Count(&count).Error; err != nil {
-			return "", err
+		if err := db.Model(spec.row).Count(&count).Error; err != nil {
+			return "", fmt.Errorf("fingerprint %s count: %w", spec.name, err)
 		}
 		contentHash, err := spec.hash()
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("fingerprint %s content: %w", spec.name, err)
 		}
-		parts = append(parts, fmt.Sprintf("%s count=%d hash=%s", spec.name, count, contentHash))
+		sections = append(sections, section{Name: spec.name, Count: count, ContentHash: contentHash})
 	}
-	sum := sha256.Sum256([]byte(strings.Join(parts, "\n")))
-	return fmt.Sprintf("%x", sum), nil
+	return hashPricingCutoverContent(struct {
+		Dialect         string    `json:"dialect"`
+		PricingRevision int64     `json:"pricing_revision"`
+		Sections        []section `json:"sections"`
+	}{string(common.MainDatabaseType()), revision, sections})
 }
 
 func fingerprintLogDB(db *gorm.DB, opts PricingCutoverInventoryOptions) (string, error) {
 	if opts.SkipLogDB || opts.FailLogDB {
 		return "logdb=usage_unknown", nil
 	}
-	if db == nil {
-		return "logdb=nil", nil
+	if db == nil || !db.Migrator().HasTable(&model.Log{}) {
+		return "", fmt.Errorf("LOG_DB schema is unavailable")
 	}
-	parts := []string{"dialect=" + string(common.LogDatabaseType())}
-	if !db.Migrator().HasTable(&model.Log{}) {
-		parts = append(parts, "logs=missing")
-	} else {
-		var count int64
-		if err := db.Model(&model.Log{}).Count(&count).Error; err != nil {
-			// Fail closed: fingerprint still forms but marks unknown.
-			parts = append(parts, "logs=error")
-		} else {
-			type row struct {
-				ModelName string
-				Cnt       int64
-			}
-			var rows []row
-			if err := db.Table("logs").
-				Select("model_name as model_name, count(*) as cnt").
-				Group("model_name").
-				Order("model_name ASC").
-				Scan(&rows).Error; err != nil {
-				parts = append(parts, fmt.Sprintf("logs count=%d hash=error", count))
-			} else {
-				lines := make([]string, 0, len(rows))
-				for _, r := range rows {
-					lines = append(lines, fmt.Sprintf("%s=%d", strings.TrimSpace(r.ModelName), r.Cnt))
-				}
-				sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
-				parts = append(parts, fmt.Sprintf("logs count=%d hash=%x", count, sum))
-			}
-		}
+	type row struct {
+		ModelName string `json:"model_name"`
+		Count     int64  `json:"count"`
 	}
-	sum := sha256.Sum256([]byte(strings.Join(parts, "\n")))
+	var rows []row
+	if err := db.Table("logs").Select("model_name as model_name, count(*) as count").Group("model_name").Order("model_name ASC").Scan(&rows).Error; err != nil {
+		return "", err
+	}
+	return hashPricingCutoverContent(struct {
+		Dialect string `json:"dialect"`
+		Rows    []row  `json:"rows"`
+	}{string(common.LogDatabaseType()), rows})
+}
+
+func hashPricingCutoverContent(value any) (string, error) {
+	payload, err := common.Marshal(value)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(payload)
 	return fmt.Sprintf("%x", sum), nil
 }
 
@@ -1200,123 +1484,225 @@ func hashOverrideRows(db *gorm.DB) (string, error) {
 	if err := db.Order("model_name ASC, id ASC").Find(&rows).Error; err != nil {
 		return "", err
 	}
-	lines := make([]string, 0, len(rows))
-	for _, r := range rows {
-		lines = append(lines, fmt.Sprintf("%s|%s|%s|%d", r.ModelName, r.ConfigHash, r.Origin, r.Version))
+	type content struct {
+		ModelName            string `json:"model_name"`
+		PricingConfig        string `json:"pricing_config"`
+		ConfigHash           string `json:"config_hash"`
+		Origin               string `json:"origin"`
+		Actor                string `json:"actor"`
+		ChannelID            *int   `json:"channel_id"`
+		CandidateHash        string `json:"candidate_hash"`
+		Version              int64  `json:"version"`
+		ReviewedOfficialHash string `json:"reviewed_official_hash"`
+		ReviewedOfficialAt   int64  `json:"reviewed_official_at"`
 	}
-	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
-	return fmt.Sprintf("%x", sum), nil
+	out := make([]content, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, content{r.ModelName, r.PricingConfig, r.ConfigHash, r.Origin, r.Actor, r.ChannelID, r.CandidateHash, r.Version, r.ReviewedOfficialHash, r.ReviewedOfficialAt})
+	}
+	return hashPricingCutoverContent(out)
+}
+
+func hashOfficialSnapshotRows(db *gorm.DB) (string, error) {
+	var rows []model.OfficialPricingSnapshot
+	if err := db.Order("snapshot_id ASC, id ASC").Find(&rows).Error; err != nil {
+		return "", err
+	}
+	type content struct {
+		SnapshotID     string `json:"snapshot_id"`
+		Status         string `json:"status"`
+		Sources        string `json:"sources"`
+		SourceManifest string `json:"source_manifest"`
+		CandidateHash  string `json:"candidate_hash"`
+		ContentHash    string `json:"content_hash"`
+		Lifecycle      string `json:"lifecycle"`
+		RunID          string `json:"run_id"`
+		EntriesCount   int    `json:"entries_count"`
+	}
+	out := make([]content, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, content{r.SnapshotID, r.Status, r.Sources, r.SourceManifest, r.CandidateHash, r.ContentHash, r.Lifecycle, r.RunID, r.EntriesCount})
+	}
+	return hashPricingCutoverContent(out)
 }
 
 func hashOfficialRows(db *gorm.DB) (string, error) {
 	var rows []model.OfficialModelPrice
-	if err := db.Where("active = ?", true).Order("model_name ASC, id ASC").Find(&rows).Error; err != nil {
+	if err := db.Where("active = ?", true).Order("snapshot_id ASC, model_name ASC, provider ASC, id ASC").Find(&rows).Error; err != nil {
 		return "", err
 	}
-	lines := make([]string, 0, len(rows))
-	for _, r := range rows {
-		lines = append(lines, fmt.Sprintf("%s|%s|%v|%v|%s|%t", r.ModelName, r.Provider, r.ModelRatio, r.CompletionRatio, r.Lifecycle, r.Stale))
+	type content struct {
+		SnapshotID                string   `json:"snapshot_id"`
+		Provider                  string   `json:"provider"`
+		ModelName                 string   `json:"model_name"`
+		SourceURL                 string   `json:"source_url"`
+		InputUSDPerMTokens        float64  `json:"input_usd_per_m_tokens"`
+		OutputUSDPerMTokens       float64  `json:"output_usd_per_m_tokens"`
+		CacheReadUSDPerMTokens    *float64 `json:"cache_read_usd_per_m_tokens"`
+		CacheWriteUSDPerMTokens   *float64 `json:"cache_write_usd_per_m_tokens"`
+		CacheWrite5mUSDPerMTokens *float64 `json:"cache_write_5m_usd_per_m_tokens"`
+		CacheWrite1hUSDPerMTokens *float64 `json:"cache_write_1h_usd_per_m_tokens"`
+		ModelRatio                float64  `json:"model_ratio"`
+		CompletionRatio           float64  `json:"completion_ratio"`
+		CacheRatio                *float64 `json:"cache_ratio"`
+		CreateCacheRatio          *float64 `json:"create_cache_ratio"`
+		CreateCache5mRatio        *float64 `json:"create_cache_5m_ratio"`
+		CreateCache1hRatio        *float64 `json:"create_cache_1h_ratio"`
+		ContentHash               string   `json:"content_hash"`
+		Lifecycle                 string   `json:"lifecycle"`
+		Active                    bool     `json:"active"`
+		Stale                     bool     `json:"stale"`
+		LastConfirmedAt           int64    `json:"last_confirmed_at"`
 	}
-	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
-	return fmt.Sprintf("%x", sum), nil
+	out := make([]content, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, content{r.SnapshotID, r.Provider, r.ModelName, r.SourceURL, r.InputUSDPerMTokens, r.OutputUSDPerMTokens,
+			r.CacheReadUSDPerMTokens, r.CacheWriteUSDPerMTokens, r.CacheWrite5mUSDPerMTokens, r.CacheWrite1hUSDPerMTokens,
+			r.ModelRatio, r.CompletionRatio, r.CacheRatio, r.CreateCacheRatio, r.CreateCache5mRatio, r.CreateCache1hRatio,
+			r.ContentHash, r.Lifecycle, r.Active, r.Stale, r.LastConfirmedAt})
+	}
+	return hashPricingCutoverContent(out)
 }
 
 func hashAbilityRows(db *gorm.DB) (string, error) {
-	var rows []model.Ability
-	if err := db.Where("enabled = ?", true).Order("model ASC, `group` ASC, channel_id ASC").Find(&rows).Error; err != nil {
-		// SQLite may not like backticks the same way; retry without.
-		if err2 := db.Where("enabled = ?", true).Order("model ASC, channel_id ASC").Find(&rows).Error; err2 != nil {
-			return "", err2
-		}
+	type content struct {
+		Group         string  `json:"group"`
+		Model         string  `json:"model"`
+		ChannelID     int     `json:"channel_id"`
+		Enabled       bool    `json:"enabled"`
+		Priority      *int64  `json:"priority"`
+		Weight        uint    `json:"weight"`
+		Tag           *string `json:"tag"`
+		ChannelStatus int     `json:"channel_status"`
+		Routable      bool    `json:"routable"`
 	}
-	lines := make([]string, 0, len(rows))
-	for _, r := range rows {
-		lines = append(lines, fmt.Sprintf("%s|%s|%d", r.Model, r.Group, r.ChannelId))
+	var rows []content
+	if err := db.Table("abilities").Select("abilities.`group` as `group`, abilities.model, abilities.channel_id, abilities.enabled, abilities.priority, abilities.weight, abilities.tag, channels.status as channel_status").
+		Joins("LEFT JOIN channels ON channels.id = abilities.channel_id").Order("abilities.model ASC, abilities.`group` ASC, abilities.channel_id ASC").Scan(&rows).Error; err != nil {
+		return "", err
 	}
-	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
-	return fmt.Sprintf("%x", sum), nil
+	for i := range rows {
+		rows[i].Routable = rows[i].Enabled && rows[i].ChannelStatus == common.ChannelStatusEnabled
+	}
+	return hashPricingCutoverContent(rows)
 }
 
 func hashModelRows(db *gorm.DB) (string, error) {
 	var rows []model.Model
-	if err := db.Select("model_name, pricing_config, status").Order("model_name ASC").Find(&rows).Error; err != nil {
+	if err := db.Order("model_name ASC, id ASC").Find(&rows).Error; err != nil {
 		return "", err
 	}
-	lines := make([]string, 0, len(rows))
-	for _, r := range rows {
-		lines = append(lines, fmt.Sprintf("%s|%s|%d", r.ModelName, strings.TrimSpace(r.PricingConfig), r.Status))
+	type content struct {
+		ModelName     string `json:"model_name"`
+		PricingConfig string `json:"pricing_config"`
+		Status        int    `json:"status"`
+		SyncOfficial  int    `json:"sync_official"`
+		VendorID      int    `json:"vendor_id"`
+		Endpoints     string `json:"endpoints"`
+		Tags          string `json:"tags"`
+		NameRule      int    `json:"name_rule"`
 	}
-	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
-	return fmt.Sprintf("%x", sum), nil
+	out := make([]content, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, content{r.ModelName, r.PricingConfig, r.Status, r.SyncOfficial, r.VendorID, r.Endpoints, r.Tags, r.NameRule})
+	}
+	return hashPricingCutoverContent(out)
 }
 
 func hashPolicyRows(db *gorm.DB) (string, error) {
 	var rows []model.BillingModifierPolicy
-	if err := db.Order("policy_key ASC").Find(&rows).Error; err != nil {
+	if err := db.Order("policy_key ASC, id ASC").Find(&rows).Error; err != nil {
 		return "", err
 	}
-	lines := make([]string, 0, len(rows))
-	for _, r := range rows {
-		lines = append(lines, fmt.Sprintf("%s|%s|%d", r.PolicyKey, r.PolicyHash, r.Version))
+	type content struct {
+		PolicyKey     string `json:"policy_key"`
+		SchemaVersion int    `json:"schema_version"`
+		PolicyJSON    string `json:"policy_json"`
+		PolicyHash    string `json:"policy_hash"`
+		Version       int64  `json:"version"`
 	}
-	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
-	return fmt.Sprintf("%x", sum), nil
+	out := make([]content, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, content{r.PolicyKey, r.SchemaVersion, r.PolicyJSON, r.PolicyHash, r.Version})
+	}
+	return hashPricingCutoverContent(out)
 }
 
 func hashAliasRows(db *gorm.DB) (string, error) {
 	var rows []model.CatalogModelAlias
-	if err := db.Order("snapshot_id ASC, normalized_expression ASC, id ASC").Find(&rows).Error; err != nil {
+	if err := db.Order("snapshot_id ASC, normalized_expression ASC, match_kind ASC, precedence DESC, id ASC").Find(&rows).Error; err != nil {
 		return "", err
 	}
-	lines := make([]string, 0, len(rows))
-	for _, r := range rows {
-		lines = append(lines, fmt.Sprintf("%s|%s|%s|%s", r.SnapshotID, r.NormalizedExpression, r.MatchKind, r.CanonicalModelID))
+	type content struct {
+		Generation string `json:"generation"`
+		Alias      string `json:"alias"`
+		MatchKind  string `json:"match_kind"`
+		Canonical  string `json:"canonical"`
+		Provider   string `json:"provider"`
+		Source     string `json:"source"`
+		Evidence   string `json:"evidence"`
+		Precedence int    `json:"precedence"`
+		Lifecycle  string `json:"lifecycle"`
 	}
-	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
-	return fmt.Sprintf("%x", sum), nil
+	out := make([]content, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, content{r.SnapshotID, r.NormalizedExpression, r.MatchKind, r.CanonicalModelID, r.Provider, r.Source, r.Evidence, r.Precedence, r.Lifecycle})
+	}
+	return hashPricingCutoverContent(out)
 }
 
 func hashPricingOptionRows(db *gorm.DB) (string, error) {
-	// Same allowlist as LoadOptionAuthorityReadOnly / legacy pricing loaders.
-	// Fingerprint hashes raw option rows for all relevant keys without requiring
-	// them to be applied into process globals.
 	keys := append([]string(nil), ratio_setting.CutoverPricingOptionKeys...)
+	sort.Strings(keys)
 	var rows []model.Option
-	if err := db.Where("key IN ?", keys).Order("`key` ASC").Find(&rows).Error; err != nil {
-		if err2 := db.Where("key IN ?", keys).Find(&rows).Error; err2 != nil {
-			return "", err2
-		}
-		sort.Slice(rows, func(i, j int) bool { return rows[i].Key < rows[j].Key })
+	if err := db.Where("key IN ?", keys).Find(&rows).Error; err != nil {
+		return "", err
 	}
-	lines := make([]string, 0, len(rows))
-	for _, r := range rows {
-		// Hash option values without embedding credentials (these are pricing maps only).
-		sum := sha256.Sum256([]byte(r.Value))
-		lines = append(lines, fmt.Sprintf("%s=%x", r.Key, sum))
-	}
-	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
-	return fmt.Sprintf("%x", sum), nil
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Key < rows[j].Key })
+	// Value is the exact allowlisted raw content. It is only fed into the outer
+	// SHA-256 and is never emitted by the fingerprint API.
+	return hashPricingCutoverContent(rows)
 }
 
 func hashUnfinishedTaskRows(db *gorm.DB) (string, error) {
 	var rows []model.Task
-	if err := db.Where("status NOT IN ?", []string{
-		string(model.TaskStatusSuccess),
-		string(model.TaskStatusFailure),
-		string(model.TaskStatusUnknown),
-	}).Order("id ASC").Find(&rows).Error; err != nil {
+	if err := db.Where("status NOT IN ?", []string{string(model.TaskStatusSuccess), string(model.TaskStatusFailure), string(model.TaskStatusUnknown)}).Order("id ASC").Find(&rows).Error; err != nil {
 		return "", err
 	}
-	lines := make([]string, 0, len(rows))
-	for _, r := range rows {
-		modelName := strings.TrimSpace(r.Properties.OriginModelName)
-		if modelName == "" {
-			modelName = strings.TrimSpace(r.Properties.UpstreamModelName)
-		}
-		lines = append(lines, fmt.Sprintf("%d|%s|%s|%s", r.ID, r.Status, r.Platform, modelName))
+	type content struct {
+		ID          int64                 `json:"id"`
+		TaskID      string                `json:"task_id"`
+		Platform    constant.TaskPlatform `json:"platform"`
+		Status      model.TaskStatus      `json:"status"`
+		Properties  model.Properties      `json:"properties"`
+		PrivateData model.TaskPrivateData `json:"private_data"`
 	}
-	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
-	return fmt.Sprintf("%x", sum), nil
+	out := make([]content, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, content{r.ID, r.TaskID, r.Platform, r.Status, r.Properties, r.PrivateData})
+	}
+	return hashPricingCutoverContent(out)
+}
+
+func hashChannelImportRows(db *gorm.DB) (string, error) {
+	var rows []model.ChannelPricingImportCandidate
+	if err := db.Order("candidate_id ASC, id ASC").Find(&rows).Error; err != nil {
+		return "", err
+	}
+	type content struct {
+		CandidateID           string `json:"candidate_id"`
+		ChannelID             int    `json:"channel_id"`
+		CandidateHash         string `json:"candidate_hash"`
+		PayloadJSON           string `json:"payload_json"`
+		ObservedAuthorityJSON string `json:"observed_authority_json"`
+		FetchedAt             int64  `json:"fetched_at"`
+		ExpiresAt             int64  `json:"expires_at"`
+	}
+	out := make([]content, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, content{r.CandidateID, r.ChannelID, r.CandidateHash, r.PayloadJSON, r.ObservedAuthorityJSON, r.FetchedAt, r.ExpiresAt})
+	}
+	return hashPricingCutoverContent(out)
 }
 
 func hashPricingCutoverManifest(manifest *PricingCutoverManifest) (string, error) {
@@ -1332,12 +1718,7 @@ func hashPricingCutoverManifest(manifest *PricingCutoverManifest) (string, error
 }
 
 func marshalStableJSON(v any) ([]byte, error) {
-	// json.Marshal is deterministic for our sorted maps/slices when keys are fixed.
-	payload, err := json.Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	return payload, nil
+	return common.Marshal(v)
 }
 
 func writePricingCutoverCSV(path string, manifest *PricingCutoverManifest) error {

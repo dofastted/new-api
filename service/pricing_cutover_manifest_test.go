@@ -442,3 +442,88 @@ func computeSourceFingerprintForTest(t *testing.T) (string, error) {
 	}
 	return fmt.Sprintf("modelprice=%s|overrides=%d", opt.Value, overrideCount), nil
 }
+
+func pricingAuthorityTestCandidate(t *testing.T, source, name, canonical string, price float64) PricingCutoverCandidate {
+	t.Helper()
+	complete, err := model.NormalizeCompleteModelPricingConfig(model.ModelPricingConfig{
+		Mode: model.ModelPricingModePerRequest, Price: &price,
+	})
+	require.NoError(t, err)
+	hash, err := model.ModelPricingConfigHash(complete)
+	require.NoError(t, err)
+	return PricingCutoverCandidate{
+		Source: source, ModelName: name, CanonicalTarget: canonical,
+		CompleteConfig: &complete, ConfigHash: hash, HasExactPrice: true,
+		Reason: "authority overlap fixture", ProposedAction: CutoverActionMaterializeLocal,
+	}
+}
+
+func TestPricingCutoverCanonicalAuthorityOverlap(t *testing.T) {
+	local := pricingAuthorityTestCandidate(t, CutoverSourceLocalOverride, "overlap-model", "overlap-model", 1)
+	projection := pricingAuthorityTestCandidate(t, CutoverSourceModelsPricingConfig, "overlap-model", "overlap-model", 2)
+	taskPatch := pricingAuthorityTestCandidate(t, CutoverSourceTaskPricePatch, "overlap-model", "overlap-model", 3)
+
+	t.Run("local beats different projection", func(t *testing.T) {
+		authorities, err := buildPricingCutoverCanonicalAuthorities([]PricingCutoverCandidate{projection, local})
+		require.NoError(t, err)
+		require.Len(t, authorities, 1)
+		winner := authorities[0]
+		assert.Equal(t, CutoverSourceLocalOverride, winner.WinnerSource)
+		assert.Equal(t, local.ConfigHash, winner.WinnerConfigHash)
+		assert.False(t, winner.RequiresExplicitSourceWinner)
+		assert.Len(t, winner.Provenance, 2)
+	})
+
+	t.Run("same config collapses with all provenance", func(t *testing.T) {
+		sameTask := taskPatch
+		sameTask.CompleteConfig, sameTask.ConfigHash = local.CompleteConfig, local.ConfigHash
+		sameProjection := projection
+		sameProjection.CompleteConfig, sameProjection.ConfigHash = local.CompleteConfig, local.ConfigHash
+		authorities, err := buildPricingCutoverCanonicalAuthorities([]PricingCutoverCandidate{sameTask, sameProjection, local})
+		require.NoError(t, err)
+		require.Len(t, authorities, 1)
+		assert.Equal(t, CutoverSourceLocalOverride, authorities[0].WinnerSource)
+		assert.False(t, authorities[0].Conflict)
+		assert.Len(t, authorities[0].Provenance, 3)
+	})
+
+	t.Run("task patch conflict requires explicit source winner", func(t *testing.T) {
+		authorities, err := buildPricingCutoverCanonicalAuthorities([]PricingCutoverCandidate{projection, taskPatch})
+		require.NoError(t, err)
+		require.Len(t, authorities, 1)
+		authority := authorities[0]
+		assert.True(t, authority.Conflict)
+		assert.True(t, authority.RequiresExplicitSourceWinner)
+		assert.Empty(t, authority.WinnerCandidateID)
+
+		candidatesByID := map[string]PricingCutoverCandidate{}
+		for _, candidate := range []PricingCutoverCandidate{projection, taskPatch} {
+			id, idErr := PricingCutoverCandidateID(candidate)
+			require.NoError(t, idErr)
+			candidatesByID[id] = candidate
+		}
+		req := &PricingCutoverApplyRequest{Manifest: &PricingCutoverManifest{Authorities: authorities}}
+		err = validatePricingCutoverSourceConflicts(req, candidatesByID)
+		require.ErrorIs(t, err, ErrPricingCutoverDryRunValidation)
+		taskID, idErr := PricingCutoverCandidateID(taskPatch)
+		require.NoError(t, idErr)
+		req.SourceConflictResolutions = []PricingCutoverSourceConflictResolution{{
+			CanonicalTarget: "overlap-model", WinnerCandidateID: taskID, Reason: "reviewed task patch",
+		}}
+		require.NoError(t, validatePricingCutoverSourceConflicts(req, candidatesByID))
+	})
+
+	t.Run("three source ordering and winner provenance hash are deterministic", func(t *testing.T) {
+		first, err := buildPricingCutoverCanonicalAuthorities([]PricingCutoverCandidate{taskPatch, local, projection})
+		require.NoError(t, err)
+		second, err := buildPricingCutoverCanonicalAuthorities([]PricingCutoverCandidate{projection, taskPatch, local})
+		require.NoError(t, err)
+		assert.Equal(t, first, second)
+		require.Len(t, first, 1)
+		assert.Equal(t, CutoverSourceLocalOverride, first[0].WinnerSource)
+		assert.Equal(t, local.ConfigHash, first[0].WinnerConfigHash)
+		assert.Regexp(t, `^[a-f0-9]{64}$`, first[0].AuthorityHash)
+		require.NotEmpty(t, first[0].WinnerCandidateID)
+		assert.Equal(t, first[0].WinnerCandidateID, first[0].Provenance[0].CandidateID)
+	})
+}

@@ -279,7 +279,8 @@ func writeValidApplyArtifacts(t *testing.T, dir string) (*service.PricingCutover
 		SchemaVersion:       service.PricingCutoverManifestSchemaV1,
 		SourceDBFingerprint: strings.Repeat("a", 64), LogDBFingerprint: strings.Repeat("b", 64),
 		PricingRevision: 1, ModifierPolicyHash: strings.Repeat("c", 64), ModifierPolicyVersion: 1,
-		Candidates: []service.PricingCutoverCandidate{}, Blockers: []service.PricingCutoverCandidate{},
+		Candidates: []service.PricingCutoverCandidate{}, Authorities: []service.PricingCutoverCanonicalAuthority{},
+		Blockers: []service.PricingCutoverCandidate{},
 	}
 	clone := *manifest
 	payload, err := json.Marshal(&clone)
