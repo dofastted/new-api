@@ -2,6 +2,9 @@
 // inventorizes local pricing cutover candidates and writes deterministic
 // JSON+CSV artifacts. It never applies migrations, never seeds foundation
 // or policy rows, and never schedules itself.
+//
+// Database access uses an explicit read-only opener that ignores NODE_TYPE /
+// IsMasterNode and never calls migrateDB/migrateLOGDB/Ensure*/AutoMigrate.
 package main
 
 import (
@@ -9,8 +12,10 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	_ "github.com/joho/godotenv/autoload"
 )
 
@@ -23,14 +28,26 @@ func main() {
 		os.Exit(2)
 	}
 
-	if err := model.InitDB(); err != nil {
-		fmt.Fprintf(os.Stderr, "init db failed: %v\n", err)
+	// Minimal env: SQLITE_PATH + TASK_PRICE_PATCH only. Never common.InitEnv
+	// (flag re-parse, log-dir creation, master-node migration side effects).
+	common.LoadMaintenanceReadOnlyEnv()
+
+	if err := model.InitDBReadOnly(); err != nil {
+		fmt.Fprintf(os.Stderr, "init db read-only failed: %v\n", err)
 		os.Exit(1)
 	}
-	if err := model.InitLogDB(); err != nil {
-		fmt.Fprintf(os.Stderr, "init log db failed: %v\n", err)
+	if err := model.InitLogDBReadOnly(); err != nil {
+		fmt.Fprintf(os.Stderr, "init log db read-only failed: %v\n", err)
 		os.Exit(1)
 	}
+
+	// Live ratio defaults, then overlay operator options from primary DB.
+	ratio_setting.InitRatioSettings()
+	if err := model.LoadOptionAuthorityReadOnly(); err != nil {
+		fmt.Fprintf(os.Stderr, "load option authority read-only failed: %v\n", err)
+		os.Exit(1)
+	}
+
 	// Read-only schema preflight. Never AutoMigrate / Ensure / seed from this CLI.
 	if err := model.RequireCatalogFoundationSchema(); err != nil {
 		fmt.Fprintf(os.Stderr, "schema preflight failed (zero writes performed): %v\n", err)
@@ -50,6 +67,8 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Claim read-only only after the zero-write open + authority path succeeded.
+	fmt.Printf("db_mode=read-only\n")
 	fmt.Printf("manifest_hash=%s\n", manifest.ManifestHash)
 	fmt.Printf("candidates=%d blockers=%d routable=%d classified=%d unclassified=%d exact_unpriced=%d\n",
 		manifest.Counts.Candidates, manifest.Counts.Blockers, manifest.Counts.Routable,

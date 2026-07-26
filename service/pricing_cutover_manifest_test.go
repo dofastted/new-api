@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/stretchr/testify/assert"
@@ -369,4 +370,75 @@ func TestRequireCatalogFoundationSchemaReadOnly(t *testing.T) {
 	// Happy path after foundation exists.
 	prepareCutoverManifestTest(t)
 	require.NoError(t, model.RequireCatalogFoundationSchema())
+}
+
+func TestGeneratePricingCutoverManifestLiveOptionAndTaskPricePatch(t *testing.T) {
+	prepareCutoverManifestTest(t)
+	seedReviewFixture26Routable10Unpriced(t)
+
+	customModel := "operator-live-cutover-price"
+	customPriceJSON := fmt.Sprintf(`{"%s":1.25}`, customModel)
+	require.NoError(t, model.DB.Where("key = ?", "ModelPrice").Delete(&model.Option{}).Error)
+	require.NoError(t, model.DB.Create(&model.Option{Key: "ModelPrice", Value: customPriceJSON}).Error)
+
+	oldPatches := append([]string(nil), constant.TaskPricePatches...)
+	t.Cleanup(func() {
+		constant.TaskPricePatches = oldPatches
+		ratio_setting.ResetFallbackPricingToDefaults()
+	})
+	constant.TaskPricePatches = common.ParseTaskPricePatches("sora-live-patch-model")
+
+	// Mimic CLI authority load: defaults then read-only option overlay.
+	ratio_setting.InitRatioSettings()
+	require.NoError(t, model.LoadOptionAuthorityReadOnly())
+
+	before := snapshotRelevantTableCounts(t)
+	beforeFP, err := computeSourceFingerprintForTest(t)
+	require.NoError(t, err)
+
+	m, err := GeneratePricingCutoverManifest(PricingCutoverInventoryOptions{SkipLogDB: true})
+	require.NoError(t, err)
+	require.NotNil(t, m)
+	assert.NotEmpty(t, m.ManifestHash)
+
+	after := snapshotRelevantTableCounts(t)
+	afterFP, err := computeSourceFingerprintForTest(t)
+	require.NoError(t, err)
+	assert.Equal(t, before, after, "live authority inventory must be zero-write")
+	assert.Equal(t, beforeFP, afterFP)
+
+	var sawLivePrice, sawPatch bool
+	for _, c := range m.Candidates {
+		if c.ModelName == customModel && c.Source == CutoverSourceTaskPerCall {
+			sawLivePrice = true
+			assert.True(t, c.HasExactPrice)
+			assert.NotEmpty(t, c.ConfigHash)
+			assert.NotNil(t, c.CompleteConfig)
+		}
+		if c.ModelName == "sora-live-patch-model" && c.Source == CutoverSourceTaskPricePatch {
+			sawPatch = true
+			// With no live price the candidate is still inventoried (possibly blocker).
+			assert.Contains(t, c.Reason, "TASK_PRICE_PATCH")
+			assert.NotEmpty(t, c.CanonicalTarget)
+			assert.NotEmpty(t, c.ModelName)
+		}
+	}
+	assert.True(t, sawLivePrice, "operator ModelPrice must appear as live map candidate")
+	assert.True(t, sawPatch, "TASK_PRICE_PATCH model must appear in inventory")
+}
+
+func computeSourceFingerprintForTest(t *testing.T) (string, error) {
+	t.Helper()
+	// Reuse generator fingerprint helper indirectly via a tiny second generate
+	// is heavy; instead hash option+override counts already covered. Keep a
+	// cheap content token from options ModelPrice value.
+	var opt model.Option
+	if err := model.DB.Where("key = ?", "ModelPrice").First(&opt).Error; err != nil {
+		return "", err
+	}
+	var overrideCount int64
+	if err := model.DB.Model(&model.ModelPricingOverride{}).Count(&overrideCount).Error; err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("modelprice=%s|overrides=%d", opt.Value, overrideCount), nil
 }
