@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/pricingruntime"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -37,6 +39,120 @@ func (p *pricingCutoverStaticEvidenceProvider) callCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.calls
+}
+
+type pricingCutoverSequenceEvidenceProvider struct {
+	mu       sync.Mutex
+	evidence []PricingCutoverLogEvidence
+	errors   []error
+	calls    int
+	txActive *atomic.Bool
+}
+
+func (p *pricingCutoverSequenceEvidenceProvider) SamplePricingCutoverLogEvidence(context.Context) (PricingCutoverLogEvidence, error) {
+	if p.txActive != nil && p.txActive.Load() {
+		panic("LOG evidence sampled inside primary transaction")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	index := p.calls
+	p.calls++
+	if index < len(p.errors) && p.errors[index] != nil {
+		return PricingCutoverLogEvidence{}, p.errors[index]
+	}
+	if index >= len(p.evidence) {
+		return PricingCutoverLogEvidence{}, errors.New("unexpected evidence sample")
+	}
+	return p.evidence[index], nil
+}
+
+func (p *pricingCutoverSequenceEvidenceProvider) callCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.calls
+}
+
+type pricingCutoverMockPublisher struct {
+	mu       sync.Mutex
+	calls    int
+	err      error
+	delegate bool
+	gens     []*pricingruntime.PricingGeneration
+}
+
+func (p *pricingCutoverMockPublisher) Publish(_ context.Context, gen *pricingruntime.PricingGeneration) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls++
+	p.gens = append(p.gens, gen)
+	if p.err != nil {
+		return p.err
+	}
+	if p.delegate {
+		return model.PublishOnlyShadowPricingGeneration(gen)
+	}
+	return nil
+}
+
+func (p *pricingCutoverMockPublisher) callCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.calls
+}
+
+func installPricingCutoverApplyTestHooks(t *testing.T) {
+	t.Helper()
+	oldPublisher := pricingCutoverPublisher
+	pricingCutoverPublisher = defaultPricingCutoverPublisher{}
+	pricingCutoverBeforePrimaryTxTestHook = nil
+	pricingCutoverTxFailureTestHook = nil
+	pricingCutoverRecoveryAfterBuildTestHook = nil
+	pricingCutoverPrimaryTxActiveTestHook = nil
+	pricingruntime.Global.ClearForTest()
+	t.Cleanup(func() {
+		pricingCutoverPublisher = oldPublisher
+		pricingCutoverBeforePrimaryTxTestHook = nil
+		pricingCutoverTxFailureTestHook = nil
+		pricingCutoverRecoveryAfterBuildTestHook = nil
+		pricingCutoverPrimaryTxActiveTestHook = nil
+		pricingruntime.Global.ClearForTest()
+	})
+}
+
+func preparePricingCutoverApplyPlan(t *testing.T) (*PricingCutoverApplyRequest, *PricingCutoverDryRunPlan, PricingCutoverLogEvidence) {
+	t.Helper()
+	setupPricingCutoverDryRunTestDB(t)
+	installPricingCutoverApplyTestHooks(t)
+	require.NoError(t, model.EnsurePricingCutoverApplySchema())
+	require.NoError(t, model.DB.Model(&model.PricingRuntimeState{}).
+		Where("id = ?", model.PricingRuntimeStateSingletonID).
+		Update("active_official_snapshot_id", "op_cutover_apply").Error)
+	require.NoError(t, model.DB.Create(&model.CatalogModelAlias{
+		SnapshotID: "op_cutover_apply", NormalizedExpression: "cutover-alias",
+		MatchKind: model.CatalogAliasMatchExact, CanonicalModelID: "cutover-canonical",
+		Source: model.CatalogAliasSourceOfficial,
+	}).Error)
+	ratio := 2.5
+	cfg := model.ModelPricingConfig{Mode: model.ModelPricingModePerToken, Ratio: &ratio}
+	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+		if err := model.UpsertModelPricingOverrideTx(tx, "cutover-canonical", cfg, model.ModelPricingOverrideOriginAdmin); err != nil {
+			return err
+		}
+		return model.UpsertModelPricingOverrideTx(tx, "cutover-alias", cfg, model.ModelPricingOverrideOriginAdmin)
+	}))
+	require.NoError(t, model.DB.Create(&model.Task{
+		TaskID: "cutover-task-1", Platform: "sora", Status: model.TaskStatusInProgress,
+		Properties: model.Properties{OriginModelName: "cutover-canonical"},
+		PrivateData: model.TaskPrivateData{BillingContext: &model.TaskBillingContext{
+			ModelRatio: 2.5, OriginModelName: "cutover-canonical",
+		}},
+	}).Error)
+	req, evidence := newPricingCutoverDryRunRequest(t)
+	planProvider := &pricingCutoverStaticEvidenceProvider{evidence: evidence}
+	plan, err := DryRunPricingCutover(context.Background(), req, planProvider)
+	require.NoError(t, err)
+	require.Equal(t, 1, planProvider.callCount())
+	return req, plan, evidence
 }
 
 type pricingCutoverSQLWriteSpy struct {
@@ -97,6 +213,7 @@ func setupPricingCutoverDryRunTestDB(t *testing.T) *gorm.DB {
 		&model.OfficialPricingSnapshot{},
 		&model.OfficialModelPrice{},
 		&model.Task{},
+		&model.SystemTaskLock{},
 		&model.Log{},
 	))
 	require.NoError(t, model.EnsureCatalogFoundation())
@@ -113,10 +230,12 @@ func newPricingCutoverDryRunRequest(t *testing.T) (*PricingCutoverApplyRequest, 
 	var logCount int64
 	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Count(&logCount).Error)
 	evidence := PricingCutoverLogEvidence{
-		Status:      PricingCutoverLogEvidenceKnown,
-		Fingerprint: manifest.LogDBFingerprint,
-		Count:       logCount,
-		Watermark:   "logs:max-id=0",
+		Status:                PricingCutoverLogEvidenceKnown,
+		Fingerprint:           manifest.LogDBFingerprint,
+		Count:                 logCount,
+		Watermark:             "logs:max-id=0",
+		QuiescenceMode:        "maintenance_read_only",
+		UsageIndexFingerprint: manifest.LogDBFingerprint,
 	}
 	req := &PricingCutoverApplyRequest{
 		SchemaVersion:                 PricingCutoverApplyRequestSchemaV1,
@@ -137,6 +256,7 @@ func newPricingCutoverDryRunRequest(t *testing.T) (*PricingCutoverApplyRequest, 
 		LogEvidenceExpectation: PricingCutoverLogEvidenceExpectation{
 			Status: evidence.Status, Fingerprint: evidence.Fingerprint,
 			Count: evidence.Count, Watermark: evidence.Watermark,
+			QuiescenceMode: evidence.QuiescenceMode, UsageIndexFingerprint: evidence.UsageIndexFingerprint,
 		},
 	}
 	rebuildPricingCutoverSelections(t, req)
@@ -596,4 +716,381 @@ func TestValidatePricingCutoverCompleteConfigExplicitZeroVersusMissing(t *testin
 	err = ValidatePricingCutoverApplyRequest(req)
 	require.ErrorIs(t, err, ErrPricingCutoverDryRunValidation)
 	assert.Contains(t, err.Error(), "complete config is invalid")
+}
+
+func TestApplyPricingCutoverAtomicExactAndIdempotent(t *testing.T) {
+	req, plan, evidence := preparePricingCutoverApplyPlan(t)
+	beforeRevision, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	beforeCounts := snapshotRelevantTableCounts(t)
+	var txActive atomic.Bool
+	pricingCutoverPrimaryTxActiveTestHook = txActive.Store
+	provider := &pricingCutoverSequenceEvidenceProvider{
+		evidence: []PricingCutoverLogEvidence{evidence, evidence}, txActive: &txActive,
+	}
+
+	result, err := ApplyPricingCutover(context.Background(), req, plan, provider)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.True(t, result.Published)
+	require.False(t, result.PublishPending)
+	require.Equal(t, model.AppliedPricingManifestStatusSucceeded, result.Applied.Status)
+	assert.Equal(t, 2, provider.callCount(), "Apply must sample initial and final evidence only outside tx")
+	assert.Equal(t, beforeRevision+1, result.Applied.CommittedPricingRevision)
+	assert.Equal(t, result.Applied.CommittedPricingRevision, pricingruntime.Global.LoadedRevision())
+
+	afterCounts := snapshotRelevantTableCounts(t)
+	for _, key := range []string{"official", "abilities", "aliases", "tasks", "options", "logs"} {
+		assert.Equal(t, beforeCounts[key], afterCounts[key], key)
+	}
+	var aliasLocalCount int64
+	require.NoError(t, model.DB.Model(&model.ModelPricingOverride{}).Where("model_name = ?", "cutover-alias").Count(&aliasLocalCount).Error)
+	assert.Zero(t, aliasLocalCount, "alias-specific current local row must be removed")
+	var canonical model.ModelPricingOverride
+	require.NoError(t, model.DB.Where("model_name = ?", "cutover-canonical").First(&canonical).Error)
+	assert.Equal(t, model.ModelPricingOverrideOriginCutover, canonical.Origin)
+
+	var task model.Task
+	require.NoError(t, model.DB.Where("task_id = ?", "cutover-task-1").First(&task).Error)
+	require.NotNil(t, task.PrivateData.BillingContext)
+	assert.Equal(t, result.Applied.CommittedPricingRevision, task.PrivateData.BillingContext.CapturedPricingRevision)
+	assert.Equal(t, "cutover-canonical", task.PrivateData.BillingContext.CanonicalModelID)
+	assert.NotEmpty(t, task.PrivateData.BillingContext.CapturedConfigHash)
+
+	var auditRevisions []int64
+	require.NoError(t, model.DB.Model(&model.ModelPricingRevision{}).
+		Where("reason = ?", model.ModelPricingRevisionReasonCutover).
+		Distinct("pricing_revision").Pluck("pricing_revision", &auditRevisions).Error)
+	require.NotEmpty(t, auditRevisions)
+	assert.Equal(t, []int64{result.Applied.CommittedPricingRevision}, auditRevisions)
+
+	idempotent, err := ApplyPricingCutover(context.Background(), req, plan, provider)
+	require.NoError(t, err)
+	require.NotNil(t, idempotent)
+	assert.Equal(t, result.Applied.ID, idempotent.Applied.ID)
+	assert.Equal(t, 2, provider.callCount(), "idempotent replay must not resample LOG evidence")
+	revisionAfterReplay, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	assert.Equal(t, result.Applied.CommittedPricingRevision, revisionAfterReplay)
+
+	differentPlan := *plan
+	differentPlan.Gates = append(append([]PricingCutoverDryRunGate(nil), plan.Gates...), PricingCutoverDryRunGate{Name: "additional_review", Passed: true})
+	differentPlan.PlanHash = ""
+	differentPlan.PlanHash, err = hashPricingCutoverDryRunPlan(&differentPlan)
+	require.NoError(t, err)
+	_, err = ApplyPricingCutover(context.Background(), req, &differentPlan, provider)
+	require.ErrorIs(t, err, model.ErrPricingCutoverSelection)
+	differentSelection := *plan
+	differentSelection.SelectionHash = strings.Repeat("a", 64)
+	differentSelection.PlanHash = ""
+	differentSelection.PlanHash, err = hashPricingCutoverDryRunPlan(&differentSelection)
+	require.NoError(t, err)
+	_, err = ApplyPricingCutover(context.Background(), req, &differentSelection, provider)
+	require.ErrorIs(t, err, model.ErrPricingCutoverSelection)
+}
+
+func TestApplyPricingCutoverSchemaLeaseAndFinalGates(t *testing.T) {
+	t.Run("missing apply schema", func(t *testing.T) {
+		setupPricingCutoverDryRunTestDB(t)
+		installPricingCutoverApplyTestHooks(t)
+		req, evidence := newPricingCutoverDryRunRequest(t)
+		plan, err := DryRunPricingCutover(context.Background(), req, &pricingCutoverStaticEvidenceProvider{evidence: evidence})
+		require.NoError(t, err)
+		_, err = ApplyPricingCutover(context.Background(), req, plan, &pricingCutoverStaticEvidenceProvider{evidence: evidence})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "schema missing")
+		for _, applyModel := range model.PricingCutoverApplyModels() {
+			assert.False(t, model.DB.Migrator().HasTable(applyModel), "Apply must not AutoMigrate")
+		}
+	})
+
+	t.Run("lease contention", func(t *testing.T) {
+		req, plan, evidence := preparePricingCutoverApplyPlan(t)
+		held, err := model.AcquirePricingMaintenanceLease("other-owner", model.PricingMaintenancePurposeCatalogSync, "test contention", 60)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = model.ReleasePricingMaintenanceLease(held.Owner, held.LeaseToken) })
+		_, err = ApplyPricingCutover(context.Background(), req, plan, &pricingCutoverStaticEvidenceProvider{evidence: evidence})
+		require.ErrorIs(t, err, model.ErrPricingMaintenanceLeaseHeld)
+	})
+
+	t.Run("lease expires before tx", func(t *testing.T) {
+		req, plan, evidence := preparePricingCutoverApplyPlan(t)
+		beforeRevision, err := model.GetPricingRuntimeRevision()
+		require.NoError(t, err)
+		pricingCutoverBeforePrimaryTxTestHook = func() {
+			require.NoError(t, model.DB.Model(&model.PricingMaintenanceLease{}).
+				Where("id = ?", model.PricingMaintenanceLeaseSingletonID).Update("locked_until", int64(0)).Error)
+		}
+		provider := &pricingCutoverSequenceEvidenceProvider{evidence: []PricingCutoverLogEvidence{evidence, evidence}}
+		_, err = ApplyPricingCutover(context.Background(), req, plan, provider)
+		require.ErrorIs(t, err, model.ErrPricingMaintenanceLeaseTokenMismatch)
+		afterRevision, revErr := model.GetPricingRuntimeRevision()
+		require.NoError(t, revErr)
+		assert.Equal(t, beforeRevision, afterRevision)
+	})
+
+	t.Run("initial LOG failure", func(t *testing.T) {
+		req, plan, evidence := preparePricingCutoverApplyPlan(t)
+		provider := &pricingCutoverSequenceEvidenceProvider{
+			evidence: []PricingCutoverLogEvidence{evidence}, errors: []error{errors.New("log backend unavailable")},
+		}
+		_, err := ApplyPricingCutover(context.Background(), req, plan, provider)
+		require.ErrorIs(t, err, ErrPricingCutoverLogEvidence)
+		assert.Equal(t, 1, provider.callCount())
+	})
+
+	t.Run("final LOG drift", func(t *testing.T) {
+		req, plan, evidence := preparePricingCutoverApplyPlan(t)
+		drifted := evidence
+		drifted.Watermark = "logs:max-id=changed"
+		provider := &pricingCutoverSequenceEvidenceProvider{evidence: []PricingCutoverLogEvidence{evidence, drifted}}
+		_, err := ApplyPricingCutover(context.Background(), req, plan, provider)
+		require.ErrorIs(t, err, ErrPricingCutoverLogEvidence)
+		assert.Equal(t, 2, provider.callCount())
+	})
+}
+
+func TestApplyPricingCutoverPrimaryTransactionDriftFailsClosed(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(t *testing.T)
+	}{
+		{
+			name: "revision",
+			mutate: func(t *testing.T) {
+				require.NoError(t, model.DB.Model(&model.PricingRuntimeState{}).
+					Where("id = ?", model.PricingRuntimeStateSingletonID).
+					Update("revision", gorm.Expr("revision + 1")).Error)
+			},
+		},
+		{
+			name: "candidate count",
+			mutate: func(t *testing.T) {
+				require.NoError(t, model.DB.Create(&model.Model{ModelName: "cutover-drift-count", Status: 1}).Error)
+			},
+		},
+		{
+			name: "alias hash",
+			mutate: func(t *testing.T) {
+				require.NoError(t, model.DB.Model(&model.CatalogModelAlias{}).
+					Where("snapshot_id = ? AND normalized_expression = ?", "op_cutover_apply", "cutover-alias").
+					Update("canonical_model_id", "cutover-drifted-canonical").Error)
+			},
+		},
+		{
+			name: "current candidate hash",
+			mutate: func(t *testing.T) {
+				require.NoError(t, model.DB.Model(&model.ModelPricingOverride{}).
+					Where("model_name = ?", "cutover-canonical").
+					Update("config_hash", strings.Repeat("b", 64)).Error)
+			},
+		},
+		{
+			name: "task pricing capture hash",
+			mutate: func(t *testing.T) {
+				var task model.Task
+				require.NoError(t, model.DB.Where("task_id = ?", "cutover-task-1").First(&task).Error)
+				task.PrivateData.BillingContext.ModelRatio = 3.5
+				require.NoError(t, model.DB.Model(&task).Update("private_data", task.PrivateData).Error)
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req, plan, evidence := preparePricingCutoverApplyPlan(t)
+			pricingCutoverBeforePrimaryTxTestHook = func() { tc.mutate(t) }
+			provider := &pricingCutoverSequenceEvidenceProvider{evidence: []PricingCutoverLogEvidence{evidence, evidence}}
+			_, err := ApplyPricingCutover(context.Background(), req, plan, provider)
+			require.ErrorIs(t, err, model.ErrPricingCutoverManifestDrift)
+			assert.Equal(t, 2, provider.callCount())
+			_, err = model.GetAppliedPricingManifestByHash(req.ManifestHash)
+			require.ErrorIs(t, err, model.ErrPricingCutoverNotFound)
+		})
+	}
+}
+
+func TestApplyPricingCutoverFailureHasZeroPartialWritesAndPreparedIsNotSuccess(t *testing.T) {
+	t.Run("transaction failure rolls back everything", func(t *testing.T) {
+		req, plan, evidence := preparePricingCutoverApplyPlan(t)
+		beforeRevision, err := model.GetPricingRuntimeRevision()
+		require.NoError(t, err)
+		beforeCounts := snapshotRelevantTableCounts(t)
+		var beforeOverrides []model.ModelPricingOverride
+		require.NoError(t, model.DB.Order("id ASC").Find(&beforeOverrides).Error)
+		pricingCutoverTxFailureTestHook = func(index int) error {
+			if index == 0 {
+				return errors.New("injected primary failure")
+			}
+			return nil
+		}
+		provider := &pricingCutoverSequenceEvidenceProvider{evidence: []PricingCutoverLogEvidence{evidence, evidence}}
+		_, err = ApplyPricingCutover(context.Background(), req, plan, provider)
+		require.ErrorContains(t, err, "injected primary failure")
+		afterRevision, revErr := model.GetPricingRuntimeRevision()
+		require.NoError(t, revErr)
+		assert.Equal(t, beforeRevision, afterRevision)
+		assert.Equal(t, beforeCounts, snapshotRelevantTableCounts(t))
+		var afterOverrides []model.ModelPricingOverride
+		require.NoError(t, model.DB.Order("id ASC").Find(&afterOverrides).Error)
+		assert.Equal(t, beforeOverrides, afterOverrides)
+		_, err = model.GetAppliedPricingManifestByHash(req.ManifestHash)
+		require.ErrorIs(t, err, model.ErrPricingCutoverNotFound)
+	})
+
+	t.Run("prepared record never reports success", func(t *testing.T) {
+		req, plan, evidence := preparePricingCutoverApplyPlan(t)
+		stored, err := common.Marshal(pricingCutoverStoredEvidence{PlanHash: plan.PlanHash})
+		require.NoError(t, err)
+		require.NoError(t, model.DB.Create(&model.AppliedPricingManifest{
+			ManifestHash: req.ManifestHash, SchemaVersion: plan.SchemaVersion,
+			BackupReference: req.BackupReference, SelectionHash: plan.SelectionHash,
+			Status: model.AppliedPricingManifestStatusPrepared, EvidenceJSON: string(stored),
+		}).Error)
+		_, err = ApplyPricingCutover(context.Background(), req, plan, &pricingCutoverStaticEvidenceProvider{evidence: evidence})
+		require.ErrorIs(t, err, model.ErrPricingCutoverIdempotent)
+	})
+}
+
+func TestApplyPricingCutoverPublishPendingRecoveryAndSupersession(t *testing.T) {
+	t.Run("publish failure recovers without reapply", func(t *testing.T) {
+		req, plan, evidence := preparePricingCutoverApplyPlan(t)
+		publisher := &pricingCutoverMockPublisher{err: errors.New("injected publish failure")}
+		pricingCutoverPublisher = publisher
+		provider := &pricingCutoverSequenceEvidenceProvider{evidence: []PricingCutoverLogEvidence{evidence, evidence}}
+		beforeLoaded := pricingruntime.Global.Load()
+		result, err := ApplyPricingCutover(context.Background(), req, plan, provider)
+		require.ErrorIs(t, err, ErrPricingCutoverPublishPending)
+		require.NotNil(t, result)
+		assert.True(t, result.PublishPending)
+		assert.Equal(t, model.AppliedPricingManifestStatusCommittedPublishPending, result.Applied.Status)
+		assert.Same(t, beforeLoaded, pricingruntime.Global.Load(), "publisher failure must preserve memory generation")
+		committedRevision := result.Applied.CommittedPricingRevision
+		publisher.err = nil
+		publisher.delegate = true
+		recovered, err := RecoverPendingPricingCutovers(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, 1, recovered)
+		assert.Equal(t, 2, publisher.callCount())
+		assert.Equal(t, committedRevision, pricingruntime.Global.LoadedRevision())
+		afterRevision, revErr := model.GetPricingRuntimeRevision()
+		require.NoError(t, revErr)
+		assert.Equal(t, committedRevision, afterRevision)
+		stored, err := model.GetAppliedPricingManifestByHash(req.ManifestHash)
+		require.NoError(t, err)
+		assert.Equal(t, model.AppliedPricingManifestStatusSucceeded, stored.Status)
+		assert.Equal(t, 2, provider.callCount(), "recovery must not sample LOG evidence")
+	})
+
+	t.Run("superseded pending is terminal", func(t *testing.T) {
+		req, plan, evidence := preparePricingCutoverApplyPlan(t)
+		publisher := &pricingCutoverMockPublisher{err: errors.New("publish pending")}
+		pricingCutoverPublisher = publisher
+		provider := &pricingCutoverSequenceEvidenceProvider{evidence: []PricingCutoverLogEvidence{evidence, evidence}}
+		result, err := ApplyPricingCutover(context.Background(), req, plan, provider)
+		require.ErrorIs(t, err, ErrPricingCutoverPublishPending)
+		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+			_, bumpErr := model.BumpPricingRuntimeRevisionTx(tx)
+			return bumpErr
+		}))
+		publisher.err = nil
+		recovered, err := RecoverPendingPricingCutovers(context.Background())
+		require.NoError(t, err)
+		assert.Zero(t, recovered)
+		stored, err := model.GetAppliedPricingManifestByHash(req.ManifestHash)
+		require.NoError(t, err)
+		assert.Equal(t, model.AppliedPricingManifestStatusSuperseded, stored.Status)
+		assert.Equal(t, 1, publisher.callCount(), "superseded recovery must not publish stale generation")
+		activeRevision, revErr := model.GetPricingRuntimeRevision()
+		require.NoError(t, revErr)
+		assert.Greater(t, activeRevision, result.Applied.CommittedPricingRevision)
+	})
+}
+
+func TestRollbackPricingCutoverExactRestoreIdempotentAndRecoverable(t *testing.T) {
+	t.Run("exact restore and repeat idempotency", func(t *testing.T) {
+		req, plan, evidence := preparePricingCutoverApplyPlan(t)
+		var beforeOverrides []model.ModelPricingOverride
+		var beforePolicies []model.BillingModifierPolicy
+		require.NoError(t, model.DB.Order("id ASC").Find(&beforeOverrides).Error)
+		require.NoError(t, model.DB.Order("id ASC").Find(&beforePolicies).Error)
+		var beforeTask model.Task
+		require.NoError(t, model.DB.Where("task_id = ?", "cutover-task-1").First(&beforeTask).Error)
+		beforePrivate, err := common.Marshal(beforeTask.PrivateData)
+		require.NoError(t, err)
+		applyProvider := &pricingCutoverSequenceEvidenceProvider{evidence: []PricingCutoverLogEvidence{evidence, evidence}}
+		applied, err := ApplyPricingCutover(context.Background(), req, plan, applyProvider)
+		require.NoError(t, err)
+		rollbackProvider := &pricingCutoverSequenceEvidenceProvider{evidence: []PricingCutoverLogEvidence{evidence, evidence}}
+		rollbackReq := PricingCutoverRollbackRequest{
+			ManifestHash: req.ManifestHash, SelectionHash: plan.SelectionHash, BackupReference: req.BackupReference,
+			ConfirmationPhrase: model.PricingCutoverConfirmationPhrase, ConfirmationToken: "rollback-confirm-token",
+			Actor: "rollback-operator", Reason: "validated exact restore",
+			ExpectedCurrentRevision: applied.Applied.CommittedPricingRevision,
+			LogEvidenceExpectation:  req.LogEvidenceExpectation,
+		}
+		rolledBack, err := RollbackPricingCutover(context.Background(), rollbackReq, rollbackProvider)
+		require.NoError(t, err)
+		require.True(t, rolledBack.Published)
+		require.True(t, rolledBack.RolledBack)
+		assert.Greater(t, rolledBack.Applied.CommittedPricingRevision, applied.Applied.CommittedPricingRevision)
+		assert.Equal(t, model.AppliedPricingManifestStatusRolledBack, rolledBack.Applied.Status)
+		var storedEvidence pricingCutoverStoredEvidence
+		require.NoError(t, common.Unmarshal([]byte(rolledBack.Applied.EvidenceJSON), &storedEvidence))
+		require.NotNil(t, storedEvidence.RollbackInitialEvidence)
+		require.NotNil(t, storedEvidence.RollbackFinalEvidence)
+		assert.Equal(t, evidence, *storedEvidence.RollbackInitialEvidence)
+		assert.Equal(t, evidence, *storedEvidence.RollbackFinalEvidence)
+		assert.Equal(t, rollbackReq.Actor, storedEvidence.RollbackActor)
+		assert.Equal(t, rollbackReq.Reason, storedEvidence.RollbackReason)
+		var afterOverrides []model.ModelPricingOverride
+		var afterPolicies []model.BillingModifierPolicy
+		require.NoError(t, model.DB.Order("id ASC").Find(&afterOverrides).Error)
+		require.NoError(t, model.DB.Order("id ASC").Find(&afterPolicies).Error)
+		assert.Equal(t, beforeOverrides, afterOverrides)
+		assert.Equal(t, beforePolicies, afterPolicies)
+		var afterTask model.Task
+		require.NoError(t, model.DB.Where("task_id = ?", "cutover-task-1").First(&afterTask).Error)
+		afterPrivate, err := common.Marshal(afterTask.PrivateData)
+		require.NoError(t, err)
+		assert.JSONEq(t, string(beforePrivate), string(afterPrivate))
+
+		repeat, err := RollbackPricingCutover(context.Background(), rollbackReq, rollbackProvider)
+		require.NoError(t, err)
+		assert.Equal(t, rolledBack.Applied.CommittedPricingRevision, repeat.Applied.CommittedPricingRevision)
+		assert.Equal(t, 2, rollbackProvider.callCount(), "idempotent rollback must not resample LOG evidence")
+	})
+
+	t.Run("rollback publish failure recovers to rolled back", func(t *testing.T) {
+		req, plan, evidence := preparePricingCutoverApplyPlan(t)
+		applyProvider := &pricingCutoverSequenceEvidenceProvider{evidence: []PricingCutoverLogEvidence{evidence, evidence}}
+		applied, err := ApplyPricingCutover(context.Background(), req, plan, applyProvider)
+		require.NoError(t, err)
+		publisher := &pricingCutoverMockPublisher{err: errors.New("rollback publish failure")}
+		pricingCutoverPublisher = publisher
+		rollbackProvider := &pricingCutoverSequenceEvidenceProvider{evidence: []PricingCutoverLogEvidence{evidence, evidence}}
+		rollbackReq := PricingCutoverRollbackRequest{
+			ManifestHash: req.ManifestHash, SelectionHash: plan.SelectionHash, BackupReference: req.BackupReference,
+			ConfirmationPhrase: model.PricingCutoverConfirmationPhrase, ConfirmationToken: "rollback-confirm-token-2",
+			Actor: "rollback-operator", Reason: "recover rollback publication",
+			ExpectedCurrentRevision: applied.Applied.CommittedPricingRevision,
+			LogEvidenceExpectation:  req.LogEvidenceExpectation,
+		}
+		pending, err := RollbackPricingCutover(context.Background(), rollbackReq, rollbackProvider)
+		require.ErrorIs(t, err, ErrPricingCutoverPublishPending)
+		require.True(t, pending.PublishPending)
+		assert.Equal(t, model.AppliedPricingManifestStatusRollbackPublishPending, pending.Applied.Status)
+		rollbackRevision := pending.Applied.CommittedPricingRevision
+		publisher.err = nil
+		publisher.delegate = true
+		recovered, err := RecoverPendingPricingCutovers(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, 1, recovered)
+		stored, err := model.GetAppliedPricingManifestByHash(req.ManifestHash)
+		require.NoError(t, err)
+		assert.Equal(t, model.AppliedPricingManifestStatusRolledBack, stored.Status)
+		assert.Equal(t, rollbackRevision, stored.CommittedPricingRevision)
+		afterRevision, err := model.GetPricingRuntimeRevision()
+		require.NoError(t, err)
+		assert.Equal(t, rollbackRevision, afterRevision)
+	})
 }

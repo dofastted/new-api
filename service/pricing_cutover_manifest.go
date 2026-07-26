@@ -78,19 +78,19 @@ type PricingCutoverCandidate struct {
 // PricingCutoverManifest is a pure-read, deterministic cutover inventory.
 // Generation never writes primary or LOG_DB rows.
 type PricingCutoverManifest struct {
-	SchemaVersion       int                       `json:"schema_version"`
-	ManifestHash        string                    `json:"manifest_hash"`
-	SourceDBFingerprint string                    `json:"source_db_fingerprint"`
-	LogDBFingerprint    string                    `json:"log_db_fingerprint"`
-	PricingRevision     int64                     `json:"pricing_revision"`
-	OfficialSnapshotID  string                    `json:"official_snapshot_id,omitempty"`
-	ModifierPolicyHash  string                    `json:"modifier_policy_hash,omitempty"`
-	ModifierPolicyVersion int64                  `json:"modifier_policy_version,omitempty"`
-	Counts              PricingCutoverCounts      `json:"counts"`
-	UsageUnknown        bool                      `json:"usage_unknown"`
-	BlocksDestructive   bool                      `json:"blocks_destructive"`
-	Candidates          []PricingCutoverCandidate `json:"candidates"`
-	Blockers            []PricingCutoverCandidate `json:"blockers"`
+	SchemaVersion         int                       `json:"schema_version"`
+	ManifestHash          string                    `json:"manifest_hash"`
+	SourceDBFingerprint   string                    `json:"source_db_fingerprint"`
+	LogDBFingerprint      string                    `json:"log_db_fingerprint"`
+	PricingRevision       int64                     `json:"pricing_revision"`
+	OfficialSnapshotID    string                    `json:"official_snapshot_id,omitempty"`
+	ModifierPolicyHash    string                    `json:"modifier_policy_hash,omitempty"`
+	ModifierPolicyVersion int64                     `json:"modifier_policy_version,omitempty"`
+	Counts                PricingCutoverCounts      `json:"counts"`
+	UsageUnknown          bool                      `json:"usage_unknown"`
+	BlocksDestructive     bool                      `json:"blocks_destructive"`
+	Candidates            []PricingCutoverCandidate `json:"candidates"`
+	Blockers              []PricingCutoverCandidate `json:"blockers"`
 }
 
 // PricingCutoverCounts summarizes inventory classes.
@@ -1126,14 +1126,14 @@ func fingerprintPrimaryDB(db *gorm.DB, revision int64) (string, error) {
 		hash  func() (string, error)
 	}
 	specs := []tableSpec{
-		{name: "model_pricing_overrides", model: &model.ModelPricingOverride{}, hash: hashOverrideRows},
-		{name: "official_model_prices", model: &model.OfficialModelPrice{}, hash: hashOfficialRows},
-		{name: "abilities", model: &model.Ability{}, hash: hashAbilityRows},
-		{name: "models", model: &model.Model{}, hash: hashModelRows},
-		{name: "billing_modifier_policies", model: &model.BillingModifierPolicy{}, hash: hashPolicyRows},
-		{name: "catalog_model_aliases", model: &model.CatalogModelAlias{}, hash: hashAliasRows},
-		{name: "options", model: &model.Option{}, hash: hashPricingOptionRows},
-		{name: "tasks", model: &model.Task{}, hash: hashUnfinishedTaskRows},
+		{name: "model_pricing_overrides", model: &model.ModelPricingOverride{}, hash: func() (string, error) { return hashOverrideRows(db) }},
+		{name: "official_model_prices", model: &model.OfficialModelPrice{}, hash: func() (string, error) { return hashOfficialRows(db) }},
+		{name: "abilities", model: &model.Ability{}, hash: func() (string, error) { return hashAbilityRows(db) }},
+		{name: "models", model: &model.Model{}, hash: func() (string, error) { return hashModelRows(db) }},
+		{name: "billing_modifier_policies", model: &model.BillingModifierPolicy{}, hash: func() (string, error) { return hashPolicyRows(db) }},
+		{name: "catalog_model_aliases", model: &model.CatalogModelAlias{}, hash: func() (string, error) { return hashAliasRows(db) }},
+		{name: "options", model: &model.Option{}, hash: func() (string, error) { return hashPricingOptionRows(db) }},
+		{name: "tasks", model: &model.Task{}, hash: func() (string, error) { return hashUnfinishedTaskRows(db) }},
 	}
 	for _, spec := range specs {
 		if !db.Migrator().HasTable(spec.model) {
@@ -1195,9 +1195,9 @@ func fingerprintLogDB(db *gorm.DB, opts PricingCutoverInventoryOptions) (string,
 	return fmt.Sprintf("%x", sum), nil
 }
 
-func hashOverrideRows() (string, error) {
+func hashOverrideRows(db *gorm.DB) (string, error) {
 	var rows []model.ModelPricingOverride
-	if err := model.DB.Order("model_name ASC, id ASC").Find(&rows).Error; err != nil {
+	if err := db.Order("model_name ASC, id ASC").Find(&rows).Error; err != nil {
 		return "", err
 	}
 	lines := make([]string, 0, len(rows))
@@ -1208,9 +1208,9 @@ func hashOverrideRows() (string, error) {
 	return fmt.Sprintf("%x", sum), nil
 }
 
-func hashOfficialRows() (string, error) {
+func hashOfficialRows(db *gorm.DB) (string, error) {
 	var rows []model.OfficialModelPrice
-	if err := model.DB.Where("active = ?", true).Order("model_name ASC, id ASC").Find(&rows).Error; err != nil {
+	if err := db.Where("active = ?", true).Order("model_name ASC, id ASC").Find(&rows).Error; err != nil {
 		return "", err
 	}
 	lines := make([]string, 0, len(rows))
@@ -1221,11 +1221,11 @@ func hashOfficialRows() (string, error) {
 	return fmt.Sprintf("%x", sum), nil
 }
 
-func hashAbilityRows() (string, error) {
+func hashAbilityRows(db *gorm.DB) (string, error) {
 	var rows []model.Ability
-	if err := model.DB.Where("enabled = ?", true).Order("model ASC, `group` ASC, channel_id ASC").Find(&rows).Error; err != nil {
+	if err := db.Where("enabled = ?", true).Order("model ASC, `group` ASC, channel_id ASC").Find(&rows).Error; err != nil {
 		// SQLite may not like backticks the same way; retry without.
-		if err2 := model.DB.Where("enabled = ?", true).Order("model ASC, channel_id ASC").Find(&rows).Error; err2 != nil {
+		if err2 := db.Where("enabled = ?", true).Order("model ASC, channel_id ASC").Find(&rows).Error; err2 != nil {
 			return "", err2
 		}
 	}
@@ -1237,9 +1237,9 @@ func hashAbilityRows() (string, error) {
 	return fmt.Sprintf("%x", sum), nil
 }
 
-func hashModelRows() (string, error) {
+func hashModelRows(db *gorm.DB) (string, error) {
 	var rows []model.Model
-	if err := model.DB.Select("model_name, pricing_config, status").Order("model_name ASC").Find(&rows).Error; err != nil {
+	if err := db.Select("model_name, pricing_config, status").Order("model_name ASC").Find(&rows).Error; err != nil {
 		return "", err
 	}
 	lines := make([]string, 0, len(rows))
@@ -1250,9 +1250,9 @@ func hashModelRows() (string, error) {
 	return fmt.Sprintf("%x", sum), nil
 }
 
-func hashPolicyRows() (string, error) {
+func hashPolicyRows(db *gorm.DB) (string, error) {
 	var rows []model.BillingModifierPolicy
-	if err := model.DB.Order("policy_key ASC").Find(&rows).Error; err != nil {
+	if err := db.Order("policy_key ASC").Find(&rows).Error; err != nil {
 		return "", err
 	}
 	lines := make([]string, 0, len(rows))
@@ -1263,9 +1263,9 @@ func hashPolicyRows() (string, error) {
 	return fmt.Sprintf("%x", sum), nil
 }
 
-func hashAliasRows() (string, error) {
+func hashAliasRows(db *gorm.DB) (string, error) {
 	var rows []model.CatalogModelAlias
-	if err := model.DB.Order("snapshot_id ASC, normalized_expression ASC, id ASC").Find(&rows).Error; err != nil {
+	if err := db.Order("snapshot_id ASC, normalized_expression ASC, id ASC").Find(&rows).Error; err != nil {
 		return "", err
 	}
 	lines := make([]string, 0, len(rows))
@@ -1276,14 +1276,14 @@ func hashAliasRows() (string, error) {
 	return fmt.Sprintf("%x", sum), nil
 }
 
-func hashPricingOptionRows() (string, error) {
+func hashPricingOptionRows(db *gorm.DB) (string, error) {
 	// Same allowlist as LoadOptionAuthorityReadOnly / legacy pricing loaders.
 	// Fingerprint hashes raw option rows for all relevant keys without requiring
 	// them to be applied into process globals.
 	keys := append([]string(nil), ratio_setting.CutoverPricingOptionKeys...)
 	var rows []model.Option
-	if err := model.DB.Where("key IN ?", keys).Order("`key` ASC").Find(&rows).Error; err != nil {
-		if err2 := model.DB.Where("key IN ?", keys).Find(&rows).Error; err2 != nil {
+	if err := db.Where("key IN ?", keys).Order("`key` ASC").Find(&rows).Error; err != nil {
+		if err2 := db.Where("key IN ?", keys).Find(&rows).Error; err2 != nil {
 			return "", err2
 		}
 		sort.Slice(rows, func(i, j int) bool { return rows[i].Key < rows[j].Key })
@@ -1298,9 +1298,9 @@ func hashPricingOptionRows() (string, error) {
 	return fmt.Sprintf("%x", sum), nil
 }
 
-func hashUnfinishedTaskRows() (string, error) {
+func hashUnfinishedTaskRows(db *gorm.DB) (string, error) {
 	var rows []model.Task
-	if err := model.DB.Where("status NOT IN ?", []string{
+	if err := db.Where("status NOT IN ?", []string{
 		string(model.TaskStatusSuccess),
 		string(model.TaskStatusFailure),
 		string(model.TaskStatusUnknown),

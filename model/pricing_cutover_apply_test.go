@@ -355,4 +355,18 @@ func TestAppliedPricingManifestUniqueness(t *testing.T) {
 	got, err = GetAppliedPricingManifestByHash("mh-1")
 	require.NoError(t, err)
 	assert.Equal(t, AppliedPricingManifestStatusSucceeded, got.Status)
+	require.NoError(t, DB.Model(&AppliedPricingManifest{}).Where("manifest_hash = ?", "mh-1").
+		Update("status", AppliedPricingManifestStatusRolledBack).Error)
+	require.NoError(t, MarkAppliedPricingManifestPublishResult("mh-1", false, "rollback publish pending"))
+	got, err = GetAppliedPricingManifestByHash("mh-1")
+	require.NoError(t, err)
+	assert.Equal(t, AppliedPricingManifestStatusRollbackPublishPending, got.Status)
+	pending, err = ListCommittedPublishPendingAppliedManifests(10)
+	require.NoError(t, err)
+	require.Len(t, pending, 1)
+	assert.Equal(t, AppliedPricingManifestStatusRollbackPublishPending, pending[0].Status)
+	require.NoError(t, MarkAppliedPricingManifestPublishResult("mh-1", true, ""))
+	got, err = GetAppliedPricingManifestByHash("mh-1")
+	require.NoError(t, err)
+	assert.Equal(t, AppliedPricingManifestStatusRolledBack, got.Status)
 }

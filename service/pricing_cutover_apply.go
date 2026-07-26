@@ -11,7 +11,9 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/pricingruntime"
 	"gorm.io/gorm"
 )
 
@@ -82,19 +84,23 @@ type PricingCutoverAliasConflictResolution struct {
 // PricingCutoverLogEvidenceExpectation is recorded by the reviewer and compared
 // exactly with one provider sample during dry-run.
 type PricingCutoverLogEvidenceExpectation struct {
-	Status      string `json:"status"`
-	Fingerprint string `json:"fingerprint"`
-	Count       int64  `json:"count"`
-	Watermark   string `json:"watermark"`
+	Status                string `json:"status"`
+	Fingerprint           string `json:"fingerprint"`
+	Count                 int64  `json:"count"`
+	Watermark             string `json:"watermark"`
+	QuiescenceMode        string `json:"quiescence_mode"`
+	UsageIndexFingerprint string `json:"usage_index_fingerprint"`
 }
 
 // PricingCutoverLogEvidence is a credential-free, deterministic LOG_DB sample.
 // Status must be known; unknown and provider failures are fail-closed.
 type PricingCutoverLogEvidence struct {
-	Status      string `json:"status"`
-	Fingerprint string `json:"fingerprint"`
-	Count       int64  `json:"count"`
-	Watermark   string `json:"watermark"`
+	Status                string `json:"status"`
+	Fingerprint           string `json:"fingerprint"`
+	Count                 int64  `json:"count"`
+	Watermark             string `json:"watermark"`
+	QuiescenceMode        string `json:"quiescence_mode"`
+	UsageIndexFingerprint string `json:"usage_index_fingerprint"`
 }
 
 // LogEvidenceProvider supplies the separately reviewed LOG evidence. Dry-run
@@ -230,10 +236,12 @@ func DryRunPricingCutover(ctx context.Context, req *PricingCutoverApplyRequest, 
 		return nil, fmt.Errorf("%w: evidence status is not known", ErrPricingCutoverLogEvidence)
 	}
 	if !reflect.DeepEqual(evidence, PricingCutoverLogEvidence{
-		Status:      req.LogEvidenceExpectation.Status,
-		Fingerprint: req.LogEvidenceExpectation.Fingerprint,
-		Count:       req.LogEvidenceExpectation.Count,
-		Watermark:   req.LogEvidenceExpectation.Watermark,
+		Status:                req.LogEvidenceExpectation.Status,
+		Fingerprint:           req.LogEvidenceExpectation.Fingerprint,
+		Count:                 req.LogEvidenceExpectation.Count,
+		Watermark:             req.LogEvidenceExpectation.Watermark,
+		QuiescenceMode:        req.LogEvidenceExpectation.QuiescenceMode,
+		UsageIndexFingerprint: req.LogEvidenceExpectation.UsageIndexFingerprint,
 	}) {
 		return nil, fmt.Errorf("%w: evidence drift", ErrPricingCutoverLogEvidence)
 	}
@@ -357,8 +365,10 @@ func validatePricingCutoverExpectedEnvelope(req *PricingCutoverApplyRequest) err
 		return cutoverValidationError("canonical policy hash is required")
 	}
 	expectation := req.LogEvidenceExpectation
-	if expectation.Status != PricingCutoverLogEvidenceKnown || !isCanonicalPricingCutoverHash(expectation.Fingerprint) || expectation.Count < 0 || strings.TrimSpace(expectation.Watermark) == "" {
-		return cutoverValidationError("known log evidence expectation is required")
+	if expectation.Status != PricingCutoverLogEvidenceKnown || !isCanonicalPricingCutoverHash(expectation.Fingerprint) || expectation.Count < 0 ||
+		strings.TrimSpace(expectation.Watermark) == "" || strings.TrimSpace(expectation.QuiescenceMode) == "" ||
+		!isCanonicalPricingCutoverHash(expectation.UsageIndexFingerprint) {
+		return cutoverValidationError("known log evidence, quiescence, and usage index expectation is required")
 	}
 	if expectation.Fingerprint != req.ExpectedLogDBFingerprint {
 		return cutoverValidationError("log evidence fingerprint does not match expected LOG_DB fingerprint")
@@ -838,4 +848,904 @@ func loadActiveOfficialPricingRowsReadOnly(snapshotID string) ([]model.OfficialM
 		return nil, err
 	}
 	return rows, nil
+}
+
+// PricingCutoverPublisher atomically publishes one fully built immutable pricing generation.
+type PricingCutoverPublisher interface {
+	Publish(context.Context, *pricingruntime.PricingGeneration) error
+}
+
+type defaultPricingCutoverPublisher struct{}
+
+func (defaultPricingCutoverPublisher) Publish(_ context.Context, gen *pricingruntime.PricingGeneration) error {
+	return model.PublishOnlyShadowPricingGeneration(gen)
+}
+
+var (
+	ErrPricingCutoverPublishPending = errors.New("pricing cutover committed; immutable generation publish pending recovery")
+
+	pricingCutoverPublisher                  PricingCutoverPublisher = defaultPricingCutoverPublisher{}
+	pricingCutoverBeforePrimaryTxTestHook    func()
+	pricingCutoverTxFailureTestHook          func(int) error
+	pricingCutoverRecoveryAfterBuildTestHook func(model.AppliedPricingManifest)
+	pricingCutoverPrimaryTxActiveTestHook    func(bool)
+)
+
+// PricingCutoverApplyResult reports the durable primary commit and publication state.
+type PricingCutoverApplyResult struct {
+	Applied        *model.AppliedPricingManifest `json:"applied"`
+	Published      bool                          `json:"published"`
+	PublishPending bool                          `json:"publish_pending"`
+	RolledBack     bool                          `json:"rolled_back"`
+}
+
+// PricingCutoverRollbackRequest authorizes exact restoration of one applied manifest.
+type PricingCutoverRollbackRequest struct {
+	ManifestHash            string                               `json:"manifest_hash"`
+	SelectionHash           string                               `json:"selection_hash"`
+	BackupReference         string                               `json:"backup_reference"`
+	ConfirmationPhrase      string                               `json:"confirmation_phrase"`
+	ConfirmationToken       string                               `json:"confirmation_token"`
+	Actor                   string                               `json:"actor"`
+	Reason                  string                               `json:"reason"`
+	ExpectedCurrentRevision int64                                `json:"expected_current_revision"`
+	LogEvidenceExpectation  PricingCutoverLogEvidenceExpectation `json:"log_evidence_expectation"`
+}
+
+type pricingCutoverStoredEvidence struct {
+	model.PricingCutoverApplyEvidence
+	PlanHash                string                     `json:"plan_hash"`
+	InitialEvidence         PricingCutoverLogEvidence  `json:"initial_evidence"`
+	FinalEvidence           PricingCutoverLogEvidence  `json:"final_evidence"`
+	RollbackInitialEvidence *PricingCutoverLogEvidence `json:"rollback_initial_evidence,omitempty"`
+	RollbackFinalEvidence   *PricingCutoverLogEvidence `json:"rollback_final_evidence,omitempty"`
+	RollbackActor           string                     `json:"rollback_actor,omitempty"`
+	RollbackReason          string                     `json:"rollback_reason,omitempty"`
+}
+
+type pricingCutoverForbiddenCounts struct {
+	Tables             map[string]int64
+	NonTargetOverrides int64
+}
+
+// ApplyPricingCutover consumes the exact approved dry-run plan, commits all
+// canonical local/policy/task changes atomically, then publishes the committed generation.
+func ApplyPricingCutover(ctx context.Context, req *PricingCutoverApplyRequest, approved *PricingCutoverDryRunPlan, provider LogEvidenceProvider) (*PricingCutoverApplyResult, error) {
+	if err := model.RequirePricingCutoverApplySchema(); err != nil {
+		return nil, err
+	}
+	if err := validatePricingCutoverApprovedPlan(req, approved); err != nil {
+		return nil, err
+	}
+	if existing, err := pricingCutoverIdempotentResult(req.ManifestHash, approved.SelectionHash, approved.PlanHash); err != nil || existing != nil {
+		return existing, err
+	}
+	if provider == nil {
+		return nil, cutoverValidationError("log evidence provider is required")
+	}
+
+	leaseOwner, err := newPricingCutoverLeaseOwner(req.Actor, approved.PlanHash)
+	if err != nil {
+		return nil, err
+	}
+	lease, err := model.AcquirePricingMaintenanceLease(leaseOwner, model.PricingMaintenancePurposeCutover, req.Reason, model.PricingMaintenanceLeaseDefaultTTLSeconds)
+	if err != nil {
+		return nil, err
+	}
+	defer func(owner, token string) { _ = model.ReleasePricingMaintenanceLease(owner, token) }(lease.Owner, lease.LeaseToken)
+
+	initialPlan, err := DryRunPricingCutover(ctx, req, provider)
+	if err != nil {
+		return nil, err
+	}
+	if !reflect.DeepEqual(initialPlan, approved) {
+		return nil, fmt.Errorf("%w: approved plan differs from exact initial replan", model.ErrPricingCutoverManifestDrift)
+	}
+
+	finalManifest, err := GeneratePricingCutoverManifest(PricingCutoverInventoryOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("%w: final manifest unavailable", model.ErrPricingCutoverManifestDrift)
+	}
+	if err := comparePricingCutoverCurrentState(req, finalManifest); err != nil {
+		return nil, err
+	}
+	finalEvidence, err := sampleExactPricingCutoverEvidence(ctx, provider, approved.Evidence)
+	if err != nil {
+		return nil, err
+	}
+	if pricingCutoverBeforePrimaryTxTestHook != nil {
+		pricingCutoverBeforePrimaryTxTestHook()
+	}
+
+	var committed *model.AppliedPricingManifest
+	var existingResult *PricingCutoverApplyResult
+	err = model.DB.Transaction(func(tx *gorm.DB) error {
+		if pricingCutoverPrimaryTxActiveTestHook != nil {
+			pricingCutoverPrimaryTxActiveTestHook(true)
+			defer pricingCutoverPrimaryTxActiveTestHook(false)
+		}
+		if err := model.LockPricingRuntimeAuthorityTx(tx, "pricing_cutover_apply"); err != nil {
+			return err
+		}
+		if err := validatePricingCutoverLeaseTx(tx, lease); err != nil {
+			return err
+		}
+		if existing, err := pricingCutoverIdempotentResultTx(tx, req.ManifestHash, approved.SelectionHash, approved.PlanHash); err != nil || existing != nil {
+			existingResult = existing
+			return err
+		}
+
+		var state model.PricingRuntimeState
+		if err := tx.Where("id = ?", model.PricingRuntimeStateSingletonID).First(&state).Error; err != nil {
+			return err
+		}
+		if state.Revision != approved.PricingRevision || strings.TrimSpace(state.ActiveOfficialSnapshotID) != strings.TrimSpace(approved.ActiveSnapshotID) {
+			return fmt.Errorf("%w: runtime authority changed", model.ErrPricingCutoverManifestDrift)
+		}
+		fingerprint, err := fingerprintPrimaryDB(tx, state.Revision)
+		if err != nil {
+			return err
+		}
+		if fingerprint != approved.PrimaryDBFingerprint {
+			return fmt.Errorf("%w: primary fingerprint changed inside transaction", model.ErrPricingCutoverManifestDrift)
+		}
+
+		targets := pricingCutoverTargetNames(approved)
+		before, err := capturePricingCutoverForbiddenCounts(tx, targets)
+		if err != nil {
+			return err
+		}
+		overrides, err := model.CaptureOverridesSnapshotTx(tx)
+		if err != nil {
+			return err
+		}
+		policies, err := model.CapturePoliciesSnapshotTx(tx)
+		if err != nil {
+			return err
+		}
+		targetRevision := approved.PricingRevision + 1
+		taskCaptures, err := capturePricingCutoverTasksTx(tx, approved.TaskCaptures, targetRevision)
+		if err != nil {
+			return err
+		}
+		snapshot := model.PricingCutoverRollbackSnapshot{
+			PricingRevision: approved.PricingRevision, OfficialSnapshotID: approved.ActiveSnapshotID,
+			Overrides: overrides, Policies: policies, TaskCaptures: taskCaptures,
+			DeletedAliasKeys: pricingCutoverDeletedAliases(approved), MaterializedModels: pricingCutoverMaterializedModels(approved),
+			PointerProvenance:   fmt.Sprintf("runtime_state:%d:%s", approved.PricingRevision, approved.ActiveSnapshotID),
+			PolicyRevisionsNote: "immutable policy revision audits are append-only; rollback restores live policy rows exactly",
+		}
+		rollbackJSON, err := model.MarshalRollbackSnapshot(snapshot)
+		if err != nil {
+			return err
+		}
+		storedEvidence := pricingCutoverStoredEvidence{
+			PricingCutoverApplyEvidence: model.PricingCutoverApplyEvidence{
+				BackupReference: approved.BackupReference, ConfirmationPhrase: approved.ConfirmationPhrase,
+				ConfirmationToken: approved.ConfirmationToken, QuiescenceMode: finalEvidence.QuiescenceMode,
+				UsageIndexFingerprint: finalEvidence.UsageIndexFingerprint, LogWatermark: finalEvidence.Watermark,
+				LogFingerprintBefore: initialPlan.Evidence.Fingerprint, LogFingerprintFinal: finalEvidence.Fingerprint,
+				PrimaryFingerprint: fingerprint, LeaseOwner: lease.Owner, LeaseToken: lease.LeaseToken,
+				Actor: approved.Actor, Reason: approved.Reason,
+			},
+			PlanHash: approved.PlanHash, InitialEvidence: initialPlan.Evidence, FinalEvidence: finalEvidence,
+		}
+		evidenceJSON, err := common.Marshal(storedEvidence)
+		if err != nil {
+			return err
+		}
+		countsJSON, err := common.Marshal(approved.ExpectedCounts)
+		if err != nil {
+			return err
+		}
+		applied := &model.AppliedPricingManifest{
+			ManifestHash: approved.ManifestHash, SchemaVersion: approved.SchemaVersion,
+			BackupReference: approved.BackupReference, SelectionHash: approved.SelectionHash,
+			Status: model.AppliedPricingManifestStatusPrepared, Actor: approved.Actor, Reason: approved.Reason,
+			EvidenceJSON: string(evidenceJSON), CountsJSON: string(countsJSON), RollbackSnapshotJSON: rollbackJSON,
+			SourceDBFingerprint: approved.PrimaryDBFingerprint, LogDBFingerprint: approved.LogDBFingerprint,
+			ExpectedPricingRevision: approved.PricingRevision, OfficialSnapshotID: approved.ActiveSnapshotID,
+		}
+		if err := tx.Create(applied).Error; err != nil {
+			return err
+		}
+
+		for index, action := range approved.Actions {
+			if err := applyPricingCutoverActionTx(tx, action, approved.Actor, targetRevision); err != nil {
+				return err
+			}
+			if pricingCutoverTxFailureTestHook != nil {
+				if err := pricingCutoverTxFailureTestHook(index); err != nil {
+					return err
+				}
+			}
+		}
+		for _, alias := range approved.Aliases {
+			if err := applyPricingCutoverAliasTx(tx, alias, approved.Actor, targetRevision); err != nil {
+				return err
+			}
+		}
+		for _, policy := range approved.Policies {
+			if policy.Action == CutoverActionSeedPolicy {
+				if policy.SeedDocument == nil {
+					return fmt.Errorf("%w: seed policy document missing", model.ErrPricingCutoverManifestDrift)
+				}
+				written, err := model.UpsertBillingModifierPolicyForCutoverTx(tx, *policy.SeedDocument, approved.Actor, targetRevision)
+				if err != nil {
+					return err
+				}
+				if written.PolicyHash != policy.PolicyHash {
+					return fmt.Errorf("%w: seeded policy hash changed", model.ErrPricingCutoverManifestDrift)
+				}
+			}
+		}
+		for _, capture := range taskCaptures {
+			if err := model.ApplyTaskSettlementCaptureTx(tx, capture); err != nil {
+				return err
+			}
+		}
+		newRevision, err := model.BumpPricingRuntimeRevisionTx(tx)
+		if err != nil {
+			return err
+		}
+		if newRevision != targetRevision {
+			return fmt.Errorf("%w: runtime revision did not advance exactly once", model.ErrPricingCutoverManifestDrift)
+		}
+		after, err := capturePricingCutoverForbiddenCounts(tx, targets)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(before, after) {
+			return fmt.Errorf("%w: forbidden table or non-target pricing counts changed", model.ErrPricingCutoverManifestDrift)
+		}
+		now := common.GetTimestamp()
+		if err := tx.Model(applied).Updates(map[string]any{
+			"status":                     model.AppliedPricingManifestStatusCommittedPublishPending,
+			"committed_pricing_revision": newRevision, "updated_at": now,
+		}).Error; err != nil {
+			return err
+		}
+		applied.Status = model.AppliedPricingManifestStatusCommittedPublishPending
+		applied.CommittedPricingRevision = newRevision
+		applied.UpdatedAt = now
+		committed = applied
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if existingResult != nil {
+		return existingResult, nil
+	}
+	return publishPricingCutoverCommit(ctx, committed)
+}
+
+// RecoverPendingPricingCutovers publishes exact committed generations only.
+// It never acquires a lease, samples LOG_DB, reapplies rows, or bumps revision.
+func RecoverPendingPricingCutovers(ctx context.Context) (int, error) {
+	if err := model.RequirePricingCutoverApplySchema(); err != nil {
+		return 0, err
+	}
+	rows, err := model.ListCommittedPublishPendingAppliedManifests(50)
+	if err != nil {
+		return 0, err
+	}
+	recovered := 0
+	var errs []error
+	for _, row := range rows {
+		match, state, err := pricingCutoverActiveMatches(&row)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("manifest %s active precheck: %w", row.ManifestHash, err))
+			continue
+		}
+		if !match {
+			if err := markPricingCutoverSuperseded(&row, state); err != nil {
+				errs = append(errs, err)
+			}
+			continue
+		}
+		loaded := pricingruntime.Global.Load()
+		if loaded != nil && loaded.Revision == row.CommittedPricingRevision && strings.TrimSpace(loaded.OfficialSnapshotID) == strings.TrimSpace(row.OfficialSnapshotID) {
+			if err := model.MarkAppliedPricingManifestPublishResult(row.ManifestHash, true, ""); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			recovered++
+			continue
+		}
+		if pricingruntime.Global.LoadedRevision() > row.CommittedPricingRevision {
+			errs = append(errs, fmt.Errorf("manifest %s refuses memory revision downgrade", row.ManifestHash))
+			continue
+		}
+		gen, err := model.BuildShadowPricingGenerationExact(row.CommittedPricingRevision, row.OfficialSnapshotID)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("manifest %s exact generation build: %w", row.ManifestHash, err))
+			continue
+		}
+		if pricingCutoverRecoveryAfterBuildTestHook != nil {
+			pricingCutoverRecoveryAfterBuildTestHook(row)
+		}
+		match, state, err = pricingCutoverActiveMatches(&row)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if !match {
+			if err := markPricingCutoverSuperseded(&row, state); err != nil {
+				errs = append(errs, err)
+			}
+			continue
+		}
+		if err := pricingCutoverPublisher.Publish(ctx, gen); err != nil {
+			_ = model.MarkAppliedPricingManifestPublishResult(row.ManifestHash, false, err.Error())
+			errs = append(errs, fmt.Errorf("manifest %s publish: %w", row.ManifestHash, err))
+			continue
+		}
+		if err := model.MarkAppliedPricingManifestPublishResult(row.ManifestHash, true, ""); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		recovered++
+	}
+	return recovered, errors.Join(errs...)
+}
+
+// RollbackPricingCutover restores the exact pre-apply local, policy, task, and
+// active pointer state under a strictly larger pricing revision, then publishes it.
+func RollbackPricingCutover(ctx context.Context, req PricingCutoverRollbackRequest, provider LogEvidenceProvider) (*PricingCutoverApplyResult, error) {
+	if err := model.RequirePricingCutoverApplySchema(); err != nil {
+		return nil, err
+	}
+	if err := validatePricingCutoverRollbackRequest(req); err != nil {
+		return nil, err
+	}
+	applied, err := model.GetAppliedPricingManifestByHash(req.ManifestHash)
+	if err != nil {
+		return nil, err
+	}
+	if applied.SelectionHash != req.SelectionHash || applied.BackupReference != req.BackupReference {
+		return nil, fmt.Errorf("%w: manifest selection or backup reference mismatch", model.ErrPricingCutoverRollback)
+	}
+	if applied.Status == model.AppliedPricingManifestStatusRolledBack {
+		return &PricingCutoverApplyResult{Applied: applied, Published: true, RolledBack: true}, nil
+	}
+	if applied.Status == model.AppliedPricingManifestStatusRollbackPublishPending {
+		return &PricingCutoverApplyResult{Applied: applied, PublishPending: true, RolledBack: true}, fmt.Errorf("%w: manifest=%s revision=%d", ErrPricingCutoverPublishPending, applied.ManifestHash, applied.CommittedPricingRevision)
+	}
+	if applied.Status != model.AppliedPricingManifestStatusSucceeded && applied.Status != model.AppliedPricingManifestStatusCommittedPublishPending {
+		return nil, fmt.Errorf("%w: status=%s", model.ErrPricingCutoverRollback, applied.Status)
+	}
+	if provider == nil {
+		return nil, fmt.Errorf("%w: log evidence provider is required", model.ErrPricingCutoverRollback)
+	}
+	leaseOwner, err := newPricingCutoverLeaseOwner(req.Actor, req.ManifestHash+req.ConfirmationToken)
+	if err != nil {
+		return nil, err
+	}
+	lease, err := model.AcquirePricingMaintenanceLease(leaseOwner, model.PricingMaintenancePurposeCutover, req.Reason, model.PricingMaintenanceLeaseDefaultTTLSeconds)
+	if err != nil {
+		return nil, err
+	}
+	defer func(owner, token string) { _ = model.ReleasePricingMaintenanceLease(owner, token) }(lease.Owner, lease.LeaseToken)
+	initialEvidence, err := sampleExactPricingCutoverEvidence(ctx, provider, rollbackExpectationEvidence(req.LogEvidenceExpectation))
+	if err != nil {
+		return nil, err
+	}
+	finalEvidence, err := sampleExactPricingCutoverEvidence(ctx, provider, initialEvidence)
+	if err != nil {
+		return nil, err
+	}
+	if pricingCutoverBeforePrimaryTxTestHook != nil {
+		pricingCutoverBeforePrimaryTxTestHook()
+	}
+
+	var rolledBack *model.AppliedPricingManifest
+	err = model.DB.Transaction(func(tx *gorm.DB) error {
+		if pricingCutoverPrimaryTxActiveTestHook != nil {
+			pricingCutoverPrimaryTxActiveTestHook(true)
+			defer pricingCutoverPrimaryTxActiveTestHook(false)
+		}
+		if err := model.LockPricingRuntimeAuthorityTx(tx, "pricing_cutover_rollback"); err != nil {
+			return err
+		}
+		if err := validatePricingCutoverLeaseTx(tx, lease); err != nil {
+			return err
+		}
+		var current model.AppliedPricingManifest
+		if err := tx.Where("id = ?", applied.ID).First(&current).Error; err != nil {
+			return err
+		}
+		if current.Status == model.AppliedPricingManifestStatusRolledBack {
+			rolledBack = &current
+			return nil
+		}
+		if current.Status != applied.Status || current.SelectionHash != req.SelectionHash || current.BackupReference != req.BackupReference {
+			return fmt.Errorf("%w: applied record changed", model.ErrPricingCutoverRollback)
+		}
+		var state model.PricingRuntimeState
+		if err := tx.Where("id = ?", model.PricingRuntimeStateSingletonID).First(&state).Error; err != nil {
+			return err
+		}
+		if state.Revision != req.ExpectedCurrentRevision || state.Revision != current.CommittedPricingRevision ||
+			strings.TrimSpace(state.ActiveOfficialSnapshotID) != strings.TrimSpace(current.OfficialSnapshotID) {
+			return fmt.Errorf("%w: current runtime revision or pointer changed", model.ErrPricingCutoverRollback)
+		}
+		snapshot, err := model.UnmarshalRollbackSnapshot(current.RollbackSnapshotJSON)
+		if err != nil {
+			return err
+		}
+		before, err := capturePricingCutoverForbiddenCounts(tx, pricingCutoverRollbackTargetNames(snapshot))
+		if err != nil {
+			return err
+		}
+		targetRevision := state.Revision + 1
+		if err := model.RestoreOverridesSnapshotTx(tx, snapshot.Overrides, req.Actor, targetRevision); err != nil {
+			return err
+		}
+		if err := model.RestorePoliciesSnapshotTx(tx, snapshot.Policies, req.Actor, targetRevision); err != nil {
+			return err
+		}
+		for _, capture := range snapshot.TaskCaptures {
+			if err := model.RestoreTaskBillingContextTx(tx, capture.TaskRowID, capture.PreviousBillingJSON); err != nil {
+				return err
+			}
+		}
+		if err := tx.Model(&model.PricingRuntimeState{}).Where("id = ?", model.PricingRuntimeStateSingletonID).
+			Update("active_official_snapshot_id", snapshot.OfficialSnapshotID).Error; err != nil {
+			return err
+		}
+		newRevision, err := model.BumpPricingRuntimeRevisionTx(tx)
+		if err != nil {
+			return err
+		}
+		if newRevision != targetRevision || newRevision <= current.CommittedPricingRevision {
+			return fmt.Errorf("%w: rollback revision did not strictly increase", model.ErrPricingCutoverRollback)
+		}
+		after, err := capturePricingCutoverForbiddenCounts(tx, pricingCutoverRollbackTargetNames(snapshot))
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(before.Tables, after.Tables) || before.NonTargetOverrides != after.NonTargetOverrides {
+			return fmt.Errorf("%w: forbidden counts changed during rollback", model.ErrPricingCutoverRollback)
+		}
+		var storedEvidence pricingCutoverStoredEvidence
+		if err := common.Unmarshal([]byte(current.EvidenceJSON), &storedEvidence); err != nil {
+			return err
+		}
+		storedEvidence.RollbackInitialEvidence = &initialEvidence
+		storedEvidence.RollbackFinalEvidence = &finalEvidence
+		storedEvidence.RollbackActor = strings.TrimSpace(req.Actor)
+		storedEvidence.RollbackReason = strings.TrimSpace(req.Reason)
+		rollbackEvidenceJSON, err := common.Marshal(storedEvidence)
+		if err != nil {
+			return err
+		}
+		now := common.GetTimestamp()
+		if err := tx.Model(&current).Updates(map[string]any{
+			"status":                     model.AppliedPricingManifestStatusRollbackPublishPending,
+			"committed_pricing_revision": newRevision, "official_snapshot_id": snapshot.OfficialSnapshotID,
+			"publish_error": "", "rolled_back_by_manifest_id": current.ID,
+			"actor": strings.TrimSpace(req.Actor), "reason": strings.TrimSpace(req.Reason),
+			"evidence_json": string(rollbackEvidenceJSON), "updated_at": now,
+		}).Error; err != nil {
+			return err
+		}
+		current.Status = model.AppliedPricingManifestStatusRollbackPublishPending
+		current.CommittedPricingRevision = newRevision
+		current.OfficialSnapshotID = snapshot.OfficialSnapshotID
+		current.Actor = strings.TrimSpace(req.Actor)
+		current.Reason = strings.TrimSpace(req.Reason)
+		current.UpdatedAt = now
+		rolledBack = &current
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if rolledBack.Status == model.AppliedPricingManifestStatusRolledBack {
+		return &PricingCutoverApplyResult{Applied: rolledBack, Published: true, RolledBack: true}, nil
+	}
+	result, err := publishPricingCutoverCommit(ctx, rolledBack)
+	if result != nil {
+		result.RolledBack = true
+	}
+	return result, err
+}
+
+func validatePricingCutoverApprovedPlan(req *PricingCutoverApplyRequest, plan *PricingCutoverDryRunPlan) error {
+	if err := ValidatePricingCutoverApplyRequest(req); err != nil {
+		return err
+	}
+	if plan == nil || plan.SchemaVersion != PricingCutoverDryRunPlanSchemaV1 {
+		return cutoverValidationError("approved dry-run plan is required")
+	}
+	hash, err := hashPricingCutoverDryRunPlan(plan)
+	if err != nil || hash != plan.PlanHash || !isCanonicalPricingCutoverHash(plan.PlanHash) {
+		return cutoverValidationError("approved plan hash mismatch")
+	}
+	if plan.ManifestHash != req.ManifestHash || plan.BackupReference != req.BackupReference ||
+		plan.ConfirmationPhrase != req.ConfirmationPhrase || plan.ConfirmationToken != req.ConfirmationToken ||
+		plan.Actor != req.Actor || plan.Reason != req.Reason {
+		return cutoverValidationError("approved plan envelope differs from request")
+	}
+	if !plan.RequiresFinalStateRecheck || !plan.RequiresFinalLogEvidenceRecheck {
+		return cutoverValidationError("approved plan lacks final recheck gates")
+	}
+	for _, gate := range plan.Gates {
+		if !gate.Passed {
+			return cutoverValidationError("approved plan contains failed gate")
+		}
+	}
+	return nil
+}
+
+func sampleExactPricingCutoverEvidence(ctx context.Context, provider LogEvidenceProvider, expected PricingCutoverLogEvidence) (PricingCutoverLogEvidence, error) {
+	evidence, err := provider.SamplePricingCutoverLogEvidence(ctx)
+	if err != nil {
+		return PricingCutoverLogEvidence{}, fmt.Errorf("%w: provider sampling failed", ErrPricingCutoverLogEvidence)
+	}
+	if evidence.Status != PricingCutoverLogEvidenceKnown || !reflect.DeepEqual(evidence, expected) {
+		return PricingCutoverLogEvidence{}, fmt.Errorf("%w: evidence drift", ErrPricingCutoverLogEvidence)
+	}
+	return evidence, nil
+}
+
+func rollbackExpectationEvidence(expectation PricingCutoverLogEvidenceExpectation) PricingCutoverLogEvidence {
+	return PricingCutoverLogEvidence{
+		Status: expectation.Status, Fingerprint: expectation.Fingerprint, Count: expectation.Count,
+		Watermark: expectation.Watermark, QuiescenceMode: expectation.QuiescenceMode,
+		UsageIndexFingerprint: expectation.UsageIndexFingerprint,
+	}
+}
+
+func validatePricingCutoverRollbackRequest(req PricingCutoverRollbackRequest) error {
+	if !isCanonicalPricingCutoverHash(req.ManifestHash) || !isCanonicalPricingCutoverHash(req.SelectionHash) {
+		return fmt.Errorf("%w: canonical manifest and selection hashes are required", model.ErrPricingCutoverRollback)
+	}
+	if err := model.ValidatePricingCutoverBackupReference(req.BackupReference); err != nil {
+		return fmt.Errorf("%w: backup reference rejected", model.ErrPricingCutoverRollback)
+	}
+	if err := model.ValidatePricingCutoverConfirmation(req.ConfirmationPhrase, req.ConfirmationToken); err != nil {
+		return fmt.Errorf("%w: confirmation rejected", model.ErrPricingCutoverRollback)
+	}
+	if strings.TrimSpace(req.Actor) == "" || strings.TrimSpace(req.Reason) == "" || req.ExpectedCurrentRevision <= 0 {
+		return fmt.Errorf("%w: actor, reason, and current revision are required", model.ErrPricingCutoverRollback)
+	}
+	expected := rollbackExpectationEvidence(req.LogEvidenceExpectation)
+	if expected.Status != PricingCutoverLogEvidenceKnown || !isCanonicalPricingCutoverHash(expected.Fingerprint) ||
+		expected.Count < 0 || strings.TrimSpace(expected.Watermark) == "" || strings.TrimSpace(expected.QuiescenceMode) == "" ||
+		!isCanonicalPricingCutoverHash(expected.UsageIndexFingerprint) {
+		return fmt.Errorf("%w: exact LOG evidence gates are required", model.ErrPricingCutoverRollback)
+	}
+	return nil
+}
+
+func newPricingCutoverLeaseOwner(actor, identity string) (string, error) {
+	nonce, err := common.GenerateRandomCharsKey(12)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(actor) + "\n" + strings.TrimSpace(identity) + "\n" + nonce))
+	return fmt.Sprintf("pricing-cutover:%x", sum[:16]), nil
+}
+
+func validatePricingCutoverLeaseTx(tx *gorm.DB, lease *model.PricingMaintenanceLease) error {
+	if lease == nil {
+		return model.ErrPricingMaintenanceLeaseTokenMismatch
+	}
+	var current model.PricingMaintenanceLease
+	if err := tx.Where("id = ?", model.PricingMaintenanceLeaseSingletonID).First(&current).Error; err != nil {
+		return err
+	}
+	if current.Owner != lease.Owner || current.LeaseToken != lease.LeaseToken || current.Purpose != model.PricingMaintenancePurposeCutover || current.LockedUntil < common.GetTimestamp() {
+		return model.ErrPricingMaintenanceLeaseTokenMismatch
+	}
+	return nil
+}
+
+func pricingCutoverIdempotentResult(manifestHash, selectionHash, planHash string) (*PricingCutoverApplyResult, error) {
+	item, err := model.GetAppliedPricingManifestByHash(manifestHash)
+	if errors.Is(err, model.ErrPricingCutoverNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return pricingCutoverExistingResult(item, selectionHash, planHash)
+}
+
+func pricingCutoverIdempotentResultTx(tx *gorm.DB, manifestHash, selectionHash, planHash string) (*PricingCutoverApplyResult, error) {
+	var item model.AppliedPricingManifest
+	err := tx.Where("manifest_hash = ?", manifestHash).First(&item).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return pricingCutoverExistingResult(&item, selectionHash, planHash)
+}
+
+func pricingCutoverExistingResult(item *model.AppliedPricingManifest, selectionHash, planHash string) (*PricingCutoverApplyResult, error) {
+	if item.SelectionHash != selectionHash {
+		return nil, fmt.Errorf("%w: same manifest has a different selection", model.ErrPricingCutoverSelection)
+	}
+	var stored pricingCutoverStoredEvidence
+	if err := common.Unmarshal([]byte(item.EvidenceJSON), &stored); err != nil || stored.PlanHash != planHash {
+		return nil, fmt.Errorf("%w: same manifest has a different approved plan", model.ErrPricingCutoverSelection)
+	}
+	switch item.Status {
+	case model.AppliedPricingManifestStatusSucceeded:
+		return &PricingCutoverApplyResult{Applied: item, Published: true}, nil
+	case model.AppliedPricingManifestStatusCommittedPublishPending:
+		return &PricingCutoverApplyResult{Applied: item, PublishPending: true}, nil
+	case model.AppliedPricingManifestStatusPrepared:
+		return nil, fmt.Errorf("%w: prepared record is not a completed apply", model.ErrPricingCutoverIdempotent)
+	default:
+		return nil, fmt.Errorf("%w: manifest status=%s", model.ErrPricingCutoverIdempotent, item.Status)
+	}
+}
+
+func applyPricingCutoverActionTx(tx *gorm.DB, action PricingCutoverPlannedAction, actor string, revision int64) error {
+	switch action.Action {
+	case CutoverActionMaterializeLocal:
+		if action.Source == CutoverSourceAliasConflict {
+			return nil
+		}
+		if action.CompleteConfig == nil {
+			return fmt.Errorf("%w: complete local config missing for %s", model.ErrPricingCutoverManifestDrift, action.ModelName)
+		}
+		hash, err := model.ModelPricingConfigHash(*action.CompleteConfig)
+		if err != nil || hash != action.ConfigHash {
+			return fmt.Errorf("%w: config hash changed for %s", model.ErrPricingCutoverManifestDrift, action.ModelName)
+		}
+		_, err = model.WriteLocalCompletePriceForCutoverTx(tx, model.LocalPriceWriteOptions{
+			CanonicalModelID: action.CanonicalTarget, Config: *action.CompleteConfig,
+			Origin: model.ModelPricingOverrideOriginCutover, Actor: actor,
+			CandidateHash: action.CandidateID, Reason: model.ModelPricingRevisionReasonCutover,
+		}, revision)
+		return err
+	case CutoverActionKeepOfficial, CutoverActionReview, CutoverActionDrainTask, CutoverActionSeedPolicy,
+		CutoverActionCollapseAlias, CutoverActionResolveConflict:
+		return nil
+	default:
+		return fmt.Errorf("%w: unsupported planned action %s", model.ErrPricingCutoverSelection, action.Action)
+	}
+}
+
+func applyPricingCutoverAliasTx(tx *gorm.DB, alias PricingCutoverPlannedAlias, actor string, revision int64) error {
+	if alias.Action != CutoverActionCollapseAlias && alias.Action != CutoverActionResolveConflict {
+		return fmt.Errorf("%w: unsupported alias action", model.ErrPricingCutoverSelection)
+	}
+	if alias.CompleteConfig == nil {
+		return fmt.Errorf("%w: alias winner config missing", model.ErrPricingCutoverManifestDrift)
+	}
+	hash, err := model.ModelPricingConfigHash(*alias.CompleteConfig)
+	if err != nil || hash != alias.ConfigHash {
+		return fmt.Errorf("%w: alias winner config hash changed", model.ErrPricingCutoverManifestDrift)
+	}
+	if _, err := model.WriteLocalCompletePriceForCutoverTx(tx, model.LocalPriceWriteOptions{
+		CanonicalModelID: alias.CanonicalModelName, Config: *alias.CompleteConfig,
+		Origin: model.ModelPricingOverrideOriginCutover, Actor: actor,
+		CandidateHash: alias.CandidateID, Reason: model.ModelPricingRevisionReasonCutover,
+	}, revision); err != nil {
+		return err
+	}
+	_, err = model.DeleteLocalPriceForCutoverTx(tx, alias.AliasModelName, actor, revision)
+	return err
+}
+
+func capturePricingCutoverTasksTx(tx *gorm.DB, planned []model.PricingCutoverTaskCapture, revision int64) ([]model.PricingCutoverTaskCapture, error) {
+	out := make([]model.PricingCutoverTaskCapture, 0, len(planned))
+	for _, capture := range planned {
+		var task model.Task
+		if err := tx.Where("id = ?", capture.TaskRowID).First(&task).Error; err != nil {
+			return nil, err
+		}
+		status := strings.TrimSpace(string(task.Status))
+		if status == string(model.TaskStatusSuccess) || status == string(model.TaskStatusFailure) || status == string(model.TaskStatusUnknown) {
+			return nil, fmt.Errorf("%w: task %d settled before apply", model.ErrPricingCutoverManifestDrift, task.ID)
+		}
+		modelName := strings.TrimSpace(task.Properties.OriginModelName)
+		if modelName == "" {
+			modelName = strings.TrimSpace(task.Properties.UpstreamModelName)
+		}
+		if modelName == "" && task.PrivateData.BillingContext != nil {
+			modelName = strings.TrimSpace(task.PrivateData.BillingContext.OriginModelName)
+		}
+		if task.TaskID != capture.TaskID || modelName != capture.ModelName {
+			return nil, fmt.Errorf("%w: task %d identity changed", model.ErrPricingCutoverManifestDrift, task.ID)
+		}
+		canonical, err := model.ResolveCanonicalModelIDTx(tx, modelName)
+		if err != nil || canonical != capture.CanonicalModelID {
+			return nil, fmt.Errorf("%w: task %d canonical identity changed", model.ErrPricingCutoverManifestDrift, task.ID)
+		}
+		if bc := task.PrivateData.BillingContext; bc != nil {
+			var cfg *model.ModelPricingConfig
+			if bc.PerCallBilling || bc.ModelPrice > 0 {
+				candidate := model.ModelPricingConfig{Mode: model.ModelPricingModePerRequest, Price: &bc.ModelPrice}
+				cfg = &candidate
+			} else if bc.ModelRatio > 0 {
+				candidate := model.ModelPricingConfig{Mode: model.ModelPricingModePerToken, Ratio: &bc.ModelRatio}
+				cfg = &candidate
+			}
+			if cfg != nil {
+				complete, normalizeErr := model.NormalizeCompleteModelPricingConfig(*cfg)
+				if normalizeErr != nil {
+					return nil, normalizeErr
+				}
+				hash, hashErr := model.ModelPricingConfigHash(complete)
+				if hashErr != nil || hash != capture.ConfigHash {
+					return nil, fmt.Errorf("%w: task %d pricing capture changed", model.ErrPricingCutoverManifestDrift, task.ID)
+				}
+			}
+		}
+		privateJSON, err := common.Marshal(task.PrivateData)
+		if err != nil {
+			return nil, err
+		}
+		capture.PreviousBillingJSON = string(privateJSON)
+		capture.PricingRevision = revision
+		out = append(out, capture)
+	}
+	return out, nil
+}
+
+func capturePricingCutoverForbiddenCounts(tx *gorm.DB, targets []string) (pricingCutoverForbiddenCounts, error) {
+	counts := pricingCutoverForbiddenCounts{Tables: map[string]int64{}}
+	tables := []struct {
+		name string
+		row  any
+	}{
+		{"channels", &model.Channel{}}, {"abilities", &model.Ability{}},
+		{"provider_groups", &model.ProviderGroup{}}, {"provider_group_channels", &model.ProviderGroupChannel{}},
+		{"tokens", &model.Token{}}, {"official_model_prices", &model.OfficialModelPrice{}},
+		{"options", &model.Option{}}, {"models", &model.Model{}}, {"catalog_model_aliases", &model.CatalogModelAlias{}},
+	}
+	for _, table := range tables {
+		if !tx.Migrator().HasTable(table.row) {
+			counts.Tables[table.name] = -1
+			continue
+		}
+		var count int64
+		if err := tx.Model(table.row).Count(&count).Error; err != nil {
+			return counts, err
+		}
+		counts.Tables[table.name] = count
+	}
+	query := tx.Model(&model.ModelPricingOverride{})
+	if len(targets) > 0 {
+		query = query.Where("model_name NOT IN ?", targets)
+	}
+	if err := query.Count(&counts.NonTargetOverrides).Error; err != nil {
+		return counts, err
+	}
+	return counts, nil
+}
+
+func pricingCutoverTargetNames(plan *PricingCutoverDryRunPlan) []string {
+	set := map[string]struct{}{}
+	for _, action := range plan.Actions {
+		if action.Action == CutoverActionMaterializeLocal {
+			set[action.CanonicalTarget] = struct{}{}
+		}
+	}
+	for _, alias := range plan.Aliases {
+		set[alias.AliasModelName] = struct{}{}
+		set[alias.CanonicalModelName] = struct{}{}
+	}
+	return sortedPricingCutoverNames(set)
+}
+
+func pricingCutoverRollbackTargetNames(snapshot model.PricingCutoverRollbackSnapshot) []string {
+	set := map[string]struct{}{}
+	for _, row := range snapshot.Overrides {
+		set[row.ModelName] = struct{}{}
+	}
+	for _, name := range snapshot.DeletedAliasKeys {
+		set[name] = struct{}{}
+	}
+	for _, name := range snapshot.MaterializedModels {
+		set[name] = struct{}{}
+	}
+	return sortedPricingCutoverNames(set)
+}
+
+func sortedPricingCutoverNames(set map[string]struct{}) []string {
+	result := make([]string, 0, len(set))
+	for name := range set {
+		if name = strings.TrimSpace(name); name != "" {
+			result = append(result, name)
+		}
+	}
+	sort.Strings(result)
+	return result
+}
+
+func pricingCutoverDeletedAliases(plan *PricingCutoverDryRunPlan) []string {
+	set := map[string]struct{}{}
+	for _, alias := range plan.Aliases {
+		set[alias.AliasModelName] = struct{}{}
+	}
+	return sortedPricingCutoverNames(set)
+}
+
+func pricingCutoverMaterializedModels(plan *PricingCutoverDryRunPlan) []string {
+	set := map[string]struct{}{}
+	for _, action := range plan.Actions {
+		if action.Action == CutoverActionMaterializeLocal && action.Source != CutoverSourceAliasConflict {
+			set[action.CanonicalTarget] = struct{}{}
+		}
+	}
+	for _, alias := range plan.Aliases {
+		set[alias.CanonicalModelName] = struct{}{}
+	}
+	return sortedPricingCutoverNames(set)
+}
+
+func publishPricingCutoverCommit(ctx context.Context, applied *model.AppliedPricingManifest) (*PricingCutoverApplyResult, error) {
+	if applied == nil {
+		return nil, fmt.Errorf("applied pricing manifest is nil")
+	}
+	gen, err := model.BuildShadowPricingGenerationExact(applied.CommittedPricingRevision, applied.OfficialSnapshotID)
+	if err == nil {
+		err = pricingCutoverPublisher.Publish(ctx, gen)
+	}
+	if err != nil {
+		_ = model.MarkAppliedPricingManifestPublishResult(applied.ManifestHash, false, err.Error())
+		current, getErr := model.GetAppliedPricingManifestByHash(applied.ManifestHash)
+		if getErr == nil {
+			applied = current
+		}
+		return &PricingCutoverApplyResult{
+			Applied: applied, PublishPending: true,
+			RolledBack: applied.Status == model.AppliedPricingManifestStatusRollbackPublishPending,
+		}, fmt.Errorf("%w: manifest=%s revision=%d", ErrPricingCutoverPublishPending, applied.ManifestHash, applied.CommittedPricingRevision)
+	}
+	if err := model.MarkAppliedPricingManifestPublishResult(applied.ManifestHash, true, ""); err != nil {
+		return nil, err
+	}
+	current, err := model.GetAppliedPricingManifestByHash(applied.ManifestHash)
+	if err != nil {
+		return nil, err
+	}
+	return &PricingCutoverApplyResult{
+		Applied: current, Published: true,
+		RolledBack: current.Status == model.AppliedPricingManifestStatusRolledBack,
+	}, nil
+}
+
+func pricingCutoverActiveMatches(applied *model.AppliedPricingManifest) (bool, *model.PricingRuntimeState, error) {
+	state, err := model.GetPricingRuntimeState()
+	if err != nil {
+		return false, nil, err
+	}
+	if state == nil {
+		return false, nil, fmt.Errorf("pricing runtime state is nil")
+	}
+	return state.Revision == applied.CommittedPricingRevision &&
+		strings.TrimSpace(state.ActiveOfficialSnapshotID) == strings.TrimSpace(applied.OfficialSnapshotID), state, nil
+}
+
+func markPricingCutoverSuperseded(applied *model.AppliedPricingManifest, state *model.PricingRuntimeState) error {
+	detail := "superseded by missing active runtime state"
+	if state != nil {
+		detail = fmt.Sprintf("superseded: committed revision=%d snapshot=%s; active revision=%d snapshot=%s",
+			applied.CommittedPricingRevision, applied.OfficialSnapshotID, state.Revision, state.ActiveOfficialSnapshotID)
+	}
+	result := model.DB.Model(&model.AppliedPricingManifest{}).
+		Where("id = ? AND status = ?", applied.ID, applied.Status).
+		Updates(map[string]any{"status": model.AppliedPricingManifestStatusSuperseded, "publish_error": detail, "updated_at": common.GetTimestamp()})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return model.ErrPricingCutoverManifestDrift
+	}
+	return nil
+}
+
+// IsPricingCutoverPublishPending reports the typed post-commit recovery outcome.
+func IsPricingCutoverPublishPending(err error) bool {
+	return err != nil && errors.Is(err, ErrPricingCutoverPublishPending)
 }

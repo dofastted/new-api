@@ -27,6 +27,7 @@ const (
 
 	AppliedPricingManifestStatusSucceeded               = "succeeded"
 	AppliedPricingManifestStatusCommittedPublishPending = "committed_publish_pending"
+	AppliedPricingManifestStatusRollbackPublishPending  = "rollback_publish_pending"
 	AppliedPricingManifestStatusRolledBack              = "rolled_back"
 	AppliedPricingManifestStatusFailed                  = "failed"
 	AppliedPricingManifestStatusPrepared                = "prepared"
@@ -38,8 +39,8 @@ const (
 	// Default maintenance lease TTL when caller does not specify one.
 	PricingMaintenanceLeaseDefaultTTLSeconds int64 = 15 * 60
 
-	ModelPricingOverrideOriginCutover = "cutover"
-	ModelPricingRevisionReasonCutover = "cutover_apply"
+	ModelPricingOverrideOriginCutover  = "cutover"
+	ModelPricingRevisionReasonCutover  = "cutover_apply"
 	ModelPricingRevisionReasonRollback = "cutover_rollback"
 )
 
@@ -75,27 +76,27 @@ func (PricingMaintenanceLease) TableName() string { return "pricing_maintenance_
 
 // AppliedPricingManifest records one confirmed cutover apply (or rollback provenance).
 type AppliedPricingManifest struct {
-	ID                     int64  `json:"id" gorm:"primary_key"`
-	ManifestHash           string `json:"manifest_hash" gorm:"type:varchar(128);uniqueIndex"`
-	SchemaVersion          int    `json:"schema_version"`
-	BackupReference        string `json:"backup_reference" gorm:"type:varchar(512)"`
-	SelectionHash          string `json:"selection_hash" gorm:"type:varchar(128);index"`
-	Status                 string `json:"status" gorm:"type:varchar(64);index"`
-	Actor                  string `json:"actor" gorm:"type:varchar(128);index"`
-	Reason                 string `json:"reason" gorm:"type:varchar(255)"`
-	EvidenceJSON           string `json:"evidence_json" gorm:"type:text"`
-	CountsJSON             string `json:"counts_json" gorm:"type:text"`
-	RollbackSnapshotJSON   string `json:"rollback_snapshot_json" gorm:"type:longtext"`
-	SourceDBFingerprint    string `json:"source_db_fingerprint" gorm:"type:varchar(128)"`
-	LogDBFingerprint       string `json:"log_db_fingerprint" gorm:"type:varchar(128)"`
-	ExpectedPricingRevision int64 `json:"expected_pricing_revision" gorm:"bigint;index"`
-	CommittedPricingRevision int64 `json:"committed_pricing_revision" gorm:"bigint;index"`
-	OfficialSnapshotID     string `json:"official_snapshot_id" gorm:"type:varchar(64);index"`
-	PublishError           string `json:"publish_error" gorm:"type:text"`
-	RolledBackByManifestID int64  `json:"rolled_back_by_manifest_id" gorm:"bigint;index"`
-	CreatedAt              int64  `json:"created_at" gorm:"bigint;index"`
-	UpdatedAt              int64  `json:"updated_at" gorm:"bigint;index"`
-	CompletedAt            int64  `json:"completed_at" gorm:"bigint;index"`
+	ID                       int64  `json:"id" gorm:"primary_key"`
+	ManifestHash             string `json:"manifest_hash" gorm:"type:varchar(128);uniqueIndex"`
+	SchemaVersion            int    `json:"schema_version"`
+	BackupReference          string `json:"backup_reference" gorm:"type:varchar(512)"`
+	SelectionHash            string `json:"selection_hash" gorm:"type:varchar(128);index"`
+	Status                   string `json:"status" gorm:"type:varchar(64);index"`
+	Actor                    string `json:"actor" gorm:"type:varchar(128);index"`
+	Reason                   string `json:"reason" gorm:"type:varchar(255)"`
+	EvidenceJSON             string `json:"evidence_json" gorm:"type:text"`
+	CountsJSON               string `json:"counts_json" gorm:"type:text"`
+	RollbackSnapshotJSON     string `json:"rollback_snapshot_json" gorm:"type:longtext"`
+	SourceDBFingerprint      string `json:"source_db_fingerprint" gorm:"type:varchar(128)"`
+	LogDBFingerprint         string `json:"log_db_fingerprint" gorm:"type:varchar(128)"`
+	ExpectedPricingRevision  int64  `json:"expected_pricing_revision" gorm:"bigint;index"`
+	CommittedPricingRevision int64  `json:"committed_pricing_revision" gorm:"bigint;index"`
+	OfficialSnapshotID       string `json:"official_snapshot_id" gorm:"type:varchar(64);index"`
+	PublishError             string `json:"publish_error" gorm:"type:text"`
+	RolledBackByManifestID   int64  `json:"rolled_back_by_manifest_id" gorm:"bigint;index"`
+	CreatedAt                int64  `json:"created_at" gorm:"bigint;index"`
+	UpdatedAt                int64  `json:"updated_at" gorm:"bigint;index"`
+	CompletedAt              int64  `json:"completed_at" gorm:"bigint;index"`
 }
 
 func (AppliedPricingManifest) TableName() string { return "applied_pricing_manifests" }
@@ -118,27 +119,27 @@ func (item *AppliedPricingManifest) BeforeUpdate(_ *gorm.DB) error {
 
 // PricingCutoverRollbackSnapshot captures exact pre-apply primary state for data rollback.
 type PricingCutoverRollbackSnapshot struct {
-	PricingRevision      int64                         `json:"pricing_revision"`
-	OfficialSnapshotID   string                        `json:"official_snapshot_id"`
-	Overrides            []ModelPricingOverride        `json:"overrides"`
-	Policies             []BillingModifierPolicy        `json:"policies"`
-	PolicyRevisionsNote  string                        `json:"policy_revisions_note,omitempty"`
-	TaskCaptures         []PricingCutoverTaskCapture   `json:"task_captures"`
-	DeletedAliasKeys     []string                      `json:"deleted_alias_keys"`
-	MaterializedModels   []string                      `json:"materialized_models"`
-	PointerProvenance    string                        `json:"pointer_provenance"`
+	PricingRevision     int64                       `json:"pricing_revision"`
+	OfficialSnapshotID  string                      `json:"official_snapshot_id"`
+	Overrides           []ModelPricingOverride      `json:"overrides"`
+	Policies            []BillingModifierPolicy     `json:"policies"`
+	PolicyRevisionsNote string                      `json:"policy_revisions_note,omitempty"`
+	TaskCaptures        []PricingCutoverTaskCapture `json:"task_captures"`
+	DeletedAliasKeys    []string                    `json:"deleted_alias_keys"`
+	MaterializedModels  []string                    `json:"materialized_models"`
+	PointerProvenance   string                      `json:"pointer_provenance"`
 }
 
 // PricingCutoverTaskCapture freezes settlement identity for an unfinished task.
 type PricingCutoverTaskCapture struct {
-	TaskRowID            int64  `json:"task_row_id"`
-	TaskID               string `json:"task_id"`
-	ModelName            string `json:"model_name"`
-	CanonicalModelID     string `json:"canonical_model_id"`
-	ConfigHash           string `json:"config_hash"`
-	PolicyHash           string `json:"policy_hash"`
-	PricingRevision      int64  `json:"pricing_revision"`
-	PreviousBillingJSON  string `json:"previous_billing_json,omitempty"`
+	TaskRowID           int64  `json:"task_row_id"`
+	TaskID              string `json:"task_id"`
+	ModelName           string `json:"model_name"`
+	CanonicalModelID    string `json:"canonical_model_id"`
+	ConfigHash          string `json:"config_hash"`
+	PolicyHash          string `json:"policy_hash"`
+	PricingRevision     int64  `json:"pricing_revision"`
+	PreviousBillingJSON string `json:"previous_billing_json,omitempty"`
 }
 
 // PricingCutoverApplyEvidence is stored on the applied record for audit.
@@ -441,43 +442,62 @@ func GetAppliedPricingManifestByHash(manifestHash string) (*AppliedPricingManife
 	return &item, nil
 }
 
-// ListCommittedPublishPendingAppliedManifests returns apply records needing publish-only recovery.
+// ListCommittedPublishPendingAppliedManifests returns apply or rollback records
+// needing publish-only recovery.
 func ListCommittedPublishPendingAppliedManifests(limit int) ([]AppliedPricingManifest, error) {
 	if limit <= 0 {
 		limit = 20
 	}
 	var rows []AppliedPricingManifest
-	err := DB.Where("status = ?", AppliedPricingManifestStatusCommittedPublishPending).
-		Order("id ASC").Limit(limit).Find(&rows).Error
+	err := DB.Where("status IN ?", []string{
+		AppliedPricingManifestStatusCommittedPublishPending,
+		AppliedPricingManifestStatusRollbackPublishPending,
+	}).Order("id ASC").Limit(limit).Find(&rows).Error
 	return rows, err
 }
 
 // MarkAppliedPricingManifestPublishResult updates publish status without re-applying data.
+// Rollback publish recovery returns to rolled_back rather than succeeded.
 func MarkAppliedPricingManifestPublishResult(manifestHash string, published bool, publishErr string) error {
 	manifestHash = strings.TrimSpace(manifestHash)
 	if manifestHash == "" {
 		return fmt.Errorf("manifest hash is required")
+	}
+	var current AppliedPricingManifest
+	if err := DB.Where("manifest_hash = ?", manifestHash).First(&current).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrPricingCutoverNotFound
+		}
+		return err
 	}
 	now := common.GetTimestamp()
 	fields := map[string]any{
 		"updated_at": now,
 	}
 	if published {
-		fields["status"] = AppliedPricingManifestStatusSucceeded
+		if current.Status == AppliedPricingManifestStatusRollbackPublishPending {
+			fields["status"] = AppliedPricingManifestStatusRolledBack
+		} else {
+			fields["status"] = AppliedPricingManifestStatusSucceeded
+		}
 		fields["publish_error"] = ""
 		fields["completed_at"] = now
 	} else {
-		fields["status"] = AppliedPricingManifestStatusCommittedPublishPending
+		if current.Status == AppliedPricingManifestStatusRollbackPublishPending || current.Status == AppliedPricingManifestStatusRolledBack {
+			fields["status"] = AppliedPricingManifestStatusRollbackPublishPending
+		} else {
+			fields["status"] = AppliedPricingManifestStatusCommittedPublishPending
+		}
 		fields["publish_error"] = strings.TrimSpace(publishErr)
 	}
 	result := DB.Model(&AppliedPricingManifest{}).
-		Where("manifest_hash = ?", manifestHash).
+		Where("id = ? AND status = ?", current.ID, current.Status).
 		Updates(fields)
 	if result.Error != nil {
 		return result.Error
 	}
 	if result.RowsAffected == 0 {
-		return ErrPricingCutoverNotFound
+		return ErrPricingCutoverManifestDrift
 	}
 	return nil
 }
@@ -759,6 +779,18 @@ func RestoreOverridesSnapshotTx(tx *gorm.DB, snapshot []ModelPricingOverride, ac
 			return err
 		}
 	}
+	// The helper writes above create immutable rollback audits. Replace the live
+	// rows once more from the captured snapshot so provenance, versions, IDs,
+	// and timestamps are restored byte-for-byte rather than rewritten as new state.
+	if err := tx.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&ModelPricingOverride{}).Error; err != nil {
+		return err
+	}
+	for _, row := range snapshot {
+		item := row
+		if err := tx.Create(&item).Error; err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -827,6 +859,17 @@ func RestorePoliciesSnapshotTx(tx *gorm.DB, snapshot []BillingModifierPolicy, ac
 			if err := tx.Create(&audit).Error; err != nil {
 				return err
 			}
+		}
+	}
+	// Preserve the immutable audits emitted above, then restore the live policy
+	// rows exactly, including original actor, version, IDs, and timestamps.
+	if err := tx.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&BillingModifierPolicy{}).Error; err != nil {
+		return err
+	}
+	for _, row := range snapshot {
+		item := row
+		if err := tx.Create(&item).Error; err != nil {
+			return err
 		}
 	}
 	return nil
