@@ -129,20 +129,18 @@ func GeneratePricingCutoverManifest(opts PricingCutoverInventoryOptions) (*Prici
 		return nil, err
 	}
 
-	revision, err := model.GetPricingRuntimeRevision()
+	state, err := readPricingCutoverRuntimeStateReadOnly()
 	if err != nil {
 		return nil, err
 	}
-	snapshotID, err := model.GetActiveOfficialPricingSnapshotID()
-	if err != nil {
-		return nil, err
-	}
+	revision := state.Revision
+	snapshotID := strings.TrimSpace(state.ActiveOfficialSnapshotID)
 
 	overrides, err := model.GetAllModelPricingOverrides()
 	if err != nil {
 		return nil, err
 	}
-	officialRows, err := model.GetActiveOfficialPricingRows()
+	officialRows, err := loadActiveOfficialPricingRowsReadOnly(snapshotID)
 	if err != nil {
 		return nil, err
 	}
