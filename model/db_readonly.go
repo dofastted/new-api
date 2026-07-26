@@ -35,7 +35,7 @@ func InitDBReadOnly() error {
 	if common.DebugEnabled {
 		db = db.Debug()
 	}
-	if err := configureDBPool(db); err != nil {
+	if err := configureDBPool(db, dbType); err != nil {
 		_ = closeDBQuietly(db)
 		return err
 	}
@@ -74,7 +74,7 @@ func InitLogDBReadOnly() error {
 	if common.DebugEnabled {
 		db = db.Debug()
 	}
-	if err := configureDBPool(db); err != nil {
+	if err := configureDBPool(db, dbType); err != nil {
 		_ = closeDBQuietly(db)
 		return err
 	}
@@ -148,10 +148,22 @@ func chooseDBReadOnly(envName string, isLog bool) (*gorm.DB, common.DatabaseType
 	return db, common.DatabaseTypeSQLite, err
 }
 
-func configureDBPool(db *gorm.DB) error {
+// configureDBPool sizes the maintenance handle. MySQL SET SESSION READ ONLY is
+// connection-scoped; with MaxOpenConns potentially 1000, only the first pooled
+// connection would be protected. Pin MySQL maintenance pools to a single
+// connection and disable recycle so every query reuses the RO session.
+func configureDBPool(db *gorm.DB, dbType common.DatabaseType) error {
 	sqlDB, err := db.DB()
 	if err != nil {
 		return err
+	}
+	if dbType == common.DatabaseTypeMySQL {
+		sqlDB.SetMaxOpenConns(1)
+		sqlDB.SetMaxIdleConns(1)
+		// 0 disables recycle; a replaced connection would lack session RO flags.
+		sqlDB.SetConnMaxLifetime(0)
+		sqlDB.SetConnMaxIdleTime(0)
+		return nil
 	}
 	sqlDB.SetMaxIdleConns(common.GetEnvOrDefault("SQL_MAX_IDLE_CONNS", 100))
 	sqlDB.SetMaxOpenConns(common.GetEnvOrDefault("SQL_MAX_OPEN_CONNS", 1000))

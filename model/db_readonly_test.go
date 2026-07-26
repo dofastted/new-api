@@ -1,9 +1,17 @@
 package model
 
 import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -13,6 +21,7 @@ import (
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	gormmysql "gorm.io/driver/mysql"
 	"gorm.io/gorm"
 )
 
@@ -47,6 +56,111 @@ func TestDialectReadOnlySessionSQLContracts(t *testing.T) {
 		"SET default_transaction_read_only = on",
 	}, postgresReadOnlySessionStatements())
 	assert.Equal(t, []string{"PRAGMA query_only = ON"}, sqliteReadOnlySessionStatements())
+}
+
+func TestConfigureDBPoolMySQLSingleConnection(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s_mysql_pool?mode=memory&cache=shared", t.Name())), &gorm.Config{})
+	require.NoError(t, err)
+
+	// Even if app pool env is huge, MySQL maintenance must pin to 1.
+	t.Setenv("SQL_MAX_OPEN_CONNS", "1000")
+	t.Setenv("SQL_MAX_IDLE_CONNS", "100")
+	t.Setenv("SQL_MAX_LIFETIME", "60")
+
+	require.NoError(t, configureDBPool(db, common.DatabaseTypeMySQL))
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	require.Equal(t, 1, sqlDB.Stats().MaxOpenConnections)
+
+	// Warm one connection, then hammer concurrent queries — no second open.
+	require.NoError(t, sqlDB.Ping())
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = sqlDB.Ping()
+			_ = db.Exec("SELECT 1")
+		}()
+	}
+	wg.Wait()
+	stats := sqlDB.Stats()
+	assert.Equal(t, 1, stats.MaxOpenConnections)
+	assert.LessOrEqual(t, stats.OpenConnections, 1)
+	// ConnMaxLifetime/IdleTime are not exposed by database/sql stats; configureDBPool
+	// sets both to 0 for MySQL so the protected session cannot be recycled.
+}
+
+func TestConfigureDBPoolNonMySQLKeepsEnvDefaults(t *testing.T) {
+	t.Setenv("SQL_MAX_OPEN_CONNS", "17")
+	t.Setenv("SQL_MAX_IDLE_CONNS", "9")
+	t.Setenv("SQL_MAX_LIFETIME", "30")
+
+	for _, dbType := range []common.DatabaseType{
+		common.DatabaseTypeSQLite,
+		common.DatabaseTypePostgreSQL,
+		common.DatabaseTypeClickHouse,
+	} {
+		dbType := dbType
+		t.Run(string(dbType), func(t *testing.T) {
+			db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s_%s?mode=memory&cache=shared", t.Name(), dbType)), &gorm.Config{})
+			require.NoError(t, err)
+			require.NoError(t, configureDBPool(db, dbType))
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			assert.Equal(t, 17, sqlDB.Stats().MaxOpenConnections)
+		})
+	}
+}
+
+func TestMySQLReadOnlySessionMockPoolContract(t *testing.T) {
+	mock := &mysqlROMockDriver{failSession: false}
+	rawDB := sql.OpenDB(dsnConnector{drv: mock, dsn: "mock"})
+	t.Cleanup(func() { _ = rawDB.Close() })
+
+	db, err := gorm.Open(gormmysql.New(gormmysql.Config{
+		Conn:                      rawDB,
+		SkipInitializeWithVersion: true,
+	}), &gorm.Config{PrepareStmt: false})
+	require.NoError(t, err)
+
+	require.NoError(t, configureDBPool(db, common.DatabaseTypeMySQL))
+	require.NoError(t, enforceReadOnlySession(db, common.DatabaseTypeMySQL))
+
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	require.Equal(t, 1, sqlDB.Stats().MaxOpenConnections)
+
+	// Subsequent queries must reuse the single protected connection.
+	for range 8 {
+		require.NoError(t, db.Exec("SELECT 1").Error)
+	}
+	stats := sqlDB.Stats()
+	assert.LessOrEqual(t, stats.OpenConnections, 1)
+	assert.Equal(t, int64(1), mock.opens.Load(), "readonly mysql must not open a second connection")
+	assert.GreaterOrEqual(t, mock.sessionSets.Load(), int64(2), "both MySQL session RO statements must run")
+}
+
+func TestMySQLReadOnlySessionSetupFailureFailsClosed(t *testing.T) {
+	mock := &mysqlROMockDriver{failSession: true}
+	rawDB := sql.OpenDB(dsnConnector{drv: mock, dsn: "mock-fail"})
+	t.Cleanup(func() { _ = rawDB.Close() })
+
+	db, err := gorm.Open(gormmysql.New(gormmysql.Config{
+		Conn:                      rawDB,
+		SkipInitializeWithVersion: true,
+	}), &gorm.Config{PrepareStmt: false})
+	require.NoError(t, err)
+
+	// Mirror InitDBReadOnly ordering: pool first, then session flags.
+	require.NoError(t, configureDBPool(db, common.DatabaseTypeMySQL))
+	err = enforceReadOnlySession(db, common.DatabaseTypeMySQL)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "SET SESSION")
+
+	// Init path wraps the same failure and must not publish a writable handle.
+	// Simulate close-on-error the way InitDBReadOnly does.
+	_ = closeDBQuietly(db)
 }
 
 func TestInstallReadOnlyWriteGuardRejectsCreates(t *testing.T) {
@@ -237,4 +351,109 @@ func snapshotFileDB(t *testing.T, path string) map[string]string {
 		out[name] = fmt.Sprintf("count=%d,sum=%s", count, checksum)
 	}
 	return out
+}
+
+// mysqlROMockDriver is a minimal SQL mock that counts physical connections and
+// MySQL session RO statements for maintenance-pool contract tests.
+type mysqlROMockDriver struct {
+	opens       atomic.Int64
+	sessionSets atomic.Int64
+	failSession bool
+}
+
+func (d *mysqlROMockDriver) Open(name string) (driver.Conn, error) {
+	d.opens.Add(1)
+	return &mysqlROMockConn{drv: d}, nil
+}
+
+type dsnConnector struct {
+	drv driver.Driver
+	dsn string
+}
+
+func (c dsnConnector) Connect(context.Context) (driver.Conn, error) {
+	return c.drv.Open(c.dsn)
+}
+
+func (c dsnConnector) Driver() driver.Driver { return c.drv }
+
+type mysqlROMockConn struct {
+	drv *mysqlROMockDriver
+}
+
+func (c *mysqlROMockConn) Prepare(query string) (driver.Stmt, error) {
+	return &mysqlROMockStmt{conn: c, query: query}, nil
+}
+
+func (c *mysqlROMockConn) Close() error { return nil }
+
+func (c *mysqlROMockConn) Begin() (driver.Tx, error) { return mysqlROMockTx{}, nil }
+
+func (c *mysqlROMockConn) Ping(context.Context) error { return nil }
+
+func (c *mysqlROMockConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	return c.exec(query)
+}
+
+func (c *mysqlROMockConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	return c.query(query)
+}
+
+func (c *mysqlROMockConn) exec(query string) (driver.Result, error) {
+	upper := strings.ToUpper(query)
+	if strings.Contains(upper, "SET SESSION") {
+		c.drv.sessionSets.Add(1)
+		if c.drv.failSession {
+			return nil, errors.New("mock: SET SESSION refused")
+		}
+		return driver.RowsAffected(0), nil
+	}
+	return driver.RowsAffected(0), nil
+}
+
+func (c *mysqlROMockConn) query(string) (driver.Rows, error) {
+	return &mysqlROMockRows{cols: []string{"1"}, values: []driver.Value{int64(1)}}, nil
+}
+
+type mysqlROMockStmt struct {
+	conn  *mysqlROMockConn
+	query string
+}
+
+func (s *mysqlROMockStmt) Close() error  { return nil }
+func (s *mysqlROMockStmt) NumInput() int { return -1 }
+
+func (s *mysqlROMockStmt) Exec(args []driver.Value) (driver.Result, error) {
+	return s.conn.exec(s.query)
+}
+
+func (s *mysqlROMockStmt) Query(args []driver.Value) (driver.Rows, error) {
+	return s.conn.query(s.query)
+}
+
+type mysqlROMockTx struct{}
+
+func (mysqlROMockTx) Commit() error   { return nil }
+func (mysqlROMockTx) Rollback() error { return nil }
+
+type mysqlROMockRows struct {
+	cols   []string
+	values []driver.Value
+	done   bool
+}
+
+func (r *mysqlROMockRows) Columns() []string { return r.cols }
+func (r *mysqlROMockRows) Close() error      { return nil }
+
+func (r *mysqlROMockRows) Next(dest []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	r.done = true
+	for i := range dest {
+		if i < len(r.values) {
+			dest[i] = r.values[i]
+		}
+	}
+	return nil
 }
