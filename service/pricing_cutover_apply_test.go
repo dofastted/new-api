@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"strings"
@@ -107,6 +108,7 @@ func installPricingCutoverApplyTestHooks(t *testing.T) {
 	pricingCutoverBeforePrimaryTxTestHook = nil
 	pricingCutoverTxFailureTestHook = nil
 	pricingCutoverRecoveryAfterBuildTestHook = nil
+	pricingCutoverDirectAfterBuildTestHook = nil
 	pricingCutoverPrimaryTxActiveTestHook = nil
 	pricingruntime.Global.ClearForTest()
 	t.Cleanup(func() {
@@ -114,6 +116,7 @@ func installPricingCutoverApplyTestHooks(t *testing.T) {
 		pricingCutoverBeforePrimaryTxTestHook = nil
 		pricingCutoverTxFailureTestHook = nil
 		pricingCutoverRecoveryAfterBuildTestHook = nil
+		pricingCutoverDirectAfterBuildTestHook = nil
 		pricingCutoverPrimaryTxActiveTestHook = nil
 		pricingruntime.Global.ClearForTest()
 	})
@@ -236,13 +239,16 @@ func newPricingCutoverDryRunRequest(t *testing.T) (*PricingCutoverApplyRequest, 
 
 	var logCount int64
 	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Count(&logCount).Error)
+	usageIndex, err := fingerprintLogUsageIndex(model.LOG_DB)
+	require.NoError(t, err)
 	evidence := PricingCutoverLogEvidence{
 		Status:                PricingCutoverLogEvidenceKnown,
 		Fingerprint:           manifest.LogDBFingerprint,
 		Count:                 logCount,
 		Watermark:             "logs:max-id=0",
-		QuiescenceMode:        "maintenance_read_only",
-		UsageIndexFingerprint: manifest.LogDBFingerprint,
+		QuiescenceMode:        PricingCutoverQuiescenceSamePrimaryFenced,
+		UsageIndexFingerprint: usageIndex,
+		ActiveWriters:         0,
 	}
 	req := &PricingCutoverApplyRequest{
 		SchemaVersion:                 PricingCutoverApplyRequestSchemaV1,
@@ -264,6 +270,7 @@ func newPricingCutoverDryRunRequest(t *testing.T) (*PricingCutoverApplyRequest, 
 			Status: evidence.Status, Fingerprint: evidence.Fingerprint,
 			Count: evidence.Count, Watermark: evidence.Watermark,
 			QuiescenceMode: evidence.QuiescenceMode, UsageIndexFingerprint: evidence.UsageIndexFingerprint,
+			ActiveWriters: evidence.ActiveWriters,
 		},
 	}
 	rebuildPricingCutoverSelections(t, req)
@@ -1168,21 +1175,232 @@ func TestDBPricingCutoverLogEvidenceProviderSamplesCurrentLOGState(t *testing.T)
 	require.NoError(t, model.LOG_DB.Create(&model.Log{Id: 10, ModelName: "model-a"}).Error)
 	manifest, err := GeneratePricingCutoverManifest(PricingCutoverInventoryOptions{})
 	require.NoError(t, err)
+	usageIndex, err := fingerprintLogUsageIndex(model.LOG_DB)
+	require.NoError(t, err)
 
-	evidence, err := (DBPricingCutoverLogEvidenceProvider{QuiescenceMode: "maintenance_read_only"}).SamplePricingCutoverLogEvidence(context.Background())
+	evidence, err := (DBPricingCutoverLogEvidenceProvider{QuiescenceMode: PricingCutoverQuiescenceSamePrimaryFenced}).SamplePricingCutoverLogEvidence(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, PricingCutoverLogEvidenceKnown, evidence.Status)
 	assert.Equal(t, manifest.LogDBFingerprint, evidence.Fingerprint)
-	assert.Equal(t, manifest.LogDBFingerprint, evidence.UsageIndexFingerprint)
+	assert.Equal(t, usageIndex, evidence.UsageIndexFingerprint)
+	assert.NotEqual(t, evidence.Fingerprint, evidence.UsageIndexFingerprint)
 	assert.Equal(t, int64(3), evidence.Count)
 	assert.Equal(t, "logs:max-id=10", evidence.Watermark)
-	assert.Equal(t, "maintenance_read_only", evidence.QuiescenceMode)
+	assert.Equal(t, PricingCutoverQuiescenceSamePrimaryFenced, evidence.QuiescenceMode)
+	assert.Zero(t, evidence.ActiveWriters)
 }
 
 func TestDBPricingCutoverLogEvidenceProviderFailsClosed(t *testing.T) {
 	old := model.LOG_DB
 	model.LOG_DB = nil
 	t.Cleanup(func() { model.LOG_DB = old })
-	_, err := (DBPricingCutoverLogEvidenceProvider{QuiescenceMode: "maintenance_read_only"}).SamplePricingCutoverLogEvidence(context.Background())
+	_, err := (DBPricingCutoverLogEvidenceProvider{QuiescenceMode: PricingCutoverQuiescenceSamePrimaryFenced}).SamplePricingCutoverLogEvidence(context.Background())
 	require.Error(t, err)
+}
+
+func TestPricingCutoverFenceModesAndIndependentLOGFailClosed(t *testing.T) {
+	t.Run("invalid free-text quiescence rejected", func(t *testing.T) {
+		setupPricingCutoverDryRunTestDB(t)
+		req, _ := newPricingCutoverDryRunRequest(t)
+		req.LogEvidenceExpectation.QuiescenceMode = "maintenance_read_only"
+		err := ValidatePricingCutoverApplyRequest(req)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrPricingCutoverDryRunValidation)
+	})
+
+	t.Run("non-zero active writers rejected", func(t *testing.T) {
+		setupPricingCutoverDryRunTestDB(t)
+		req, _ := newPricingCutoverDryRunRequest(t)
+		req.LogEvidenceExpectation.ActiveWriters = 1
+		err := ValidatePricingCutoverApplyRequest(req)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrPricingCutoverDryRunValidation)
+	})
+
+	t.Run("independent LOG pool fails closed for same_primary_fenced", func(t *testing.T) {
+		setupPricingCutoverDryRunTestDB(t)
+		other, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:pricing_cutover_independent_%s?mode=memory&cache=shared", t.Name())), &gorm.Config{})
+		require.NoError(t, err)
+		sqlDB, err := other.DB()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sqlDB.Close() })
+		old := model.LOG_DB
+		model.LOG_DB = other
+		t.Cleanup(func() { model.LOG_DB = old })
+		assert.False(t, model.SamePrimaryLogDatabase())
+		_, err = (DBPricingCutoverLogEvidenceProvider{QuiescenceMode: PricingCutoverQuiescenceSamePrimaryFenced}).
+			SamplePricingCutoverLogEvidence(context.Background())
+		assert.ErrorIs(t, err, ErrPricingCutoverFenceUnsupported)
+		_, err = (DBPricingCutoverLogEvidenceProvider{QuiescenceMode: PricingCutoverQuiescenceProviderFenced}).
+			SamplePricingCutoverLogEvidence(context.Background())
+		assert.ErrorIs(t, err, ErrPricingCutoverFenceUnsupported)
+	})
+
+	t.Run("provider_fenced without real fence provider fails closed", func(t *testing.T) {
+		req, plan, evidence := preparePricingCutoverApplyPlan(t)
+		evidence.QuiescenceMode = PricingCutoverQuiescenceProviderFenced
+		req.LogEvidenceExpectation.QuiescenceMode = PricingCutoverQuiescenceProviderFenced
+		req.LogEvidenceExpectation.ActiveWriters = 0
+		require.NoError(t, rebindPricingCutoverPlanEvidence(t, plan, evidence))
+		provider := &pricingCutoverSequenceEvidenceProvider{evidence: []PricingCutoverLogEvidence{evidence, evidence}}
+		_, err := ApplyPricingCutover(context.Background(), req, plan, provider)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrPricingCutoverFenceUnsupported)
+	})
+
+	t.Run("provider_fenced acquires real provider proof", func(t *testing.T) {
+		req, plan, evidence := preparePricingCutoverApplyPlan(t)
+		evidence.QuiescenceMode = PricingCutoverQuiescenceProviderFenced
+		req.LogEvidenceExpectation.QuiescenceMode = PricingCutoverQuiescenceProviderFenced
+		req.LogEvidenceExpectation.ActiveWriters = 0
+		require.NoError(t, rebindPricingCutoverPlanEvidence(t, plan, evidence))
+		provider := &pricingCutoverFencedEvidenceProvider{
+			pricingCutoverSequenceEvidenceProvider: pricingCutoverSequenceEvidenceProvider{
+				evidence: []PricingCutoverLogEvidence{evidence, evidence},
+			},
+		}
+		result, err := ApplyPricingCutover(context.Background(), req, plan, provider)
+		require.NoError(t, err)
+		require.True(t, result.Published)
+		assert.Equal(t, 1, provider.acquireCount())
+		assert.Equal(t, 1, provider.releaseCount())
+		assert.True(t, provider.releasedCleanly())
+	})
+}
+
+func TestApplyPricingCutoverFenceBlocksWritersAndPublishDoubleCheck(t *testing.T) {
+	t.Run("fence before writer yields zero mutation", func(t *testing.T) {
+		req, plan, evidence := preparePricingCutoverApplyPlan(t)
+		provider := &pricingCutoverSequenceEvidenceProvider{evidence: []PricingCutoverLogEvidence{evidence, evidence}}
+		var blocked error
+		pricingCutoverBeforePrimaryTxTestHook = func() {
+			blocked = model.RunPricingUsageMutation(model.DB, "writer_during_fence", func(tx *gorm.DB) error {
+				return tx.Create(&model.Option{Key: "fenced-during-apply", Value: "no"}).Error
+			})
+		}
+		result, err := ApplyPricingCutover(context.Background(), req, plan, provider)
+		require.NoError(t, err)
+		require.True(t, result.Published)
+		require.Error(t, blocked)
+		assert.ErrorIs(t, blocked, model.ErrPricingUsageMaintenance)
+		var count int64
+		require.NoError(t, model.DB.Model(&model.Option{}).Where("key = ?", "fenced-during-apply").Count(&count).Error)
+		assert.Zero(t, count)
+	})
+
+	t.Run("direct publish supersession after build", func(t *testing.T) {
+		req, plan, evidence := preparePricingCutoverApplyPlan(t)
+		provider := &pricingCutoverSequenceEvidenceProvider{evidence: []PricingCutoverLogEvidence{evidence, evidence}}
+		publisher := &pricingCutoverMockPublisher{delegate: true}
+		pricingCutoverPublisher = publisher
+		pricingCutoverDirectAfterBuildTestHook = func(applied model.AppliedPricingManifest) {
+			require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+				_, err := model.BumpPricingRuntimeRevisionTx(tx)
+				return err
+			}))
+		}
+		result, err := ApplyPricingCutover(context.Background(), req, plan, provider)
+		require.NoError(t, err)
+		require.NotNil(t, result.Applied)
+		assert.False(t, result.Published)
+		assert.Equal(t, model.AppliedPricingManifestStatusSuperseded, result.Applied.Status)
+		assert.Equal(t, 0, publisher.callCount(), "superseded generation must not publish")
+	})
+
+	t.Run("build drift keeps publish pending", func(t *testing.T) {
+		req, plan, evidence := preparePricingCutoverApplyPlan(t)
+		provider := &pricingCutoverSequenceEvidenceProvider{evidence: []PricingCutoverLogEvidence{evidence, evidence}}
+		publisher := &pricingCutoverMockPublisher{delegate: true}
+		pricingCutoverPublisher = publisher
+		var flipped bool
+		pricingCutoverDirectAfterBuildTestHook = func(applied model.AppliedPricingManifest) {
+			if flipped {
+				return
+			}
+			flipped = true
+			// Bypass lease-gated writers: mutate local content under the committed
+			// revision so the second exact build observes input-hash drift.
+			require.NoError(t, model.DB.Exec(
+				"UPDATE model_pricing_overrides SET pricing_config = ?, config_hash = ? WHERE model_name = ?",
+				`{"mode":"per_token","ratio":9.9}`, "drift-hash-for-publish-check", "cutover-canonical",
+			).Error)
+		}
+		result, err := ApplyPricingCutover(context.Background(), req, plan, provider)
+		require.ErrorIs(t, err, ErrPricingCutoverPublishPending)
+		require.NotNil(t, result)
+		assert.True(t, result.PublishPending)
+		assert.Equal(t, model.AppliedPricingManifestStatusCommittedPublishPending, result.Applied.Status)
+		assert.Zero(t, publisher.callCount())
+	})
+}
+
+type pricingCutoverFencedEvidenceProvider struct {
+	pricingCutoverSequenceEvidenceProvider
+	mu        sync.Mutex
+	acquires  int
+	releases  int
+	lastToken string
+}
+
+func (p *pricingCutoverFencedEvidenceProvider) AcquirePricingUsageFence(_ context.Context, owner string, revision, ttlSeconds int64) (*PricingUsageFenceHandle, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.acquires++
+	token := fmt.Sprintf("provider-token-%d-%s", p.acquires, owner)
+	p.lastToken = token
+	now := common.GetTimestamp()
+	if ttlSeconds <= 0 {
+		ttlSeconds = 60
+	}
+	return &PricingUsageFenceHandle{
+		Mode: PricingCutoverQuiescenceProviderFenced, Owner: owner, Token: token,
+		TokenHash: model.PricingUsageFenceTokenHash(token), ActiveWriters: 0,
+		AcquiredAt: now, ExpiresAt: now + ttlSeconds, Revision: revision,
+	}, nil
+}
+
+func (p *pricingCutoverFencedEvidenceProvider) ReleasePricingUsageFence(_ context.Context, handle *PricingUsageFenceHandle) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.releases++
+	if handle == nil || handle.Token != p.lastToken {
+		return model.ErrPricingUsageFenceToken
+	}
+	p.lastToken = ""
+	return nil
+}
+
+func (p *pricingCutoverFencedEvidenceProvider) acquireCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.acquires
+}
+
+func (p *pricingCutoverFencedEvidenceProvider) releaseCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.releases
+}
+
+func (p *pricingCutoverFencedEvidenceProvider) releasedCleanly() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.acquires == p.releases && p.lastToken == ""
+}
+
+func rebindPricingCutoverPlanEvidence(t *testing.T, plan *PricingCutoverDryRunPlan, evidence PricingCutoverLogEvidence) error {
+	t.Helper()
+	plan.Evidence = evidence
+	payload, err := marshalStableJSON(evidence)
+	if err != nil {
+		return err
+	}
+	sum := sha256.Sum256(payload)
+	plan.EvidenceHash = fmt.Sprintf("%x", sum)
+	hash, err := hashPricingCutoverDryRunPlan(plan)
+	if err != nil {
+		return err
+	}
+	plan.PlanHash = hash
+	return nil
 }

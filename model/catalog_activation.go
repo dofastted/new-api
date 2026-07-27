@@ -95,6 +95,12 @@ func ActivateCatalogGenerationTx(tx *gorm.DB, input CatalogActivationInput) (*Ca
 	if len(input.Prices) == 0 {
 		return nil, ErrCatalogActivationEmpty
 	}
+	// Lease check only: do not hold pricing_runtime_state for the entire multi-insert
+	// activation. SQLite concurrent activations rely on CAS + rollback; an early
+	// authority lock turns writer races into deadlocks. create_drafts still locks.
+	if err := CheckPricingMaintenanceAvailabilityTx(tx, PricingMaintenancePurposeCatalogSync, "", ""); err != nil {
+		return nil, err
+	}
 	now := common.GetTimestamp()
 	snapshotID := strings.TrimSpace(input.SnapshotID)
 

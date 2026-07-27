@@ -10,6 +10,8 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	commonRelay "github.com/QuantumNous/new-api/relay/common"
+
+	"gorm.io/gorm"
 )
 
 type TaskStatus string
@@ -116,10 +118,10 @@ type TaskBillingContext struct {
 	OriginModelName string             `json:"origin_model_name,omitempty"` // 模型名称，必须为OriginModelName
 	PerCallBilling  bool               `json:"per_call_billing,omitempty"`  // 按次计费：跳过轮询阶段的差额结算
 	// Cutover capture fields: settlement must use the generation frozen at apply.
-	CanonicalModelID         string `json:"canonical_model_id,omitempty"`
-	CapturedConfigHash       string `json:"captured_config_hash,omitempty"`
-	CapturedPolicyHash       string `json:"captured_policy_hash,omitempty"`
-	CapturedPricingRevision  int64  `json:"captured_pricing_revision,omitempty"`
+	CanonicalModelID        string `json:"canonical_model_id,omitempty"`
+	CapturedConfigHash      string `json:"captured_config_hash,omitempty"`
+	CapturedPolicyHash      string `json:"captured_policy_hash,omitempty"`
+	CapturedPricingRevision int64  `json:"captured_pricing_revision,omitempty"`
 }
 
 // GetUpstreamTaskID 获取上游真实 task ID（用于与 provider 通信）
@@ -377,10 +379,10 @@ func GetByTaskIds(userId int, taskIds []any) ([]*Task, error) {
 	return task, nil
 }
 
-func (Task *Task) Insert() error {
-	var err error
-	err = DB.Create(Task).Error
-	return err
+func (task *Task) Insert() error {
+	return RunPricingUsageMutation(DB, "task_insert", func(tx *gorm.DB) error {
+		return tx.Create(task).Error
+	})
 }
 
 type taskSnapshot struct {
@@ -415,10 +417,10 @@ func (t *Task) Snapshot() taskSnapshot {
 	}
 }
 
-func (Task *Task) Update() error {
-	var err error
-	err = DB.Save(Task).Error
-	return err
+func (task *Task) Update() error {
+	return RunPricingUsageMutation(DB, "task_update", func(tx *gorm.DB) error {
+		return tx.Save(task).Error
+	})
 }
 
 // UpdateWithStatus performs a conditional UPDATE guarded by fromStatus (CAS).
@@ -429,11 +431,16 @@ func (Task *Task) Update() error {
 // falls back to INSERT ON CONFLICT when the WHERE-guarded UPDATE matches
 // zero rows, which silently bypasses the CAS guard.
 func (t *Task) UpdateWithStatus(fromStatus TaskStatus) (bool, error) {
-	result := DB.Model(t).Where("status = ?", fromStatus).Select("*").Updates(t)
-	if result.Error != nil {
-		return false, result.Error
-	}
-	return result.RowsAffected > 0, nil
+	var updated bool
+	err := RunPricingUsageMutation(DB, "task_settlement_update", func(tx *gorm.DB) error {
+		result := tx.Model(t).Where("status = ?", fromStatus).Select("*").Updates(t)
+		if result.Error != nil {
+			return result.Error
+		}
+		updated = result.RowsAffected > 0
+		return nil
+	})
+	return updated, err
 }
 
 // TaskBulkUpdate performs an unconditional bulk UPDATE by upstream task_id strings.
@@ -442,9 +449,9 @@ func TaskBulkUpdate(taskIds []string, params map[string]any) error {
 	if len(taskIds) == 0 {
 		return nil
 	}
-	return DB.Model(&Task{}).
-		Where("task_id in (?)", taskIds).
-		Updates(params).Error
+	return RunPricingUsageMutation(DB, "task_bulk_update", func(tx *gorm.DB) error {
+		return tx.Model(&Task{}).Where("task_id in (?)", taskIds).Updates(params).Error
+	})
 }
 
 // TaskBulkUpdateByID performs an unconditional bulk UPDATE by primary key IDs.
@@ -456,9 +463,9 @@ func TaskBulkUpdateByID(ids []int64, params map[string]any) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	return DB.Model(&Task{}).
-		Where("id in (?)", ids).
-		Updates(params).Error
+	return RunPricingUsageMutation(DB, "task_bulk_update_by_id", func(tx *gorm.DB) error {
+		return tx.Model(&Task{}).Where("id in (?)", ids).Updates(params).Error
+	})
 }
 
 type TaskQuotaUsage struct {

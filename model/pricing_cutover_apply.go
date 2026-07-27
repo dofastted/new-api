@@ -187,6 +187,7 @@ func ValidatePricingCutoverConfirmation(phrase, token string) error {
 func PricingCutoverApplyModels() []any {
 	return []any{
 		&PricingMaintenanceLease{},
+		&PricingUsageFence{},
 		&AppliedPricingManifest{},
 	}
 }
@@ -200,6 +201,12 @@ func EnsurePricingCutoverApplySchema() error {
 		if err := DB.AutoMigrate(m); err != nil {
 			return fmt.Errorf("automigrate pricing cutover apply %T: %w", m, err)
 		}
+	}
+	if err := DB.Transaction(func(tx *gorm.DB) error {
+		_, err := ensurePricingUsageFenceRowTx(tx)
+		return err
+	}); err != nil {
+		return fmt.Errorf("initialize pricing usage fence singleton: %w", err)
 	}
 	return nil
 }
@@ -382,28 +389,48 @@ func ReleasePricingMaintenanceLease(owner, token string) error {
 	return nil
 }
 
-// CheckPricingMaintenanceAvailability is the model-level conflict checker for
-// cutover / catalog_sync / local_pricing / channel_import coordination.
-// Service writers must call this (or hold a matching lease) before mutating
-// local prices or starting catalog sync while cutover may run.
+// CheckPricingMaintenanceAvailability is the standalone form used by callers
+// that do not already own a pricing writer transaction.
 func CheckPricingMaintenanceAvailability(purpose string) error {
+	if DB == nil {
+		return fmt.Errorf("database is not initialized")
+	}
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockModelRegistryAuthorityTx(tx, "pricing_maintenance_check"); err != nil {
+			return err
+		}
+		return CheckPricingMaintenanceAvailabilityTx(tx, purpose, "", "")
+	})
+}
+
+// CheckPricingMaintenanceAvailabilityTx must run immediately after the caller
+// locks pricing_runtime_state and before its first effective-pricing mutation.
+// A missing lease table is the only pre-E3 no-op. Once schema exists, SQL errors
+// fail closed. owner+token is reserved for the cutover transaction that already
+// holds the matching lease.
+func CheckPricingMaintenanceAvailabilityTx(tx *gorm.DB, purpose, owner, token string) error {
+	if tx == nil {
+		return fmt.Errorf("transaction is required")
+	}
+	if !tx.Migrator().HasTable(&PricingMaintenanceLease{}) {
+		return nil
+	}
 	purpose = strings.TrimSpace(purpose)
 	if purpose == "" {
 		purpose = PricingMaintenancePurposeCutover
 	}
 	now := common.GetTimestamp()
-
 	var catalogLock SystemTaskLock
-	if err := DB.Where("type = ? AND locked_until >= ?", SystemTaskTypeCatalogSync, now).First(&catalogLock).Error; err == nil {
+	if err := tx.Where("type = ? AND locked_until >= ?", SystemTaskTypeCatalogSync, now).First(&catalogLock).Error; err == nil {
 		if purpose != PricingMaintenancePurposeCatalogSync {
-			return fmt.Errorf("%w: catalog_sync system task lock held by %s", ErrPricingMaintenanceLeaseHeld, catalogLock.LockedBy)
+			return fmt.Errorf("%w: effective pricing writer blocked", ErrPricingMaintenanceLeaseHeld)
 		}
-	} else if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return err
 	}
 
 	var lease PricingMaintenanceLease
-	err := DB.First(&lease, PricingMaintenanceLeaseSingletonID).Error
+	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&lease, PricingMaintenanceLeaseSingletonID).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil
 	}
@@ -413,9 +440,11 @@ func CheckPricingMaintenanceAvailability(purpose string) error {
 	if lease.LockedUntil < now || strings.TrimSpace(lease.Owner) == "" {
 		return nil
 	}
-	// Same purpose may proceed only via acquire/renew token path; availability
-	// check reports held for any live lease so callers serialize explicitly.
-	return fmt.Errorf("%w: purpose=%s owner=%s until=%d", ErrPricingMaintenanceLeaseHeld, lease.Purpose, lease.Owner, lease.LockedUntil)
+	if strings.TrimSpace(owner) != "" && strings.TrimSpace(token) != "" &&
+		lease.Owner == strings.TrimSpace(owner) && lease.LeaseToken == strings.TrimSpace(token) {
+		return nil
+	}
+	return fmt.Errorf("%w: effective pricing writer blocked", ErrPricingMaintenanceLeaseHeld)
 }
 
 // withCutoverRevisionDeferral marks opts for bulk cutover writes that defer the

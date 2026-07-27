@@ -44,13 +44,13 @@ Apply request flags:
   --expected-pricing-revision --expected-active-snapshot --expected-policy-hash
   --expected-policy-version --selection JSON (repeatable) --alias-resolution JSON (repeatable)
   --log-status --log-fingerprint --log-count --log-watermark --log-quiescence
-  --usage-index-fingerprint
+  --log-active-writers --usage-index-fingerprint
 
 Rollback flags:
   --manifest-hash --selection-hash --applied-id --backup-reference
   --confirmation-phrase --confirmation-token --actor --reason
   --expected-current-revision --log-status --log-fingerprint --log-count
-  --log-watermark --log-quiescence --usage-index-fingerprint`
+  --log-watermark --log-quiescence --log-active-writers --usage-index-fingerprint`
 
 var errCLIValidation = errors.New("pricing cutover CLI validation failed")
 
@@ -172,6 +172,7 @@ type applyInputFlags struct {
 	logStatus         string
 	logFingerprint    string
 	logCount          int64
+	logActiveWriters  int64
 	logWatermark      string
 	logQuiescence     string
 	usageFingerprint  string
@@ -201,6 +202,7 @@ func registerApplyInputFlags(fs *flag.FlagSet, in *applyInputFlags) {
 	fs.StringVar(&in.logFingerprint, "log-fingerprint", "", "LOG evidence fingerprint")
 	fs.Int64Var(&in.logCount, "log-count", 0, "LOG evidence row count")
 	fs.StringVar(&in.logWatermark, "log-watermark", "", "LOG max-id watermark")
+	fs.Int64Var(&in.logActiveWriters, "log-active-writers", 0, "active LOG/usage writers; must be zero")
 	fs.StringVar(&in.logQuiescence, "log-quiescence", "", "explicit LOG quiescence mode")
 	fs.StringVar(&in.usageFingerprint, "usage-index-fingerprint", "", "LOG usage-index fingerprint")
 }
@@ -210,7 +212,7 @@ var explicitApplyFlagNames = []string{
 	"expected-primary-fingerprint", "expected-log-fingerprint", "expected-counts",
 	"expected-pricing-revision", "expected-active-snapshot", "expected-policy-hash",
 	"expected-policy-version", "selection", "log-status", "log-fingerprint", "log-count",
-	"log-watermark", "log-quiescence", "usage-index-fingerprint",
+	"log-watermark", "log-quiescence", "log-active-writers", "usage-index-fingerprint",
 }
 
 func runDryRun(ctx context.Context, args []string, stdout io.Writer, deps commandDeps) error {
@@ -372,6 +374,7 @@ func loadApplyRequest(in applyInputFlags, visited map[string]bool, requireManife
 		LogEvidenceExpectation: service.PricingCutoverLogEvidenceExpectation{
 			Status: in.logStatus, Fingerprint: in.logFingerprint, Count: in.logCount, Watermark: in.logWatermark,
 			QuiescenceMode: in.logQuiescence, UsageIndexFingerprint: in.usageFingerprint,
+			ActiveWriters: in.logActiveWriters,
 		},
 	}
 	if err := service.ValidatePricingCutoverApplyRequest(req); err != nil {
@@ -427,6 +430,7 @@ type rollbackFlags struct {
 	actor, reason, logStatus, logFingerprint              string
 	logWatermark, logQuiescence, usageFingerprint         string
 	appliedID, expectedRevision, logCount                 int64
+	logActiveWriters                                      int64
 }
 
 func runRollback(ctx context.Context, args []string, stdout io.Writer, deps commandDeps) error {
@@ -446,6 +450,7 @@ func runRollback(ctx context.Context, args []string, stdout io.Writer, deps comm
 	fs.StringVar(&in.logStatus, "log-status", "", "LOG evidence status")
 	fs.StringVar(&in.logFingerprint, "log-fingerprint", "", "LOG evidence fingerprint")
 	fs.Int64Var(&in.logCount, "log-count", 0, "LOG evidence row count")
+	fs.Int64Var(&in.logActiveWriters, "log-active-writers", 0, "active LOG/usage writers; must be zero")
 	fs.StringVar(&in.logWatermark, "log-watermark", "", "LOG max-id watermark")
 	fs.StringVar(&in.logQuiescence, "log-quiescence", "", "explicit LOG quiescence mode")
 	fs.StringVar(&in.usageFingerprint, "usage-index-fingerprint", "", "LOG usage-index fingerprint")
@@ -487,7 +492,7 @@ func runRollback(ctx context.Context, args []string, stdout io.Writer, deps comm
 var explicitRollbackFlagNames = []string{
 	"manifest-hash", "selection-hash", "applied-id", "backup-reference", "confirmation-phrase",
 	"confirmation-token", "actor", "reason", "expected-current-revision", "log-status",
-	"log-fingerprint", "log-count", "log-watermark", "log-quiescence", "usage-index-fingerprint",
+	"log-fingerprint", "log-count", "log-watermark", "log-quiescence", "log-active-writers", "usage-index-fingerprint",
 }
 
 func loadRollbackRequest(in rollbackFlags, visited map[string]bool) (*rollbackArtifact, error) {
@@ -527,6 +532,7 @@ func loadRollbackRequest(in rollbackFlags, visited map[string]bool) (*rollbackAr
 		ExpectedCurrentRevision: in.expectedRevision, LogEvidenceExpectation: service.PricingCutoverLogEvidenceExpectation{
 			Status: in.logStatus, Fingerprint: in.logFingerprint, Count: in.logCount, Watermark: in.logWatermark,
 			QuiescenceMode: in.logQuiescence, UsageIndexFingerprint: in.usageFingerprint,
+			ActiveWriters: in.logActiveWriters,
 		},
 	}}
 	if artifact.AppliedID <= 0 {

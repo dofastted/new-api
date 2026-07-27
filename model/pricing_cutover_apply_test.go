@@ -74,6 +74,7 @@ func TestPricingCutoverApplySchemaIdempotentAndSeparated(t *testing.T) {
 
 	assert.True(t, db.Migrator().HasTable(&PricingMaintenanceLease{}))
 	assert.True(t, db.Migrator().HasTable(&AppliedPricingManifest{}))
+	assert.True(t, db.Migrator().HasTable(&PricingUsageFence{}))
 	// Apply tables are not foundation models.
 	for _, m := range CatalogFoundationModels() {
 		_, isLease := m.(*PricingMaintenanceLease)
@@ -369,4 +370,182 @@ func TestAppliedPricingManifestUniqueness(t *testing.T) {
 	got, err = GetAppliedPricingManifestByHash("mh-1")
 	require.NoError(t, err)
 	assert.Equal(t, AppliedPricingManifestStatusRolledBack, got.Status)
+}
+
+func TestPricingUsageFenceRejectsMutationBeforeWrite(t *testing.T) {
+	preparePricingCutoverApply(t)
+	fence, err := AcquirePricingUsageFence("cutover-test", 7, 60)
+	require.NoError(t, err)
+
+	mutated := false
+	err = RunPricingUsageMutation(DB, "test quota mutation", func(tx *gorm.DB) error {
+		mutated = true
+		return tx.Create(&Option{Key: "fenced-mutation", Value: "unexpected"}).Error
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrPricingUsageMaintenance)
+	var typed *PricingMaintenanceError
+	assert.ErrorAs(t, err, &typed)
+	assert.False(t, mutated)
+
+	var count int64
+	require.NoError(t, DB.Model(&Option{}).Where("key = ?", "fenced-mutation").Count(&count).Error)
+	assert.Zero(t, count)
+	require.NoError(t, ReleasePricingUsageFence(fence.Owner, fence.Token))
+}
+
+func TestPricingUsageFenceExpiryRecoveryAndTokenSafeRelease(t *testing.T) {
+	preparePricingCutoverApply(t)
+	first, err := AcquirePricingUsageFence("cutover-a", 10, 60)
+	require.NoError(t, err)
+
+	_, err = AcquirePricingUsageFence("cutover-b", 10, 60)
+	assert.ErrorIs(t, err, ErrPricingUsageFenceHeld)
+	require.NoError(t, DB.Model(&PricingUsageFence{}).
+		Where("id = ?", PricingUsageFenceSingletonID).
+		Update("expires_at", common.GetTimestamp()-1).Error)
+
+	second, err := AcquirePricingUsageFence("cutover-b", 11, 60)
+	require.NoError(t, err)
+	assert.NotEqual(t, first.Token, second.Token)
+	assert.Equal(t, int64(11), second.Revision)
+	assert.ErrorIs(t, ReleasePricingUsageFence(first.Owner, first.Token), ErrPricingUsageFenceToken)
+
+	var stored PricingUsageFence
+	require.NoError(t, DB.First(&stored, PricingUsageFenceSingletonID).Error)
+	assert.Equal(t, second.Owner, stored.Owner)
+	assert.Equal(t, second.Token, stored.Token)
+	assert.Equal(t, PricingUsageFenceStatusActive, stored.Status)
+	require.NoError(t, ReleasePricingUsageFence(second.Owner, second.Token))
+}
+
+func TestPricingUsageFenceRenewAndSharedPoolIdentity(t *testing.T) {
+	preparePricingCutoverApply(t)
+	assert.True(t, SamePrimaryLogDatabase())
+
+	fence, err := AcquirePricingUsageFence("cutover-renew", 12, 2)
+	require.NoError(t, err)
+	renewed, err := RenewPricingUsageFence(fence.Owner, fence.Token, 120)
+	require.NoError(t, err)
+	assert.Greater(t, renewed.ExpiresAt, fence.ExpiresAt)
+	_, err = RenewPricingUsageFence(fence.Owner, "wrong-token", 120)
+	assert.ErrorIs(t, err, ErrPricingUsageFenceToken)
+	require.NoError(t, ReleasePricingUsageFence(fence.Owner, fence.Token))
+
+	other, err := gorm.Open(sqlite.Open("file:pricing_cutover_other?mode=memory&cache=shared"), &gorm.Config{})
+	require.NoError(t, err)
+	otherSQL, err := other.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = otherSQL.Close() })
+	LOG_DB = other
+	assert.False(t, SamePrimaryLogDatabase())
+}
+
+func TestPricingMaintenanceLeaseBlocksEffectivePricingWriters(t *testing.T) {
+	preparePricingCutoverApply(t)
+	lease, err := AcquirePricingMaintenanceLease("cutover-owner", PricingMaintenancePurposeCutover, "writer gate test", 60)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ReleasePricingMaintenanceLease(lease.Owner, lease.LeaseToken) })
+
+	config, err := NormalizeCompleteModelPricingConfig(ModelPricingConfig{Mode: ModelPricingModePerToken, Ratio: floatPtr(1)})
+	require.NoError(t, err)
+	tests := []struct {
+		name string
+		run  func(*gorm.DB) error
+	}{
+		{
+			name: "local override write",
+			run: func(tx *gorm.DB) error {
+				_, err := WriteLocalCompletePriceTx(tx, LocalPriceWriteOptions{CanonicalModelID: "lease-blocked", Config: config, Actor: "test"})
+				return err
+			},
+		},
+		{
+			name: "local override delete",
+			run: func(tx *gorm.DB) error {
+				_, err := DeleteLocalCompletePriceTx(tx, "lease-blocked", "test", "", 0)
+				return err
+			},
+		},
+		{
+			name: "bulk override delete",
+			run: func(tx *gorm.DB) error {
+				_, err := DeleteModelPricingOverridesTx(tx, []string{"lease-blocked"})
+				return err
+			},
+		},
+		{
+			name: "modifier policy seed",
+			run:  EnsureDefaultBillingModifierPolicyTemplateTx,
+		},
+		{
+			name: "catalog activation",
+			run: func(tx *gorm.DB) error {
+				_, err := ActivateCatalogGenerationTx(tx, CatalogActivationInput{
+					SnapshotID: "lease-blocked-snapshot",
+					Prices:     []OfficialModelPrice{{ModelName: "lease-blocked"}},
+				})
+				return err
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := DB.Transaction(test.run)
+			assert.ErrorIs(t, err, ErrPricingMaintenanceLeaseHeld)
+		})
+	}
+}
+
+func TestPricingUsageFencePreE3NoOpAndSchemaFailClosed(t *testing.T) {
+	db := openPricingCutoverTestDB(t)
+	require.NoError(t, db.AutoMigrate(&Option{}))
+	assert.False(t, PricingUsageFenceSchemaExists(db))
+
+	mutated := false
+	require.NoError(t, RunPricingUsageMutation(db, "pre-e3", func(tx *gorm.DB) error {
+		mutated = true
+		return tx.Create(&Option{Key: "pre-e3-ok", Value: "1"}).Error
+	}))
+	assert.True(t, mutated)
+
+	require.NoError(t, EnsurePricingCutoverApplySchema())
+	assert.True(t, PricingUsageFenceSchemaExists(db))
+	fence, err := AcquirePricingUsageFence("pre-e3-owner", 1, 30)
+	require.NoError(t, err)
+	mutated = false
+	err = RunPricingUsageMutation(db, "post-e3", func(tx *gorm.DB) error {
+		mutated = true
+		return tx.Create(&Option{Key: "post-e3-blocked", Value: "1"}).Error
+	})
+	require.ErrorIs(t, err, ErrPricingUsageMaintenance)
+	assert.False(t, mutated)
+	require.NoError(t, ReleasePricingUsageFence(fence.Owner, fence.Token))
+}
+
+func TestPricingUsageFenceConcurrentWritersSeeActiveFence(t *testing.T) {
+	preparePricingCutoverApply(t)
+	fence, err := AcquirePricingUsageFence("race-owner", 3, 60)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ReleasePricingUsageFence(fence.Owner, fence.Token) })
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			errs <- RunPricingUsageMutation(DB, fmt.Sprintf("race-%d", i), func(tx *gorm.DB) error {
+				return tx.Create(&Option{Key: fmt.Sprintf("race-key-%d", i), Value: "x"}).Error
+			})
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.ErrorIs(t, err, ErrPricingUsageMaintenance)
+	}
+	var count int64
+	require.NoError(t, DB.Model(&Option{}).Where("key LIKE ?", "race-key-%").Count(&count).Error)
+	assert.Zero(t, count)
 }

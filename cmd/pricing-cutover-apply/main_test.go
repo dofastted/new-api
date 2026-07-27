@@ -218,7 +218,7 @@ func TestIsolatedApplyRollbackSmoke(t *testing.T) {
 	db := setupIsolatedCutoverDB(t)
 	manifest, err := service.GeneratePricingCutoverManifest(service.PricingCutoverInventoryOptions{})
 	require.NoError(t, err)
-	evidence, err := (service.DBPricingCutoverLogEvidenceProvider{QuiescenceMode: "maintenance_read_only"}).SamplePricingCutoverLogEvidence(context.Background())
+	evidence, err := (service.DBPricingCutoverLogEvidenceProvider{QuiescenceMode: service.PricingCutoverQuiescenceSamePrimaryFenced}).SamplePricingCutoverLogEvidence(context.Background())
 	require.NoError(t, err)
 	req := requestForManifest(t, manifest, evidence)
 	plan, err := service.DryRunPricingCutover(context.Background(), req, service.DBPricingCutoverLogEvidenceProvider{QuiescenceMode: evidence.QuiescenceMode})
@@ -289,7 +289,8 @@ func writeValidApplyArtifacts(t *testing.T, dir string) (*service.PricingCutover
 	manifest.ManifestHash = fmt.Sprintf("%x", sum)
 	evidence := service.PricingCutoverLogEvidence{
 		Status: service.PricingCutoverLogEvidenceKnown, Fingerprint: manifest.LogDBFingerprint,
-		Watermark: "logs:max-id=0", QuiescenceMode: "maintenance_read_only", UsageIndexFingerprint: manifest.LogDBFingerprint,
+		Watermark: "logs:max-id=0", QuiescenceMode: service.PricingCutoverQuiescenceSamePrimaryFenced,
+		UsageIndexFingerprint: strings.Repeat("d", 64), ActiveWriters: 0,
 	}
 	req := requestForManifest(t, manifest, evidence)
 	requestPayload, err := json.Marshal(req)
@@ -316,7 +317,7 @@ func requestForManifest(t *testing.T, manifest *service.PricingCutoverManifest, 
 		LogEvidenceExpectation: service.PricingCutoverLogEvidenceExpectation{
 			Status: evidence.Status, Fingerprint: evidence.Fingerprint, Count: evidence.Count,
 			Watermark: evidence.Watermark, QuiescenceMode: evidence.QuiescenceMode,
-			UsageIndexFingerprint: evidence.UsageIndexFingerprint,
+			UsageIndexFingerprint: evidence.UsageIndexFingerprint, ActiveWriters: evidence.ActiveWriters,
 		},
 		Selections:               []service.PricingCutoverCandidateSelection{},
 		AliasConflictResolutions: []service.PricingCutoverAliasConflictResolution{},
@@ -337,7 +338,8 @@ func validRollbackArtifact() rollbackArtifact {
 		ConfirmationToken: "rollback-token", Actor: "rollback-operator", Reason: "reviewed exact restore",
 		ExpectedCurrentRevision: 2, LogEvidenceExpectation: service.PricingCutoverLogEvidenceExpectation{
 			Status: service.PricingCutoverLogEvidenceKnown, Fingerprint: strings.Repeat("c", 64), Count: 0,
-			Watermark: "logs:max-id=0", QuiescenceMode: "maintenance_read_only", UsageIndexFingerprint: strings.Repeat("c", 64),
+			Watermark: "logs:max-id=0", QuiescenceMode: service.PricingCutoverQuiescenceSamePrimaryFenced,
+			UsageIndexFingerprint: strings.Repeat("e", 64), ActiveWriters: 0,
 		},
 	}}
 }

@@ -157,6 +157,14 @@ func WriteLocalCompletePriceTx(tx *gorm.DB, opts LocalPriceWriteOptions) (*Model
 	if tx == nil {
 		return nil, fmt.Errorf("transaction is required")
 	}
+	if err := lockModelRegistryAuthorityTx(tx, "local_pricing_write"); err != nil {
+		return nil, err
+	}
+	if !opts.skipRevisionBump {
+		if err := CheckPricingMaintenanceAvailabilityTx(tx, PricingMaintenancePurposeLocalPricing, "", ""); err != nil {
+			return nil, err
+		}
+	}
 	canonical := strings.TrimSpace(opts.CanonicalModelID)
 	if canonical == "" {
 		return nil, fmt.Errorf("canonical model id is required")
@@ -358,6 +366,12 @@ func DeleteLocalCompletePriceTx(tx *gorm.DB, canonicalModelID string, actor stri
 	if tx == nil {
 		return 0, fmt.Errorf("transaction is required")
 	}
+	if err := lockModelRegistryAuthorityTx(tx, "local_pricing_delete"); err != nil {
+		return 0, err
+	}
+	if err := CheckPricingMaintenanceAvailabilityTx(tx, PricingMaintenancePurposeLocalPricing, "", ""); err != nil {
+		return 0, err
+	}
 	canonical := strings.TrimSpace(canonicalModelID)
 	if canonical == "" {
 		return 0, fmt.Errorf("canonical model id is required")
@@ -437,6 +451,15 @@ func ReviewModelPricingOverrideTx(tx *gorm.DB, modelName string, officialHash st
 }
 
 func DeleteModelPricingOverridesTx(tx *gorm.DB, modelNames []string) (int64, error) {
+	if tx == nil {
+		return 0, fmt.Errorf("transaction is required")
+	}
+	if err := lockModelRegistryAuthorityTx(tx, "local_pricing_bulk_delete"); err != nil {
+		return 0, err
+	}
+	if err := CheckPricingMaintenanceAvailabilityTx(tx, PricingMaintenancePurposeLocalPricing, "", ""); err != nil {
+		return 0, err
+	}
 	modelNames = normalizeLookupValues(modelNames)
 	if len(modelNames) == 0 {
 		return 0, nil
@@ -448,10 +471,14 @@ func DeleteModelPricingOverridesTx(tx *gorm.DB, modelNames []string) (int64, err
 }
 
 // DeleteModelPricingOverridesByNames deletes overrides outside a transaction.
-func DeleteModelPricingOverridesByNames(modelNames []string) (int64, error) {
-	return DeleteModelPricingOverridesTx(DB, modelNames)
+func DeleteModelPricingOverridesByNames(modelNames []string) (deleted int64, err error) {
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		var txErr error
+		deleted, txErr = DeleteModelPricingOverridesTx(tx, modelNames)
+		return txErr
+	})
+	return deleted, err
 }
-
 
 func LoadManualPricingOverridesIntoRuntime() error {
 	overrides, err := GetAllModelPricingOverrides()

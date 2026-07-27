@@ -27,13 +27,13 @@ const (
 // Runtime still reads legacy maps until Phase F; this document is the migration
 // template + shadow parity authority.
 type BillingModifierPolicyDocument struct {
-	SchemaVersion int                            `json:"schema_version"`
-	Origin        string                         `json:"origin,omitempty"`
-	ToolPrices    map[string]float64             `json:"tool_prices,omitempty"`
-	ImageQuality  map[string]map[string]float64  `json:"image_quality_size_prices,omitempty"`
-	GeminiAudio   map[string]float64             `json:"gemini_audio_prices,omitempty"`
-	TaskFormulas  []BillingModifierTaskFormula   `json:"task_formulas,omitempty"`
-	Notes         []string                       `json:"notes,omitempty"`
+	SchemaVersion int                           `json:"schema_version"`
+	Origin        string                        `json:"origin,omitempty"`
+	ToolPrices    map[string]float64            `json:"tool_prices,omitempty"`
+	ImageQuality  map[string]map[string]float64 `json:"image_quality_size_prices,omitempty"`
+	GeminiAudio   map[string]float64            `json:"gemini_audio_prices,omitempty"`
+	TaskFormulas  []BillingModifierTaskFormula  `json:"task_formulas,omitempty"`
+	Notes         []string                      `json:"notes,omitempty"`
 }
 
 // BillingModifierTaskFormula captures one adapter-local multiplier/formula source
@@ -181,6 +181,12 @@ func EnsureDefaultBillingModifierPolicyTemplate() error {
 func EnsureDefaultBillingModifierPolicyTemplateTx(tx *gorm.DB) error {
 	if tx == nil {
 		return fmt.Errorf("transaction is required")
+	}
+	if err := lockModelRegistryAuthorityTx(tx, "billing_modifier_policy_seed"); err != nil {
+		return err
+	}
+	if err := CheckPricingMaintenanceAvailabilityTx(tx, PricingMaintenancePurposeLocalPricing, "", ""); err != nil {
+		return err
 	}
 	var existing BillingModifierPolicy
 	err := tx.Where("policy_key = ?", BillingModifierPolicyKeyDefault).First(&existing).Error

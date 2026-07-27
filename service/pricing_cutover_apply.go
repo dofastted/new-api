@@ -27,12 +27,16 @@ const (
 	PricingCutoverLogEvidenceKnown   = "known"
 	PricingCutoverLogEvidenceUnknown = "unknown"
 	PricingCutoverLogEvidenceFailed  = "failed"
+
+	PricingCutoverQuiescenceSamePrimaryFenced = "same_primary_fenced"
+	PricingCutoverQuiescenceProviderFenced    = "provider_fenced"
 )
 
 var (
 	ErrPricingCutoverDryRunValidation = errors.New("pricing cutover dry-run validation failed")
 	ErrPricingCutoverDryRunDrift      = errors.New("pricing cutover dry-run state drift")
 	ErrPricingCutoverLogEvidence      = errors.New("pricing cutover log evidence rejected")
+	ErrPricingCutoverFenceUnsupported = errors.New("pricing usage fence provider unsupported")
 
 	pricingCutoverCanonicalHashPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 	pricingCutoverTaskIDPattern        = regexp.MustCompile(`(?:^|;)task_id=([0-9]+)(?: |;|$)`)
@@ -103,6 +107,7 @@ type PricingCutoverLogEvidenceExpectation struct {
 	Watermark             string `json:"watermark"`
 	QuiescenceMode        string `json:"quiescence_mode"`
 	UsageIndexFingerprint string `json:"usage_index_fingerprint"`
+	ActiveWriters         int64  `json:"active_writers"`
 }
 
 // PricingCutoverLogEvidence is a credential-free, deterministic LOG_DB sample.
@@ -114,57 +119,117 @@ type PricingCutoverLogEvidence struct {
 	Watermark             string `json:"watermark"`
 	QuiescenceMode        string `json:"quiescence_mode"`
 	UsageIndexFingerprint string `json:"usage_index_fingerprint"`
+	ActiveWriters         int64  `json:"active_writers"`
 }
 
-// LogEvidenceProvider supplies the separately reviewed LOG evidence. Dry-run
-// invokes SamplePricingCutoverLogEvidence exactly once.
+// LogEvidenceProvider supplies one credential-free consistent LOG snapshot.
 type LogEvidenceProvider interface {
 	SamplePricingCutoverLogEvidence(context.Context) (PricingCutoverLogEvidence, error)
 }
 
-// DBPricingCutoverLogEvidenceProvider samples credential-free evidence from the
-// already-opened LOG_DB. QuiescenceMode is an explicit operator assertion; the
-// fingerprint, count, usage index, and max-id watermark are derived afresh.
+// PricingUsageFenceHandle is the provider proof retained until primary commit,
+// publish, and durable publish-result recording finish. Token is opaque and is
+// never serialized; TokenHash is the audit identity.
+type PricingUsageFenceHandle struct {
+	Mode          string `json:"mode"`
+	Owner         string `json:"owner"`
+	Token         string `json:"-"`
+	TokenHash     string `json:"token_hash"`
+	ActiveWriters int64  `json:"active_writers"`
+	AcquiredAt    int64  `json:"acquired_at"`
+	ExpiresAt     int64  `json:"expires_at"`
+	Revision      int64  `json:"revision"`
+}
+
+// PricingUsageFenceProvider is mandatory for independent SQL/ClickHouse LOG
+// deployments. Implementations must stop real production writers, wait until
+// active_writers is zero, provide consistent snapshots, and release token-safely.
+type PricingUsageFenceProvider interface {
+	LogEvidenceProvider
+	AcquirePricingUsageFence(context.Context, string, int64, int64) (*PricingUsageFenceHandle, error)
+	ReleasePricingUsageFence(context.Context, *PricingUsageFenceHandle) error
+}
+
+// DBPricingCutoverLogEvidenceProvider supports only a genuinely shared primary
+// sql.DB pool. Independent LOG_DB/ClickHouse requires an injected production
+// PricingUsageFenceProvider; the default CLI fails closed as unsupported.
 type DBPricingCutoverLogEvidenceProvider struct {
 	QuiescenceMode string
 }
 
-// SamplePricingCutoverLogEvidence performs read-only aggregate queries only.
-func (p DBPricingCutoverLogEvidenceProvider) SamplePricingCutoverLogEvidence(_ context.Context) (PricingCutoverLogEvidence, error) {
-	if model.LOG_DB == nil {
-		return PricingCutoverLogEvidence{}, errors.New("LOG_DB is not initialized")
+func validatePricingCutoverQuiescenceMode(mode string) error {
+	switch strings.TrimSpace(mode) {
+	case PricingCutoverQuiescenceSamePrimaryFenced, PricingCutoverQuiescenceProviderFenced:
+		return nil
+	default:
+		return fmt.Errorf("%w: unsupported LOG quiescence mode", ErrPricingCutoverLogEvidence)
 	}
-	if strings.TrimSpace(p.QuiescenceMode) == "" {
-		return PricingCutoverLogEvidence{}, errors.New("LOG quiescence mode is required")
+}
+
+// SamplePricingCutoverLogEvidence runs count, fingerprint, usage-index, and
+// watermark reads under one GORM read transaction/consistent snapshot.
+func (p DBPricingCutoverLogEvidenceProvider) SamplePricingCutoverLogEvidence(ctx context.Context) (PricingCutoverLogEvidence, error) {
+	mode := strings.TrimSpace(p.QuiescenceMode)
+	if err := validatePricingCutoverQuiescenceMode(mode); err != nil {
+		return PricingCutoverLogEvidence{}, err
 	}
-	if !model.LOG_DB.Migrator().HasTable(&model.Log{}) {
+	if mode != PricingCutoverQuiescenceSamePrimaryFenced || !model.SamePrimaryLogDatabase() {
+		return PricingCutoverLogEvidence{}, ErrPricingCutoverFenceUnsupported
+	}
+	if model.LOG_DB == nil || !model.LOG_DB.Migrator().HasTable(&model.Log{}) {
 		return PricingCutoverLogEvidence{}, errors.New("LOG schema is unavailable")
 	}
+	var evidence PricingCutoverLogEvidence
+	err := model.LOG_DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var count int64
+		if err := tx.Model(&model.Log{}).Count(&count).Error; err != nil {
+			return errors.New("LOG count query failed")
+		}
+		fingerprint, err := fingerprintLogDB(tx, PricingCutoverInventoryOptions{})
+		if err != nil {
+			return errors.New("LOG fingerprint query failed")
+		}
+		usageIndex, err := fingerprintLogUsageIndex(tx)
+		if err != nil {
+			return errors.New("LOG usage-index fingerprint query failed")
+		}
+		type watermarkRow struct {
+			ID int `gorm:"column:id"`
+		}
+		var watermark watermarkRow
+		if err := tx.Table("logs").Select("id").Order("id DESC").Limit(1).Scan(&watermark).Error; err != nil {
+			return errors.New("LOG watermark query failed")
+		}
+		evidence = PricingCutoverLogEvidence{
+			Status: PricingCutoverLogEvidenceKnown, Fingerprint: fingerprint,
+			Count: count, Watermark: fmt.Sprintf("logs:max-id=%d", watermark.ID),
+			QuiescenceMode: mode, UsageIndexFingerprint: usageIndex, ActiveWriters: 0,
+		}
+		return nil
+	})
+	return evidence, err
+}
 
-	var count int64
-	if err := model.LOG_DB.Model(&model.Log{}).Count(&count).Error; err != nil {
-		return PricingCutoverLogEvidence{}, errors.New("LOG count query failed")
+func (p DBPricingCutoverLogEvidenceProvider) AcquirePricingUsageFence(_ context.Context, owner string, revision, ttlSeconds int64) (*PricingUsageFenceHandle, error) {
+	if strings.TrimSpace(p.QuiescenceMode) != PricingCutoverQuiescenceSamePrimaryFenced || !model.SamePrimaryLogDatabase() {
+		return nil, ErrPricingCutoverFenceUnsupported
 	}
-	fingerprint, err := fingerprintLogDB(model.LOG_DB, PricingCutoverInventoryOptions{})
+	row, err := model.AcquirePricingUsageFence(owner, revision, ttlSeconds)
 	if err != nil {
-		return PricingCutoverLogEvidence{}, errors.New("LOG fingerprint query failed")
+		return nil, err
 	}
-
-	type watermarkRow struct {
-		ID int `gorm:"column:id"`
-	}
-	var watermark watermarkRow
-	if err := model.LOG_DB.Table("logs").Select("id").Order("id DESC").Limit(1).Scan(&watermark).Error; err != nil {
-		return PricingCutoverLogEvidence{}, errors.New("LOG watermark query failed")
-	}
-	return PricingCutoverLogEvidence{
-		Status:                PricingCutoverLogEvidenceKnown,
-		Fingerprint:           fingerprint,
-		Count:                 count,
-		Watermark:             fmt.Sprintf("logs:max-id=%d", watermark.ID),
-		QuiescenceMode:        strings.TrimSpace(p.QuiescenceMode),
-		UsageIndexFingerprint: fingerprint,
+	return &PricingUsageFenceHandle{
+		Mode: PricingCutoverQuiescenceSamePrimaryFenced, Owner: row.Owner, Token: row.Token,
+		TokenHash: model.PricingUsageFenceTokenHash(row.Token), ActiveWriters: 0,
+		AcquiredAt: row.AcquiredAt, ExpiresAt: row.ExpiresAt, Revision: row.Revision,
 	}, nil
+}
+
+func (p DBPricingCutoverLogEvidenceProvider) ReleasePricingUsageFence(_ context.Context, handle *PricingUsageFenceHandle) error {
+	if handle == nil || handle.Mode != PricingCutoverQuiescenceSamePrimaryFenced {
+		return model.ErrPricingUsageFenceToken
+	}
+	return model.ReleasePricingUsageFence(handle.Owner, handle.Token)
 }
 
 // PricingCutoverDryRunPlan is a canonical, write-free plan for a later Apply.
@@ -307,6 +372,7 @@ func DryRunPricingCutover(ctx context.Context, req *PricingCutoverApplyRequest, 
 		Watermark:             req.LogEvidenceExpectation.Watermark,
 		QuiescenceMode:        req.LogEvidenceExpectation.QuiescenceMode,
 		UsageIndexFingerprint: req.LogEvidenceExpectation.UsageIndexFingerprint,
+		ActiveWriters:         req.LogEvidenceExpectation.ActiveWriters,
 	}) {
 		return nil, fmt.Errorf("%w: evidence drift", ErrPricingCutoverLogEvidence)
 	}
@@ -433,10 +499,13 @@ func validatePricingCutoverExpectedEnvelope(req *PricingCutoverApplyRequest) err
 		return cutoverValidationError("canonical policy hash is required")
 	}
 	expectation := req.LogEvidenceExpectation
+	if err := validatePricingCutoverQuiescenceMode(expectation.QuiescenceMode); err != nil {
+		return cutoverValidationError("unsupported log quiescence mode")
+	}
 	if expectation.Status != PricingCutoverLogEvidenceKnown || !isCanonicalPricingCutoverHash(expectation.Fingerprint) || expectation.Count < 0 ||
-		strings.TrimSpace(expectation.Watermark) == "" || strings.TrimSpace(expectation.QuiescenceMode) == "" ||
+		strings.TrimSpace(expectation.Watermark) == "" || expectation.ActiveWriters != 0 ||
 		!isCanonicalPricingCutoverHash(expectation.UsageIndexFingerprint) {
-		return cutoverValidationError("known log evidence, quiescence, and usage index expectation is required")
+		return cutoverValidationError("known fenced log evidence with zero active writers is required")
 	}
 	if expectation.Fingerprint != req.ExpectedLogDBFingerprint {
 		return cutoverValidationError("log evidence fingerprint does not match expected LOG_DB fingerprint")
@@ -1232,6 +1301,7 @@ var (
 	pricingCutoverBeforePrimaryTxTestHook    func()
 	pricingCutoverTxFailureTestHook          func(int) error
 	pricingCutoverRecoveryAfterBuildTestHook func(model.AppliedPricingManifest)
+	pricingCutoverDirectAfterBuildTestHook   func(model.AppliedPricingManifest)
 	pricingCutoverPrimaryTxActiveTestHook    func(bool)
 )
 
@@ -1261,6 +1331,8 @@ type pricingCutoverStoredEvidence struct {
 	PlanHash                string                     `json:"plan_hash"`
 	InitialEvidence         PricingCutoverLogEvidence  `json:"initial_evidence"`
 	FinalEvidence           PricingCutoverLogEvidence  `json:"final_evidence"`
+	UsageFence              *PricingUsageFenceHandle   `json:"usage_fence,omitempty"`
+	RollbackUsageFence      *PricingUsageFenceHandle   `json:"rollback_usage_fence,omitempty"`
 	RollbackInitialEvidence *PricingCutoverLogEvidence `json:"rollback_initial_evidence,omitempty"`
 	RollbackFinalEvidence   *PricingCutoverLogEvidence `json:"rollback_final_evidence,omitempty"`
 	RollbackActor           string                     `json:"rollback_actor,omitempty"`
@@ -1306,6 +1378,12 @@ func ApplyPricingCutover(ctx context.Context, req *PricingCutoverApplyRequest, a
 		return nil, fmt.Errorf("%w: approved plan differs from exact initial replan", model.ErrPricingCutoverManifestDrift)
 	}
 
+	usageFence, releaseUsageFence, err := acquirePricingCutoverUsageFence(ctx, provider, approved.Evidence.QuiescenceMode, leaseOwner, approved.PricingRevision)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = releaseUsageFence() }()
+
 	finalManifest, err := GeneratePricingCutoverManifest(PricingCutoverInventoryOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("%w: final manifest unavailable", model.ErrPricingCutoverManifestDrift)
@@ -1321,6 +1399,10 @@ func ApplyPricingCutover(ctx context.Context, req *PricingCutoverApplyRequest, a
 		pricingCutoverBeforePrimaryTxTestHook()
 	}
 
+	if err := renewPricingCutoverUsageFence(usageFence); err != nil {
+		return nil, err
+	}
+
 	var committed *model.AppliedPricingManifest
 	var existingResult *PricingCutoverApplyResult
 	err = model.DB.Transaction(func(tx *gorm.DB) error {
@@ -1332,6 +1414,9 @@ func ApplyPricingCutover(ctx context.Context, req *PricingCutoverApplyRequest, a
 			return err
 		}
 		if err := validatePricingCutoverLeaseTx(tx, lease); err != nil {
+			return err
+		}
+		if err := validatePricingCutoverUsageFenceTx(tx, usageFence); err != nil {
 			return err
 		}
 		if existing, err := pricingCutoverIdempotentResultTx(tx, req.ManifestHash, approved.SelectionHash, approved.PlanHash); err != nil || existing != nil {
@@ -1396,6 +1481,7 @@ func ApplyPricingCutover(ctx context.Context, req *PricingCutoverApplyRequest, a
 				Actor: approved.Actor, Reason: approved.Reason,
 			},
 			PlanHash: approved.PlanHash, InitialEvidence: initialPlan.Evidence, FinalEvidence: finalEvidence,
+			UsageFence: usageFence,
 		}
 		evidenceJSON, err := common.Marshal(storedEvidence)
 		if err != nil {
@@ -1598,12 +1684,21 @@ func RollbackPricingCutover(ctx context.Context, req PricingCutoverRollbackReque
 	if err != nil {
 		return nil, err
 	}
+	usageFence, releaseUsageFence, err := acquirePricingCutoverUsageFence(ctx, provider, req.LogEvidenceExpectation.QuiescenceMode, leaseOwner, req.ExpectedCurrentRevision)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = releaseUsageFence() }()
 	finalEvidence, err := sampleExactPricingCutoverEvidence(ctx, provider, initialEvidence)
 	if err != nil {
 		return nil, err
 	}
 	if pricingCutoverBeforePrimaryTxTestHook != nil {
 		pricingCutoverBeforePrimaryTxTestHook()
+	}
+
+	if err := renewPricingCutoverUsageFence(usageFence); err != nil {
+		return nil, err
 	}
 
 	var rolledBack *model.AppliedPricingManifest
@@ -1616,6 +1711,9 @@ func RollbackPricingCutover(ctx context.Context, req PricingCutoverRollbackReque
 			return err
 		}
 		if err := validatePricingCutoverLeaseTx(tx, lease); err != nil {
+			return err
+		}
+		if err := validatePricingCutoverUsageFenceTx(tx, usageFence); err != nil {
 			return err
 		}
 		var current model.AppliedPricingManifest
@@ -1681,6 +1779,7 @@ func RollbackPricingCutover(ctx context.Context, req PricingCutoverRollbackReque
 		}
 		storedEvidence.RollbackInitialEvidence = &initialEvidence
 		storedEvidence.RollbackFinalEvidence = &finalEvidence
+		storedEvidence.RollbackUsageFence = usageFence
 		storedEvidence.RollbackActor = strings.TrimSpace(req.Actor)
 		storedEvidence.RollbackReason = strings.TrimSpace(req.Reason)
 		rollbackEvidenceJSON, err := common.Marshal(storedEvidence)
@@ -1818,6 +1917,88 @@ func validatePricingCutoverPlanActions(req *PricingCutoverApplyRequest, plan *Pr
 	return nil
 }
 
+func acquirePricingCutoverUsageFence(ctx context.Context, provider LogEvidenceProvider, mode, owner string, revision int64) (*PricingUsageFenceHandle, func() error, error) {
+	mode = strings.TrimSpace(mode)
+	if err := validatePricingCutoverQuiescenceMode(mode); err != nil {
+		return nil, nil, err
+	}
+	var handle *PricingUsageFenceHandle
+	var release func() error
+	switch mode {
+	case PricingCutoverQuiescenceSamePrimaryFenced:
+		if !model.SamePrimaryLogDatabase() {
+			return nil, nil, ErrPricingCutoverFenceUnsupported
+		}
+		row, err := model.AcquirePricingUsageFence(owner, revision, model.PricingUsageFenceDefaultTTLSeconds)
+		if err != nil {
+			return nil, nil, err
+		}
+		handle = &PricingUsageFenceHandle{
+			Mode: mode, Owner: row.Owner, Token: row.Token, TokenHash: model.PricingUsageFenceTokenHash(row.Token),
+			ActiveWriters: 0, AcquiredAt: row.AcquiredAt, ExpiresAt: row.ExpiresAt, Revision: row.Revision,
+		}
+		release = func() error { return model.ReleasePricingUsageFence(handle.Owner, handle.Token) }
+	case PricingCutoverQuiescenceProviderFenced:
+		fenced, ok := provider.(PricingUsageFenceProvider)
+		if !ok {
+			return nil, nil, ErrPricingCutoverFenceUnsupported
+		}
+		var err error
+		handle, err = fenced.AcquirePricingUsageFence(ctx, owner, revision, model.PricingUsageFenceDefaultTTLSeconds)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%w: provider acquire failed", ErrPricingCutoverLogEvidence)
+		}
+		release = func() error { return fenced.ReleasePricingUsageFence(ctx, handle) }
+	}
+	if handle == nil || handle.Mode != mode || strings.TrimSpace(handle.Owner) == "" || strings.TrimSpace(handle.Token) == "" ||
+		handle.TokenHash != model.PricingUsageFenceTokenHash(handle.Token) || !isCanonicalPricingCutoverHash(handle.TokenHash) ||
+		handle.ActiveWriters != 0 || handle.Revision != revision || handle.AcquiredAt <= 0 || handle.ExpiresAt <= common.GetTimestamp() {
+		if release != nil {
+			_ = release()
+		}
+		return nil, nil, fmt.Errorf("%w: invalid provider fence proof", ErrPricingCutoverLogEvidence)
+	}
+	released := false
+	return handle, func() error {
+		if released {
+			return nil
+		}
+		released = true
+		return release()
+	}, nil
+}
+
+func renewPricingCutoverUsageFence(handle *PricingUsageFenceHandle) error {
+	if handle == nil {
+		return ErrPricingCutoverFenceUnsupported
+	}
+	if handle.Mode != PricingCutoverQuiescenceSamePrimaryFenced {
+		if handle.ExpiresAt <= common.GetTimestamp() || handle.ActiveWriters != 0 {
+			return fmt.Errorf("%w: provider fence expired", ErrPricingCutoverLogEvidence)
+		}
+		return nil
+	}
+	row, err := model.RenewPricingUsageFence(handle.Owner, handle.Token, model.PricingUsageFenceDefaultTTLSeconds)
+	if err != nil {
+		return err
+	}
+	handle.ExpiresAt = row.ExpiresAt
+	return nil
+}
+
+func validatePricingCutoverUsageFenceTx(tx *gorm.DB, handle *PricingUsageFenceHandle) error {
+	if handle == nil {
+		return ErrPricingCutoverFenceUnsupported
+	}
+	if handle.Mode == PricingCutoverQuiescenceProviderFenced {
+		if handle.ActiveWriters != 0 || handle.ExpiresAt <= common.GetTimestamp() {
+			return fmt.Errorf("%w: provider fence proof is no longer valid", ErrPricingCutoverLogEvidence)
+		}
+		return nil
+	}
+	return model.ValidatePricingUsageFenceTx(tx, handle.Owner, handle.Token, handle.Revision)
+}
+
 func sampleExactPricingCutoverEvidence(ctx context.Context, provider LogEvidenceProvider, expected PricingCutoverLogEvidence) (PricingCutoverLogEvidence, error) {
 	evidence, err := provider.SamplePricingCutoverLogEvidence(ctx)
 	if err != nil {
@@ -1834,6 +2015,7 @@ func rollbackExpectationEvidence(expectation PricingCutoverLogEvidenceExpectatio
 		Status: expectation.Status, Fingerprint: expectation.Fingerprint, Count: expectation.Count,
 		Watermark: expectation.Watermark, QuiescenceMode: expectation.QuiescenceMode,
 		UsageIndexFingerprint: expectation.UsageIndexFingerprint,
+		ActiveWriters:         expectation.ActiveWriters,
 	}
 }
 
@@ -1857,10 +2039,13 @@ func validatePricingCutoverRollbackRequest(req PricingCutoverRollbackRequest) er
 		return fmt.Errorf("%w: actor, reason, and current revision are required", model.ErrPricingCutoverRollback)
 	}
 	expected := rollbackExpectationEvidence(req.LogEvidenceExpectation)
+	if err := validatePricingCutoverQuiescenceMode(expected.QuiescenceMode); err != nil {
+		return fmt.Errorf("%w: unsupported LOG fence mode", model.ErrPricingCutoverRollback)
+	}
 	if expected.Status != PricingCutoverLogEvidenceKnown || !isCanonicalPricingCutoverHash(expected.Fingerprint) ||
-		expected.Count < 0 || strings.TrimSpace(expected.Watermark) == "" || strings.TrimSpace(expected.QuiescenceMode) == "" ||
+		expected.Count < 0 || strings.TrimSpace(expected.Watermark) == "" || expected.ActiveWriters != 0 ||
 		!isCanonicalPricingCutoverHash(expected.UsageIndexFingerprint) {
-		return fmt.Errorf("%w: exact LOG evidence gates are required", model.ErrPricingCutoverRollback)
+		return fmt.Errorf("%w: exact fenced LOG evidence gates are required", model.ErrPricingCutoverRollback)
 	}
 	return nil
 }
@@ -2184,20 +2369,68 @@ func publishPricingCutoverCommit(ctx context.Context, applied *model.AppliedPric
 	if applied == nil {
 		return nil, fmt.Errorf("applied pricing manifest is nil")
 	}
-	gen, err := model.BuildShadowPricingGenerationExact(applied.CommittedPricingRevision, applied.OfficialSnapshotID)
-	if err == nil {
-		err = pricingCutoverPublisher.Publish(ctx, gen)
-	}
+	rolledBack := applied.Status == model.AppliedPricingManifestStatusRollbackPublishPending
+	match, state, err := pricingCutoverActiveMatches(applied)
 	if err != nil {
-		_ = model.MarkAppliedPricingManifestPublishResult(applied.ManifestHash, false, err.Error())
+		return nil, err
+	}
+	if !match {
+		if err := markPricingCutoverSuperseded(applied, state); err != nil {
+			return nil, err
+		}
+		current, err := model.GetAppliedPricingManifestByHash(applied.ManifestHash)
+		return &PricingCutoverApplyResult{Applied: current, RolledBack: rolledBack}, err
+	}
+
+	gen, buildErr := model.BuildShadowPricingGenerationExact(applied.CommittedPricingRevision, applied.OfficialSnapshotID)
+	if pricingCutoverDirectAfterBuildTestHook != nil {
+		pricingCutoverDirectAfterBuildTestHook(*applied)
+	}
+	match, state, err = pricingCutoverActiveMatches(applied)
+	if err != nil {
+		return nil, err
+	}
+	if !match {
+		if err := markPricingCutoverSuperseded(applied, state); err != nil {
+			return nil, err
+		}
+		current, err := model.GetAppliedPricingManifestByHash(applied.ManifestHash)
+		return &PricingCutoverApplyResult{Applied: current, RolledBack: rolledBack}, err
+	}
+	if buildErr == nil {
+		// A second exact build detects mutable local/policy content changed without
+		// the required revision bump during the first build window.
+		var verify *pricingruntime.PricingGeneration
+		verify, buildErr = model.BuildShadowPricingGenerationExact(applied.CommittedPricingRevision, applied.OfficialSnapshotID)
+		if buildErr == nil && verify.BuiltFromInputsHash != gen.BuiltFromInputsHash {
+			buildErr = model.ErrPricingCutoverManifestDrift
+		}
+	}
+	if buildErr == nil {
+		buildErr = pricingCutoverPublisher.Publish(ctx, gen)
+	}
+	if buildErr != nil {
+		_ = model.MarkAppliedPricingManifestPublishResult(applied.ManifestHash, false, "publication content unavailable; recovery required")
 		current, getErr := model.GetAppliedPricingManifestByHash(applied.ManifestHash)
 		if getErr == nil {
 			applied = current
 		}
-		return &PricingCutoverApplyResult{
-			Applied: applied, PublishPending: true,
-			RolledBack: applied.Status == model.AppliedPricingManifestStatusRollbackPublishPending,
-		}, fmt.Errorf("%w: manifest=%s revision=%d", ErrPricingCutoverPublishPending, applied.ManifestHash, applied.CommittedPricingRevision)
+		return &PricingCutoverApplyResult{Applied: applied, PublishPending: true, RolledBack: rolledBack},
+			fmt.Errorf("%w: manifest=%s revision=%d", ErrPricingCutoverPublishPending, applied.ManifestHash, applied.CommittedPricingRevision)
+	}
+
+	// Post-publish active recheck: never mark the old identity succeeded if a
+	// concurrent revision superseded it during publication.
+	match, state, err = pricingCutoverActiveMatches(applied)
+	if err != nil {
+		return nil, err
+	}
+	if !match {
+		if err := markPricingCutoverSuperseded(applied, state); err != nil {
+			return nil, err
+		}
+		current, err := model.GetAppliedPricingManifestByHash(applied.ManifestHash)
+		return &PricingCutoverApplyResult{Applied: current, RolledBack: rolledBack}, err
 	}
 	if err := model.MarkAppliedPricingManifestPublishResult(applied.ManifestHash, true, ""); err != nil {
 		return nil, err
@@ -2206,10 +2439,7 @@ func publishPricingCutoverCommit(ctx context.Context, applied *model.AppliedPric
 	if err != nil {
 		return nil, err
 	}
-	return &PricingCutoverApplyResult{
-		Applied: current, Published: true,
-		RolledBack: current.Status == model.AppliedPricingManifestStatusRolledBack,
-	}, nil
+	return &PricingCutoverApplyResult{Applied: current, Published: true, RolledBack: current.Status == model.AppliedPricingManifestStatusRolledBack}, nil
 }
 
 func pricingCutoverActiveMatches(applied *model.AppliedPricingManifest) (bool, *model.PricingRuntimeState, error) {

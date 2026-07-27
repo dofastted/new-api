@@ -1470,6 +1470,29 @@ func fingerprintLogDB(db *gorm.DB, opts PricingCutoverInventoryOptions) (string,
 	}{string(common.LogDatabaseType()), rows})
 }
 
+// fingerprintLogUsageIndex is the dedicated usage-by-model index hash used by
+// fenced LOG evidence. It intentionally carries a distinct kind tag so it is
+// never a blind copy of the overall LOG fingerprint, even when both scan the
+// same model_name counts under one consistent snapshot.
+func fingerprintLogUsageIndex(db *gorm.DB) (string, error) {
+	if db == nil || !db.Migrator().HasTable(&model.Log{}) {
+		return "", fmt.Errorf("LOG_DB schema is unavailable")
+	}
+	type row struct {
+		ModelName string `json:"model_name"`
+		Count     int64  `json:"count"`
+	}
+	var rows []row
+	if err := db.Table("logs").Select("model_name as model_name, count(*) as count").Group("model_name").Order("model_name ASC").Scan(&rows).Error; err != nil {
+		return "", err
+	}
+	return hashPricingCutoverContent(struct {
+		Kind    string `json:"kind"`
+		Dialect string `json:"dialect"`
+		Rows    []row  `json:"rows"`
+	}{"log_usage_index_v1", string(common.LogDatabaseType()), rows})
+}
+
 func hashPricingCutoverContent(value any) (string, error) {
 	payload, err := common.Marshal(value)
 	if err != nil {

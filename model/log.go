@@ -75,6 +75,13 @@ func ensureLogRequestId(log *Log) {
 
 func createLog(log *Log) error {
 	ensureLogRequestId(log)
+	if SamePrimaryLogDatabase() {
+		return RunPricingUsageMutation(DB, "usage_log_write", func(tx *gorm.DB) error {
+			return tx.Create(log).Error
+		})
+	}
+	// Independent SQL/ClickHouse LOG_DB is not represented as a primary-DB
+	// transaction. Its production fence must be supplied by provider_fenced.
 	return LOG_DB.Create(log).Error
 }
 
