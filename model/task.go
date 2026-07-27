@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql/driver"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -122,6 +123,42 @@ type TaskBillingContext struct {
 	CapturedConfigHash      string `json:"captured_config_hash,omitempty"`
 	CapturedPolicyHash      string `json:"captured_policy_hash,omitempty"`
 	CapturedPricingRevision int64  `json:"captured_pricing_revision,omitempty"`
+}
+
+// HasPricingCutoverCapture reports whether cutover freeze fields are present.
+// Any of config/policy/revision capture means settlement must not consult live maps.
+func (bc *TaskBillingContext) HasPricingCutoverCapture() bool {
+	if bc == nil {
+		return false
+	}
+	return strings.TrimSpace(bc.CapturedConfigHash) != "" ||
+		strings.TrimSpace(bc.CapturedPolicyHash) != "" ||
+		bc.CapturedPricingRevision > 0
+}
+
+// ReconstructCapturedPricingConfig rebuilds the complete config implied by the
+// frozen BillingContext price/ratio fields (same path cutover inventory uses).
+// Returns ok=false when the context has no reconstructible price basis.
+func (bc *TaskBillingContext) ReconstructCapturedPricingConfig() (ModelPricingConfig, bool, error) {
+	if bc == nil {
+		return ModelPricingConfig{}, false, nil
+	}
+	var candidate ModelPricingConfig
+	switch {
+	case bc.PerCallBilling || bc.ModelPrice > 0:
+		price := bc.ModelPrice
+		candidate = ModelPricingConfig{Mode: ModelPricingModePerRequest, Price: &price}
+	case bc.ModelRatio > 0:
+		ratio := bc.ModelRatio
+		candidate = ModelPricingConfig{Mode: ModelPricingModePerToken, Ratio: &ratio}
+	default:
+		return ModelPricingConfig{}, false, nil
+	}
+	complete, err := NormalizeCompleteModelPricingConfig(candidate)
+	if err != nil {
+		return ModelPricingConfig{}, false, err
+	}
+	return complete, true, nil
 }
 
 // GetUpstreamTaskID 获取上游真实 task ID（用于与 provider 通信）

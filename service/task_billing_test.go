@@ -774,3 +774,270 @@ func TestRecalculateTaskQuotaByTokensUsesBillingContextSnapshot(t *testing.T) {
 	assert.Contains(t, log.Content, "modelRatio=2.00")
 	assert.Contains(t, log.Content, "groupRatio=0.25")
 }
+
+func taskCaptureConfigHash(t *testing.T, modelRatio float64) string {
+	t.Helper()
+	ratio := modelRatio
+	complete, err := model.NormalizeCompleteModelPricingConfig(model.ModelPricingConfig{
+		Mode:  model.ModelPricingModePerToken,
+		Ratio: &ratio,
+	})
+	require.NoError(t, err)
+	hash, err := model.ModelPricingConfigHash(complete)
+	require.NoError(t, err)
+	require.NotEmpty(t, hash)
+	return hash
+}
+
+func TestRecalculateTaskQuotaByTokens_CaptureUsesFrozenRatio(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, tokenID, channelID = 40, 40, 40
+	const initQuota, preConsumed = 10000, 10
+	const tokenRemain = 10000
+	const frozenRatio = 2.0
+
+	oldModelRatio := ratio_setting.ModelRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(oldModelRatio))
+		ratio_setting.ReplaceOfficialPricing(nil, false)
+	})
+	ratio_setting.ReplaceOfficialPricing(nil, false)
+	// Live map deliberately diverges from frozen capture.
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"test-model":99}`))
+
+	seedUser(t, userID, initQuota)
+	seedToken(t, tokenID, userID, "sk-task-capture-frozen", tokenRemain)
+	seedChannel(t, channelID)
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.PrivateData.BillingContext.ModelRatio = frozenRatio
+	task.PrivateData.BillingContext.GroupRatio = 1
+	task.PrivateData.BillingContext.ModelPrice = 0
+	task.PrivateData.BillingContext.CanonicalModelID = "test-model"
+	task.PrivateData.BillingContext.CapturedConfigHash = taskCaptureConfigHash(t, frozenRatio)
+	task.PrivateData.BillingContext.CapturedPolicyHash = "pol-frozen"
+	task.PrivateData.BillingContext.CapturedPricingRevision = 7
+
+	RecalculateTaskQuotaByTokens(ctx, task, 100)
+
+	// 100 * 2 * 1 = 200 — must ignore live ratio 99
+	const expected = 200
+	assert.Equal(t, expected, task.Quota)
+	assert.Equal(t, initQuota-(expected-preConsumed), getUserQuota(t, userID))
+
+	log := getLastLog(t)
+	require.NotNil(t, log)
+	assert.Contains(t, log.Content, "modelRatio=2.00")
+	assert.Contains(t, log.Content, "capture_rev=7")
+}
+
+func TestRecalculateTaskQuotaByTokens_CaptureIgnoresLivePriceChange(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, tokenID, channelID = 41, 41, 41
+	const initQuota, preConsumed = 10000, 50
+	const tokenRemain = 10000
+	const frozenRatio = 1.5
+
+	oldModelRatio := ratio_setting.ModelRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(oldModelRatio))
+		ratio_setting.ReplaceOfficialPricing(nil, false)
+	})
+	ratio_setting.ReplaceOfficialPricing(nil, false)
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"test-model":1.5}`))
+
+	seedUser(t, userID, initQuota)
+	seedToken(t, tokenID, userID, "sk-task-capture-livechg", tokenRemain)
+	seedChannel(t, channelID)
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.PrivateData.BillingContext.ModelRatio = frozenRatio
+	task.PrivateData.BillingContext.GroupRatio = 1
+	task.PrivateData.BillingContext.ModelPrice = 0
+	task.PrivateData.BillingContext.CanonicalModelID = "test-model"
+	task.PrivateData.BillingContext.CapturedConfigHash = taskCaptureConfigHash(t, frozenRatio)
+	task.PrivateData.BillingContext.CapturedPricingRevision = 3
+
+	// Live price changes after capture is written.
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"test-model":50}`))
+
+	RecalculateTaskQuotaByTokens(ctx, task, 100)
+
+	const expected = 150 // 100 * 1.5 * 1
+	assert.Equal(t, expected, task.Quota)
+	assert.Equal(t, initQuota-(expected-preConsumed), getUserQuota(t, userID))
+}
+
+func TestRecalculateTaskQuotaByTokens_CaptureHashMismatchFailClosed(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, tokenID, channelID = 42, 42, 42
+	const initQuota, preConsumed = 10000, 500
+	const tokenRemain = 10000
+
+	oldModelRatio := ratio_setting.ModelRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(oldModelRatio))
+		ratio_setting.ReplaceOfficialPricing(nil, false)
+	})
+	ratio_setting.ReplaceOfficialPricing(nil, false)
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"test-model":9}`))
+
+	seedUser(t, userID, initQuota)
+	seedToken(t, tokenID, userID, "sk-task-capture-mismatch", tokenRemain)
+	seedChannel(t, channelID)
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.PrivateData.BillingContext.ModelRatio = 2
+	task.PrivateData.BillingContext.GroupRatio = 1
+	task.PrivateData.BillingContext.ModelPrice = 0
+	task.PrivateData.BillingContext.CanonicalModelID = "test-model"
+	// Hash belongs to ratio=3, but BC says ratio=2 → mismatch.
+	task.PrivateData.BillingContext.CapturedConfigHash = taskCaptureConfigHash(t, 3)
+	task.PrivateData.BillingContext.CapturedPricingRevision = 9
+
+	RecalculateTaskQuotaByTokens(ctx, task, 100)
+
+	// Fail closed: keep precharge, no live fallback to 9, no second charge.
+	assert.Equal(t, preConsumed, task.Quota)
+	assert.Equal(t, initQuota, getUserQuota(t, userID))
+	assert.Equal(t, tokenRemain, getTokenRemainQuota(t, tokenID))
+	assert.Equal(t, int64(0), countLogs(t))
+}
+
+func TestRecalculateTaskQuotaByTokens_NilCaptureLegacyLivePath(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, tokenID, channelID = 43, 43, 43
+	const initQuota, preConsumed = 10000, 10
+	const tokenRemain = 10000
+
+	oldModelRatio := ratio_setting.ModelRatio2JSONString()
+	oldGroupRatio := ratio_setting.GroupRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(oldModelRatio))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(oldGroupRatio))
+		ratio_setting.ReplaceOfficialPricing(nil, false)
+	})
+	ratio_setting.ReplaceOfficialPricing(nil, false)
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"test-model":4}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
+
+	seedUser(t, userID, initQuota)
+	seedToken(t, tokenID, userID, "sk-task-capture-legacy", tokenRemain)
+	seedChannel(t, channelID)
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	// No ModelRatio on BC and no capture → live path.
+	task.PrivateData.BillingContext.ModelRatio = 0
+	task.PrivateData.BillingContext.ModelPrice = 0
+	task.PrivateData.BillingContext.GroupRatio = 0
+	task.PrivateData.BillingContext.CanonicalModelID = ""
+	task.PrivateData.BillingContext.CapturedConfigHash = ""
+	task.PrivateData.BillingContext.CapturedPolicyHash = ""
+	task.PrivateData.BillingContext.CapturedPricingRevision = 0
+	task.Group = "default"
+
+	RecalculateTaskQuotaByTokens(ctx, task, 100)
+
+	const expected = 400 // 100 * 4 * 1
+	assert.Equal(t, expected, task.Quota)
+	assert.Equal(t, initQuota-(expected-preConsumed), getUserQuota(t, userID))
+}
+
+func TestApplyCaptureThenSettle_EndToEnd(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, tokenID, channelID = 44, 44, 44
+	const initQuota, preConsumed = 10000, 20
+	const tokenRemain = 10000
+	const frozenRatio = 2.5
+
+	oldModelRatio := ratio_setting.ModelRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(oldModelRatio))
+		ratio_setting.ReplaceOfficialPricing(nil, false)
+	})
+	ratio_setting.ReplaceOfficialPricing(nil, false)
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"test-model":2.5}`))
+
+	seedUser(t, userID, initQuota)
+	seedToken(t, tokenID, userID, "sk-task-capture-e2e", tokenRemain)
+	seedChannel(t, channelID)
+
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.PrivateData.BillingContext.ModelRatio = frozenRatio
+	task.PrivateData.BillingContext.GroupRatio = 1
+	task.PrivateData.BillingContext.ModelPrice = 0
+	task.PrivateData.BillingContext.OriginModelName = "test-model"
+	require.NoError(t, model.DB.Create(task).Error)
+
+	cfgHash := taskCaptureConfigHash(t, frozenRatio)
+	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+		return model.ApplyTaskSettlementCaptureTx(tx, model.PricingCutoverTaskCapture{
+			TaskRowID:        task.ID,
+			TaskID:           task.TaskID,
+			ModelName:        "test-model",
+			CanonicalModelID: "test-model",
+			ConfigHash:       cfgHash,
+			PolicyHash:       "e2e-pol",
+			PricingRevision:  11,
+		})
+	}))
+
+	var reloaded model.Task
+	require.NoError(t, model.DB.First(&reloaded, task.ID).Error)
+	require.NotNil(t, reloaded.PrivateData.BillingContext)
+	assert.Equal(t, "test-model", reloaded.PrivateData.BillingContext.CanonicalModelID)
+	assert.Equal(t, cfgHash, reloaded.PrivateData.BillingContext.CapturedConfigHash)
+	assert.Equal(t, "e2e-pol", reloaded.PrivateData.BillingContext.CapturedPolicyHash)
+	assert.Equal(t, int64(11), reloaded.PrivateData.BillingContext.CapturedPricingRevision)
+	assert.Equal(t, frozenRatio, reloaded.PrivateData.BillingContext.ModelRatio)
+
+	// Live ratio changes after Apply capture.
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"test-model":80}`))
+
+	RecalculateTaskQuotaByTokens(ctx, &reloaded, 100)
+
+	const expected = 250 // 100 * 2.5 * 1
+	assert.Equal(t, expected, reloaded.Quota)
+	assert.Equal(t, initQuota-(expected-preConsumed), getUserQuota(t, userID))
+
+	log := getLastLog(t)
+	require.NotNil(t, log)
+	assert.Contains(t, log.Content, "capture_rev=11")
+	assert.Contains(t, log.Content, "modelRatio=2.50")
+}
+
+func TestSettleTaskBillingOnComplete_CaptureMismatchKeepsPrecharge(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, tokenID, channelID = 45, 45, 45
+	const initQuota, preConsumed = 10000, 700
+	const tokenRemain = 9000
+
+	seedUser(t, userID, initQuota)
+	seedToken(t, tokenID, userID, "sk-task-capture-settle", tokenRemain)
+	seedChannel(t, channelID)
+
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.PrivateData.BillingContext.ModelRatio = 2
+	task.PrivateData.BillingContext.GroupRatio = 1
+	task.PrivateData.BillingContext.ModelPrice = 0
+	task.PrivateData.BillingContext.CapturedConfigHash = "not-a-real-hash"
+	task.PrivateData.BillingContext.CapturedPricingRevision = 1
+
+	adaptor := &mockAdaptor{adjustReturn: 100}
+	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, TotalTokens: 999}
+
+	settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+
+	assert.Equal(t, preConsumed, task.Quota)
+	assert.Equal(t, initQuota, getUserQuota(t, userID))
+	assert.Equal(t, tokenRemain, getTokenRemainQuota(t, tokenID))
+	assert.Equal(t, int64(0), countLogs(t))
+}
