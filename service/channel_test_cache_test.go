@@ -85,6 +85,40 @@ func TestPrepareRetryAfterChannelFailureSwitchesAutoProviderGroup(t *testing.T) 
 	assert.Contains(t, param.ExcludedChannelIds, primary.Id)
 }
 
+func TestCacheGetRandomSatisfiedChannelPollsSamePrioritySiblingAfterFailure(t *testing.T) {
+	db := setupChannelHealthRoutingTestDB(t)
+	primary := seedHealthRoutingChannelForGroup(t, db, 41021, constant.ChannelTypeOpenAI, "codex-test", "gpt-5.6-luna", 100)
+	sibling := seedHealthRoutingChannelForGroup(t, db, 41022, constant.ChannelTypeOpenAI, "codex-test", "gpt-5.6-luna", 100)
+	lower := seedHealthRoutingChannelForGroup(t, db, 41023, constant.ChannelTypeOpenAI, "codex-test", "gpt-5.6-luna", 10)
+	model.InitChannelCache()
+
+	param := &RetryParam{
+		Ctx:        newHealthRoutingContext(),
+		TokenGroup: "codex-test",
+		ModelName:  "gpt-5.6-luna",
+		Retry:      common.GetPointer(0),
+	}
+
+	first, group, err := CacheGetRandomSatisfiedChannel(param)
+	require.NoError(t, err)
+	require.NotNil(t, first)
+	assert.Equal(t, "codex-test", group)
+	assert.Contains(t, []int{primary.Id, sibling.Id}, first.Id)
+
+	PrepareRetryAfterChannelFailure(param, first)
+	param.IncreaseRetry()
+
+	second, nextGroup, err := CacheGetRandomSatisfiedChannel(param)
+	require.NoError(t, err)
+	require.NotNil(t, second)
+	assert.Equal(t, "codex-test", nextGroup)
+	assert.NotEqual(t, first.Id, second.Id)
+	assert.Contains(t, []int{primary.Id, sibling.Id}, second.Id)
+	assert.NotEqual(t, lower.Id, second.Id)
+	assert.Contains(t, param.ExcludedChannelIds, first.Id)
+}
+
+
 func TestRetryParamKeepsFailedExclusionsWhenRateLimitResets(t *testing.T) {
 	param := &RetryParam{}
 

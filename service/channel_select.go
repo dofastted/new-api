@@ -332,8 +332,15 @@ func retryAutoGroups(param *RetryParam) []string {
 }
 
 func selectCachedHealthyChannel(param *RetryParam, group string, retry int) (*model.Channel, error) {
+	// After durable channel failures, always re-select from the highest remaining
+	// priority among non-excluded channels. Reusing the attempt counter as a
+	// priority-tier index would skip same-priority siblings and block polling.
+	priorityRetry := retry
+	if param != nil && len(param.FailedChannelIds) > 0 {
+		priorityRetry = 0
+	}
 	for {
-		channel, err := model.GetRandomSatisfiedChannel(group, param.ModelName, retry, param.RequestPath, param.SelectionExcludedChannelIds())
+		channel, err := model.GetRandomSatisfiedChannel(group, param.ModelName, priorityRetry, param.RequestPath, param.SelectionExcludedChannelIds())
 		if err != nil || channel == nil {
 			return channel, err
 		}
