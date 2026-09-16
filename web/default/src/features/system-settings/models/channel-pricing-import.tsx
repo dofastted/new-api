@@ -142,9 +142,7 @@ function ChannelPricingRowCard({
             {row.conflict ? (
               <Badge variant='destructive'>{t('Conflict')}</Badge>
             ) : null}
-            {row.orphan ? (
-              <Badge variant='outline'>{t('Orphan')}</Badge>
-            ) : null}
+            {row.orphan ? <Badge variant='outline'>{t('Orphan')}</Badge> : null}
             {!row.supported ? (
               <Badge variant='destructive'>{t('Unsupported')}</Badge>
             ) : null}
@@ -240,7 +238,9 @@ export function ChannelPricingImport({
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const updateOption = useUpdateOption()
-  const [selectedChannelId, setSelectedChannelId] = useState<number | null>(null)
+  const [selectedChannelId, setSelectedChannelId] = useState<number | null>(
+    null
+  )
   const [candidate, setCandidate] = useState<ChannelPricingPreview | null>(null)
   const [selectedCanonicalIds, setSelectedCanonicalIds] = useState<Set<string>>(
     new Set()
@@ -258,7 +258,8 @@ export function ChannelPricingImport({
     queryFn: getChannelPricingStatus,
   })
   const serverEnabled =
-    statusQuery.data?.success === true && statusQuery.data.data?.enabled === true
+    statusQuery.data?.success === true &&
+    statusQuery.data.data?.enabled === true
   const switchChecked = statusQuery.data?.success
     ? statusQuery.data.data?.enabled === true
     : optionEnabled
@@ -384,7 +385,9 @@ export function ChannelPricingImport({
         )
       )
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : t('Operation failed'))
+      toast.error(
+        error instanceof Error ? error.message : t('Operation failed')
+      )
     }
   }
 
@@ -425,7 +428,9 @@ export function ChannelPricingImport({
       ])
       toast.success(t('Operation successful'))
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : t('Operation failed'))
+      toast.error(
+        error instanceof Error ? error.message : t('Operation failed')
+      )
     }
   }
 
@@ -469,7 +474,9 @@ export function ChannelPricingImport({
           <div className='flex flex-col gap-2 sm:flex-row sm:items-center'>
             <Select
               items={channelItems}
-              value={selectedChannelId === null ? null : String(selectedChannelId)}
+              value={
+                selectedChannelId === null ? null : String(selectedChannelId)
+              }
               disabled={!serverEnabled || channelsQuery.isLoading}
               onValueChange={(value) => {
                 setSelectedChannelId(value === null ? null : Number(value))
@@ -491,7 +498,9 @@ export function ChannelPricingImport({
                   {channels.map((channel) => (
                     <SelectItem key={channel.id} value={String(channel.id)}>
                       <span className='min-w-0 truncate'>{channel.name}</span>
-                      <span className='text-muted-foreground'>#{channel.id}</span>
+                      <span className='text-muted-foreground'>
+                        #{channel.id}
+                      </span>
                     </SelectItem>
                   ))}
                 </SelectGroup>
@@ -557,7 +566,10 @@ export function ChannelPricingImport({
       ) : null}
 
       {candidate ? (
-        <section className='space-y-4' aria-labelledby='channel-pricing-preview-title'>
+        <section
+          className='space-y-4'
+          aria-labelledby='channel-pricing-preview-title'
+        >
           <div className='flex flex-col gap-3 rounded-xl border p-3 sm:flex-row sm:items-start sm:justify-between sm:p-4'>
             <div className='space-y-1'>
               <h3 id='channel-pricing-preview-title' className='font-semibold'>
@@ -565,7 +577,8 @@ export function ChannelPricingImport({
               </h3>
               <div className='text-muted-foreground flex flex-wrap gap-x-4 gap-y-1 text-sm'>
                 <span>
-                  {t('Channel')}: {candidate.channel.name} (#{candidate.channel.id})
+                  {t('Channel')}: {candidate.channel.name} (#
+                  {candidate.channel.id})
                 </span>
                 <span>
                   {t('Fetched at')}:{' '}

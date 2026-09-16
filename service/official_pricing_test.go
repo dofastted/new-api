@@ -624,7 +624,6 @@ func TestParseOpenAIOfficialTokenPricingMarkdownStandardTable(t *testing.T) {
 	assert.Equal(t, 1.25, createCacheRatio["gpt-5.6-luna"])
 }
 
-
 func TestMergePreservedOfficialPricingRowsKeepsFailedProviderCatalog(t *testing.T) {
 	setupOfficialMetadataServiceTestDB(t)
 

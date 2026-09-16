@@ -25,8 +25,8 @@ import { PaymentSettingsSection } from '../integrations/payment-settings-section
 import { RatioSettingsCard } from '../models/ratio-settings-card'
 import type { BillingSettings } from '../types'
 import { createSectionRegistry } from '../utils/section-registry'
-import { UserLevelGroupSection } from './user-level-group-section'
 import { ProviderGroupsOverviewSection } from './provider-groups-overview-section'
+import { UserLevelGroupSection } from './user-level-group-section'
 
 const getModelDefaults = (settings: BillingSettings) => ({
   ModelPrice: settings.ModelPrice,

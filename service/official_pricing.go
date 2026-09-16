@@ -46,17 +46,17 @@ type OfficialPricingSource struct {
 }
 
 type OfficialPricingSyncResult struct {
-	SnapshotID         string                           `json:"snapshot_id"`
-	EntriesCount       int                              `json:"entries_count"`
-	Sources            []OfficialPricingSource          `json:"sources"`
-	Counts             map[string]int                   `json:"counts"`
-	Errors             map[string]string                `json:"errors,omitempty"`
-	DisabledProviders  map[string]string                `json:"disabled_providers,omitempty"`
-	MetadataSync       *OfficialModelMetadataSyncResult `json:"metadata_sync,omitempty"`
-	FreshCount         int                              `json:"fresh_count"`
-	CarriedCount       int                              `json:"carried_count"`
-	StaleCount         int                              `json:"stale_count"`
-	RemovedCount       int                              `json:"removed_count"`
+	SnapshotID        string                           `json:"snapshot_id"`
+	EntriesCount      int                              `json:"entries_count"`
+	Sources           []OfficialPricingSource          `json:"sources"`
+	Counts            map[string]int                   `json:"counts"`
+	Errors            map[string]string                `json:"errors,omitempty"`
+	DisabledProviders map[string]string                `json:"disabled_providers,omitempty"`
+	MetadataSync      *OfficialModelMetadataSyncResult `json:"metadata_sync,omitempty"`
+	FreshCount        int                              `json:"fresh_count"`
+	CarriedCount      int                              `json:"carried_count"`
+	StaleCount        int                              `json:"stale_count"`
+	RemovedCount      int                              `json:"removed_count"`
 }
 
 type OfficialModelMetadataSyncResult struct {
@@ -111,21 +111,20 @@ type officialModelMetadataEntry struct {
 }
 
 type OfficialTokenPricing struct {
-	Provider                 string
-	Model                    string
-	SourceURL                string
-	InputUSDPerMTok          float64
-	OutputUSDPerMTok         float64
-	CacheReadUSDPerMTok      *float64
-	CacheWriteUSDPerMTok     *float64 // compatibility: 5m default when split present
-	CacheWrite5mUSDPerMTok   *float64
-	CacheWrite1hUSDPerMTok   *float64
-	CacheReadRatio           *float64
-	CacheWriteRatio          *float64 // compatibility: 5m default
-	CacheWrite5mRatio        *float64
-	CacheWrite1hRatio        *float64
+	Provider               string
+	Model                  string
+	SourceURL              string
+	InputUSDPerMTok        float64
+	OutputUSDPerMTok       float64
+	CacheReadUSDPerMTok    *float64
+	CacheWriteUSDPerMTok   *float64 // compatibility: 5m default when split present
+	CacheWrite5mUSDPerMTok *float64
+	CacheWrite1hUSDPerMTok *float64
+	CacheReadRatio         *float64
+	CacheWriteRatio        *float64 // compatibility: 5m default
+	CacheWrite5mRatio      *float64
+	CacheWrite1hRatio      *float64
 }
-
 
 func SyncOfficialPricing(ctx context.Context) (*OfficialPricingSyncResult, error) {
 	catalogResult, err := RunCatalogSync(ctx, CatalogSyncRequest{
@@ -563,7 +562,6 @@ func officialModelMetadataEntries(rows []model.OfficialModelPrice) ([]officialMo
 	return entries, nil
 }
 
-
 func officialPricingProviderVendor(provider string) (officialVendorMetadata, bool) {
 	switch provider {
 	case OfficialPricingProviderOpenAI:
@@ -862,15 +860,15 @@ func parseOpenAIMarkdownTokenPricing(content, sourceURL string) ([]OfficialToken
 			cacheWritePrice = &cacheWrite
 		}
 		entries = append(entries, OfficialTokenPricing{
-			Provider:            OfficialPricingProviderOpenAI,
-			Model:               modelName,
-			SourceURL:           sourceURL,
-			InputUSDPerMTok:     input,
-			OutputUSDPerMTok:    output,
-			CacheReadUSDPerMTok: cacheReadPrice,
+			Provider:             OfficialPricingProviderOpenAI,
+			Model:                modelName,
+			SourceURL:            sourceURL,
+			InputUSDPerMTok:      input,
+			OutputUSDPerMTok:     output,
+			CacheReadUSDPerMTok:  cacheReadPrice,
 			CacheWriteUSDPerMTok: cacheWritePrice,
-			CacheReadRatio:      cacheReadRatio,
-			CacheWriteRatio:     cacheWriteRatio,
+			CacheReadRatio:       cacheReadRatio,
+			CacheWriteRatio:      cacheWriteRatio,
 		})
 	}
 	if len(entries) == 0 {

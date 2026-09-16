@@ -74,7 +74,9 @@ const formatTimestamp = (value) => {
 };
 
 const readStoredChannelId = () => {
-  const value = Number(localStorage.getItem(CHANNEL_PRICING_IMPORT_STORAGE_KEY));
+  const value = Number(
+    localStorage.getItem(CHANNEL_PRICING_IMPORT_STORAGE_KEY),
+  );
   return Number.isInteger(value) && value > 0 ? value : undefined;
 };
 
@@ -103,9 +105,8 @@ export default function UpstreamRatioSync(props) {
   const [applyLoading, setApplyLoading] = useState(false);
   const [loadError, setLoadError] = useState('');
   const [channels, setChannels] = useState([]);
-  const [selectedChannelId, setSelectedChannelId] = useState(
-    readStoredChannelId,
-  );
+  const [selectedChannelId, setSelectedChannelId] =
+    useState(readStoredChannelId);
   const [candidate, setCandidate] = useState(null);
   const [selectedModels, setSelectedModels] = useState([]);
   const [confirmedConflicts, setConfirmedConflicts] = useState([]);
@@ -194,9 +195,7 @@ export default function UpstreamRatioSync(props) {
       if (!confirmedEnabled) clearPreview();
       if (props.refresh) await props.refresh();
       showSuccess(
-        confirmedEnabled
-          ? t('渠道价格导入已启用')
-          : t('渠道价格导入已禁用'),
+        confirmedEnabled ? t('渠道价格导入已启用') : t('渠道价格导入已禁用'),
       );
     } catch (error) {
       showError(error.message || t('更新渠道价格导入设置失败'));
@@ -208,10 +207,7 @@ export default function UpstreamRatioSync(props) {
   const handleChannelChange = (value) => {
     const channelId = Number(value);
     setSelectedChannelId(channelId);
-    localStorage.setItem(
-      CHANNEL_PRICING_IMPORT_STORAGE_KEY,
-      String(channelId),
-    );
+    localStorage.setItem(CHANNEL_PRICING_IMPORT_STORAGE_KEY, String(channelId));
     clearPreview();
   };
 
@@ -256,9 +252,7 @@ export default function UpstreamRatioSync(props) {
 
   const removeSelectedModel = (modelId) => {
     setSelectedModels((current) => current.filter((id) => id !== modelId));
-    setConfirmedConflicts((current) =>
-      current.filter((id) => id !== modelId),
-    );
+    setConfirmedConflicts((current) => current.filter((id) => id !== modelId));
   };
 
   const handleRowSelection = (row, checked) => {
@@ -313,8 +307,7 @@ export default function UpstreamRatioSync(props) {
 
     const unconfirmedConflict = selectedRows.find(
       (row) =>
-        row.conflict &&
-        !confirmedConflicts.includes(row.canonical_model_id),
+        row.conflict && !confirmedConflicts.includes(row.canonical_model_id),
     );
     if (unconfirmedConflict) {
       showError(t('每个价格冲突都必须单独确认替换'));
@@ -359,10 +352,9 @@ export default function UpstreamRatioSync(props) {
     }
     Modal.confirm({
       title: t('确认导入价格'),
-      content: t(
-        '将导入明确勾选的 {{count}} 个模型，未勾选的模型不会更改。',
-        { count: selectedCount },
-      ),
+      content: t('将导入明确勾选的 {{count}} 个模型，未勾选的模型不会更改。', {
+        count: selectedCount,
+      }),
       okText: t('导入选中项'),
       cancelText: t('取消'),
       onOk: performApply,
@@ -515,7 +507,12 @@ export default function UpstreamRatioSync(props) {
   return (
     <Form.Section text={renderHeader()}>
       <Spin spinning={initialLoading} size='large'>
-        <Space vertical align='start' style={{ width: '100%' }} spacing='medium'>
+        <Space
+          vertical
+          align='start'
+          style={{ width: '100%' }}
+          spacing='medium'
+        >
           {loadError && (
             <Banner
               type='danger'
@@ -594,13 +591,10 @@ export default function UpstreamRatioSync(props) {
                   description={
                     applyResult.already_applied
                       ? t('该候选和所选模型已应用')
-                      : t(
-                          '已导入 {{count}} 个模型，定价版本为 {{revision}}',
-                          {
-                            count: applyResult.updated,
-                            revision: applyResult.revision,
-                          },
-                        )
+                      : t('已导入 {{count}} 个模型，定价版本为 {{revision}}', {
+                          count: applyResult.updated,
+                          revision: applyResult.revision,
+                        })
                   }
                 />
               )}

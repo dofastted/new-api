@@ -118,7 +118,6 @@ func TestCacheGetRandomSatisfiedChannelPollsSamePrioritySiblingAfterFailure(t *t
 	assert.Contains(t, param.ExcludedChannelIds, first.Id)
 }
 
-
 func TestRetryParamKeepsFailedExclusionsWhenRateLimitResets(t *testing.T) {
 	param := &RetryParam{}
 

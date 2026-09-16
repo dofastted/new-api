@@ -17,8 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 
-export const CHANNEL_PRICING_IMPORT_OPTION =
-  'ChannelPricingImportEnabled';
+export const CHANNEL_PRICING_IMPORT_OPTION = 'ChannelPricingImportEnabled';
 
 export const CHANNEL_PRICING_IMPORT_STORAGE_KEY =
   'channel_pricing_import_channel_id';

@@ -271,11 +271,11 @@ func TestActivateAndPublish_PostCommitPublishFailureKeepsPending(t *testing.T) {
 	nextRev, err := model.GetPricingRuntimeRevision()
 	require.NoError(t, err)
 	manifest := &CatalogCandidateManifest{
-		SnapshotID:       "op_pending_pub",
-		RunID:            "cr_pending_pub",
-		ExpectedRevision: nextRev,
+		SnapshotID:         "op_pending_pub",
+		RunID:              "cr_pending_pub",
+		ExpectedRevision:   nextRev,
 		PreviousSnapshotID: oldAct.SnapshotID,
-		CandidateHash:    "hash-pending",
+		CandidateHash:      "hash-pending",
 		Rows: []model.OfficialModelPrice{{
 			Provider: OfficialPricingProviderOpenAI, ModelName: "gpt-new-pending",
 			ModelRatio: 9.0, CompletionRatio: 9.0, Lifecycle: model.OfficialPriceLifecycleFresh,

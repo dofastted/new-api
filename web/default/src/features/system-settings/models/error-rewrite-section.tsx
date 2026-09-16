@@ -78,7 +78,8 @@ const DEFAULT_ERROR_REWRITE_RULES: ErrorRewriteRule[] = [
     name: 'generic-429',
     status_codes: '429',
     keywords: [],
-    message: "We're experiencing high demand right now. Please retry in a moment.",
+    message:
+      "We're experiencing high demand right now. Please retry in a moment.",
     status_code: 429,
     enabled: true,
   },
@@ -101,7 +102,10 @@ const DEFAULT_ERROR_REWRITE_RULES: ErrorRewriteRule[] = [
   {
     name: 'claude-cli-required',
     status_codes: '',
-    keywords: ['official Claude CLI', 'only accessible via the official Claude CLI'],
+    keywords: [
+      'official Claude CLI',
+      'only accessible via the official Claude CLI',
+    ],
     message:
       'This model requires the official Claude Code CLI. Please use Claude Code and retry.',
     status_code: 403,
@@ -135,7 +139,9 @@ const DEFAULT_ERROR_REWRITE_RULES: ErrorRewriteRule[] = [
 ]
 
 function ruleToForm(rule: ErrorRewriteRule): ErrorRewriteRuleForm {
-  const keywordsText = Array.isArray(rule.keywords) ? rule.keywords.join('\n') : ''
+  const keywordsText = Array.isArray(rule.keywords)
+    ? rule.keywords.join('\n')
+    : ''
   const id = `error-rewrite-rule-${nextErrorRewriteRuleId}`
   nextErrorRewriteRuleId += 1
   return {
@@ -167,7 +173,8 @@ function formToRule(rule: ErrorRewriteRuleForm): ErrorRewriteRule {
 function parseRules(value: string): ErrorRewriteRuleForm[] {
   try {
     const parsed = JSON.parse(value)
-    if (!Array.isArray(parsed)) return DEFAULT_ERROR_REWRITE_RULES.map(ruleToForm)
+    if (!Array.isArray(parsed))
+      return DEFAULT_ERROR_REWRITE_RULES.map(ruleToForm)
     return parsed.map((rule) => ruleToForm(rule as ErrorRewriteRule))
   } catch {
     return DEFAULT_ERROR_REWRITE_RULES.map(ruleToForm)
@@ -190,7 +197,9 @@ export function ErrorRewriteSection(props: ErrorRewriteSectionProps) {
   )
   const baselineRef = useRef({
     enabled: props.defaultValues['error_rewrite.enabled'],
-    rules: serializeRules(parseRules(props.defaultValues['error_rewrite.rules'])),
+    rules: serializeRules(
+      parseRules(props.defaultValues['error_rewrite.rules'])
+    ),
   })
 
   useEffect(() => {
@@ -249,7 +258,8 @@ export function ErrorRewriteSection(props: ErrorRewriteSectionProps) {
         name: 'custom-rule',
         statusCodes: '',
         keywordsText: '',
-        message: "We're experiencing high demand right now. Please retry in a moment.",
+        message:
+          "We're experiencing high demand right now. Please retry in a moment.",
         statusCode: 0,
         enabled: true,
       },
@@ -333,7 +343,12 @@ export function ErrorRewriteSection(props: ErrorRewriteSectionProps) {
                 )}
               </p>
             </div>
-            <Button type='button' variant='outline' size='sm' onClick={handleAddRule}>
+            <Button
+              type='button'
+              variant='outline'
+              size='sm'
+              onClick={handleAddRule}
+            >
               <Plus data-icon='inline-start' />
               {t('Add rule')}
             </Button>

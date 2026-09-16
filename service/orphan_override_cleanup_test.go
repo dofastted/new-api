@@ -114,7 +114,7 @@ func TestBuildPricingResolverHidesOrphansWhenRequested(t *testing.T) {
 	cfg := completePricingConfigForTest(t, model.ModelPricingConfig{Mode: model.ModelPricingModePerToken, Ratio: &ratio})
 	require.NoError(t, model.UpsertModelPricingOverrideTx(model.DB, "pure-orphan-override", cfg, model.ModelPricingOverrideOriginLegacyOption))
 	require.NoError(t, model.DB.Create(&model.OfficialModelPrice{
-		SnapshotID:     "op_orphan_resolver",
+		SnapshotID:      "op_orphan_resolver",
 		Provider:        OfficialPricingProviderOpenAI,
 		ModelName:       "catalog-model",
 		SourceURL:       OfficialPricingOpenAIURL,

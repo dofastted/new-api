@@ -1307,7 +1307,6 @@ function ProviderGroupDetail({
                 </ul>
               )}
 
-
               <Collapsible
                 open={advancedTiersOpen}
                 onOpenChange={setAdvancedTiersOpen}

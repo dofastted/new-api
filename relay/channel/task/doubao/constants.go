@@ -10,4 +10,3 @@ var ModelList = []string{
 }
 
 var ChannelName = "doubao-video"
-
