@@ -1,19 +1,22 @@
 package gemini
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/QuantumNous/new-api/pkg/pricingruntime"
 )
 
-// ParseVeoDurationSeconds extracts durationSeconds from metadata.
-// Returns 8 (Veo default) when not specified or invalid.
-func ParseVeoDurationSeconds(metadata map[string]any) int {
+// ParseVeoDurationSeconds extracts durationSeconds from metadata. The caller
+// supplies the captured policy default; request parsing owns no billing value.
+func ParseVeoDurationSeconds(metadata map[string]any, defaultSeconds int) int {
 	if metadata == nil {
-		return 8
+		return defaultSeconds
 	}
 	v, ok := metadata["durationSeconds"]
 	if !ok {
-		return 8
+		return defaultSeconds
 	}
 	switch n := v.(type) {
 	case float64:
@@ -25,33 +28,31 @@ func ParseVeoDurationSeconds(metadata map[string]any) int {
 			return n
 		}
 	}
-	return 8
+	return defaultSeconds
 }
 
-// ParseVeoResolution extracts resolution from metadata.
-// Returns "720p" when not specified.
+// ParseVeoResolution extracts resolution from metadata. An omitted/invalid
+// value stays empty so billing can use the captured default_resolution ratio.
 func ParseVeoResolution(metadata map[string]any) string {
 	if metadata == nil {
-		return "720p"
+		return ""
 	}
 	v, ok := metadata["resolution"]
 	if !ok {
-		return "720p"
+		return ""
 	}
 	if s, ok := v.(string); ok && s != "" {
 		return strings.ToLower(s)
 	}
-	return "720p"
+	return ""
 }
 
 // ResolveVeoDuration returns the effective duration in seconds.
-// Priority: metadata["durationSeconds"] > stdDuration > stdSeconds > default (8).
-func ResolveVeoDuration(metadata map[string]any, stdDuration int, stdSeconds string) int {
+// Priority: metadata["durationSeconds"] > stdDuration > stdSeconds > policy default.
+func ResolveVeoDuration(metadata map[string]any, stdDuration int, stdSeconds string, defaultSeconds int) int {
 	if metadata != nil {
 		if _, exists := metadata["durationSeconds"]; exists {
-			if d := ParseVeoDurationSeconds(metadata); d > 0 {
-				return d
-			}
+			return ParseVeoDurationSeconds(metadata, defaultSeconds)
 		}
 	}
 	if stdDuration > 0 {
@@ -60,30 +61,57 @@ func ResolveVeoDuration(metadata map[string]any, stdDuration int, stdSeconds str
 	if s, err := strconv.Atoi(stdSeconds); err == nil && s > 0 {
 		return s
 	}
-	return 8
+	return defaultSeconds
 }
 
-// ResolveVeoResolution returns the effective resolution string (lowercase).
-// Priority: metadata["resolution"] > SizeToVeoResolution(stdSize) > default ("720p").
+// ResolveVeoResolution returns the effective request resolution in lowercase.
+// Empty means the provider/request default; its multiplier is policy-owned.
 func ResolveVeoResolution(metadata map[string]any, stdSize string) string {
 	if metadata != nil {
 		if _, exists := metadata["resolution"]; exists {
-			if r := ParseVeoResolution(metadata); r != "" {
-				return r
-			}
+			return ParseVeoResolution(metadata)
 		}
 	}
 	if stdSize != "" {
 		return SizeToVeoResolution(stdSize)
 	}
-	return "720p"
+	return ""
+}
+
+// VeoBillingRatios resolves Veo duration and resolution billing exclusively
+// from the immutable modifier policy captured with the base pricing decision.
+func VeoBillingRatios(decision pricingruntime.BillingDecision, modelName string, metadata map[string]any, duration int, seconds, size string) (map[string]float64, error) {
+	policy, err := pricingruntime.ParseModifierPolicy(decision)
+	if err != nil {
+		return nil, err
+	}
+	defaultSeconds, ok := policy.TaskRatio("veo", "default_seconds")
+	if !ok || defaultSeconds <= 0 {
+		return nil, fmt.Errorf("veo modifier policy missing positive default_seconds")
+	}
+	defaultResolution, ok := policy.TaskRatio("veo", "default_resolution")
+	if !ok || defaultResolution <= 0 {
+		return nil, fmt.Errorf("veo modifier policy missing positive default_resolution")
+	}
+
+	resolutionRatio := defaultResolution
+	if ResolveVeoResolution(metadata, size) == "4k" {
+		resolutionRatio, ok = policy.TaskRatio("veo", "4k:"+modelName)
+		if !ok || resolutionRatio <= 0 {
+			return nil, fmt.Errorf("veo modifier policy missing positive 4k ratio for model %q", modelName)
+		}
+	}
+	return map[string]float64{
+		"seconds":    float64(ResolveVeoDuration(metadata, duration, seconds, int(defaultSeconds))),
+		"resolution": resolutionRatio,
+	}, nil
 }
 
 // SizeToVeoResolution converts a "WxH" size string to a Veo resolution label.
 func SizeToVeoResolution(size string) string {
 	parts := strings.SplitN(strings.ToLower(size), "x", 2)
 	if len(parts) != 2 {
-		return "720p"
+		return ""
 	}
 	w, _ := strconv.Atoi(parts[0])
 	h, _ := strconv.Atoi(parts[1])
@@ -115,24 +143,4 @@ func SizeToVeoAspectRatio(size string) string {
 		return "9:16"
 	}
 	return "16:9"
-}
-
-// VeoResolutionRatio returns the pricing multiplier for the given resolution.
-// Standard resolutions (720p, 1080p) return 1.0.
-// 4K returns a model-specific multiplier based on Google's official pricing.
-func VeoResolutionRatio(modelName, resolution string) float64 {
-	if resolution != "4k" {
-		return 1.0
-	}
-	// 4K multipliers derived from Vertex AI official pricing (video+audio base):
-	//   veo-3.1-generate:      $0.60 / $0.40 = 1.5
-	//   veo-3.1-fast-generate: $0.35 / $0.15 ≈ 2.333
-	// Veo 3.0 models do not support 4K; return 1.0 as fallback.
-	if strings.Contains(modelName, "3.1-fast-generate") {
-		return 2.333333
-	}
-	if strings.Contains(modelName, "3.1-generate") || strings.Contains(modelName, "3.1") {
-		return 1.5
-	}
-	return 1.0
 }

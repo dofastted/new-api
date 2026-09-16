@@ -20,25 +20,37 @@ import (
 )
 
 func TestSettleTestQuotaUsesTieredBilling(t *testing.T) {
+	expr := `param("stream") == true ? tier("stream", p * 3) : tier("base", p * 2)`
+	priceData := types.PriceData{
+		BillingDecision:   capturedChannelTestBillingDecision(t, "channel-test-model", expr),
+		ModelRatio:        1,
+		CompletionRatio:   2,
+		QuotaToPreConsume: 1500,
+		GroupRatioInfo:    types.GroupRatioInfo{GroupRatio: 1},
+	}
 	info := &relaycommon.RelayInfo{
+		OriginModelName: "channel-test-model",
+		PriceData:       priceData,
 		TieredBillingSnapshot: &billingexpr.BillingSnapshot{
-			BillingMode:   "tiered_expr",
-			ExprString:    `param("stream") == true ? tier("stream", p * 3) : tier("base", p * 2)`,
-			ExprHash:      billingexpr.ExprHashString(`param("stream") == true ? tier("stream", p * 3) : tier("base", p * 2)`),
-			GroupRatio:    1,
-			EstimatedTier: "stream",
-			QuotaPerUnit:  common.QuotaPerUnit,
-			ExprVersion:   1,
+			BillingMode:               "tiered_expr",
+			ModelName:                 "channel-test-model",
+			ExprString:                expr,
+			ExprHash:                  billingexpr.ExprHashString(expr),
+			GroupRatio:                1,
+			EstimatedPromptTokens:     1000,
+			EstimatedQuotaBeforeGroup: 1500,
+			EstimatedQuotaAfterGroup:  1500,
+			EstimatedTier:             "stream",
+			QuotaPerUnit:              common.QuotaPerUnit,
+			ExprVersion:               1,
 		},
 		BillingRequestInput: &billingexpr.RequestInput{
 			Body: []byte(`{"stream":true}`),
 		},
+		FinalPreConsumedQuota: 1500,
 	}
 
-	quota, result := settleTestQuota(info, types.PriceData{
-		ModelRatio:      1,
-		CompletionRatio: 2,
-	}, &dto.Usage{
+	quota, result := settleTestQuota(info, priceData, &dto.Usage{
 		PromptTokens: 1000,
 	})
 
@@ -51,15 +63,21 @@ func TestBuildTestLogOtherInjectsTieredInfo(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 
+	expr := `tier("base", p * 2)`
+	priceData := types.PriceData{
+		BillingDecision: capturedChannelTestBillingDecision(t, "channel-test-model", expr),
+		GroupRatioInfo:  types.GroupRatioInfo{GroupRatio: 1},
+	}
 	info := &relaycommon.RelayInfo{
+		OriginModelName: "channel-test-model",
+		PriceData:       priceData,
 		TieredBillingSnapshot: &billingexpr.BillingSnapshot{
 			BillingMode: "tiered_expr",
-			ExprString:  `tier("base", p * 2)`,
+			ExprString:  expr,
+			ExprHash:    billingexpr.ExprHashString(expr),
+			GroupRatio:  1,
 		},
 		ChannelMeta: &relaycommon.ChannelMeta{},
-	}
-	priceData := types.PriceData{
-		GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1},
 	}
 	usage := &dto.Usage{
 		PromptTokensDetails: dto.InputTokenDetails{
@@ -74,6 +92,8 @@ func TestBuildTestLogOtherInjectsTieredInfo(t *testing.T) {
 	require.Equal(t, "tiered_expr", other["billing_mode"])
 	require.Equal(t, "base", other["matched_tier"])
 	require.NotEmpty(t, other["expr_b64"])
+	require.Equal(t, priceData.BillingDecision.ConfigHash, other["pricing_config_hash"])
+	require.Equal(t, priceData.BillingDecision.PolicyHash, other["billing_policy_hash"])
 }
 
 func TestResolveChannelTestUserIDUsesRequestUser(t *testing.T) {
@@ -155,6 +175,7 @@ func TestChannelRunsManualClaudeProbeDespiteCachedFailure(t *testing.T) {
 	})
 
 	modelName := "grok-claude"
+	publishModelListPricingGeneration(t, map[string]string{modelName: modelListTestPerRequestConfig})
 	probeCalls := 0
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		probeCalls++

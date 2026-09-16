@@ -2,19 +2,19 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 
-	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/pricingruntime"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
 )
 
 var (
@@ -29,20 +29,17 @@ var (
 func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo) {
 	tokenName := c.GetString("token_name")
 	logContent := fmt.Sprintf("操作 %s", info.Action)
-	// 支持任务仅按次计费
-	if common.StringsContains(constant.TaskPricePatches, info.OriginModelName) {
+	if info.PriceData.BillingDecision.Config.Mode == pricingruntime.PricingModePerRequest {
 		logContent = fmt.Sprintf("%s，按次计费", logContent)
-	} else {
-		if len(info.PriceData.OtherRatios) > 0 {
-			var contents []string
-			for key, ra := range info.PriceData.OtherRatios {
-				if 1.0 != ra {
-					contents = append(contents, fmt.Sprintf("%s: %.2f", key, ra))
-				}
+	} else if len(info.PriceData.OtherRatios) > 0 {
+		var contents []string
+		for key, ra := range info.PriceData.OtherRatios {
+			if 1.0 != ra {
+				contents = append(contents, fmt.Sprintf("%s: %.2f", key, ra))
 			}
-			if len(contents) > 0 {
-				logContent = fmt.Sprintf("%s, 计算参数：%s", logContent, strings.Join(contents, ", "))
-			}
+		}
+		if len(contents) > 0 {
+			logContent = fmt.Sprintf("%s, 计算参数：%s", logContent, strings.Join(contents, ", "))
 		}
 	}
 	other := make(map[string]interface{})
@@ -141,16 +138,28 @@ func taskBillingOther(task *model.Task) map[string]interface{} {
 			}
 		}
 		if bc.HasPricingCutoverCapture() {
+			if id := strings.TrimSpace(bc.RequestedModelID); id != "" {
+				other["requested_model_id"] = id
+			}
 			if id := strings.TrimSpace(bc.CanonicalModelID); id != "" {
 				other["canonical_model_id"] = id
 			}
-			if h := strings.TrimSpace(bc.CapturedConfigHash); h != "" {
-				other["captured_config_hash"] = h
+			if authority := strings.TrimSpace(bc.Authority); authority != "" {
+				other["pricing_authority"] = authority
 			}
-			if h := strings.TrimSpace(bc.CapturedPolicyHash); h != "" {
-				other["captured_policy_hash"] = h
+			if hash := strings.TrimSpace(bc.ConfigHash); hash != "" {
+				other["config_hash"] = hash
+			} else if hash = strings.TrimSpace(bc.CapturedConfigHash); hash != "" {
+				other["captured_config_hash"] = hash
 			}
-			if bc.CapturedPricingRevision > 0 {
+			if hash := strings.TrimSpace(bc.PolicyHash); hash != "" {
+				other["policy_hash"] = hash
+			} else if hash = strings.TrimSpace(bc.CapturedPolicyHash); hash != "" {
+				other["captured_policy_hash"] = hash
+			}
+			if bc.Revision > 0 {
+				other["pricing_revision"] = bc.Revision
+			} else if bc.CapturedPricingRevision > 0 {
 				other["captured_pricing_revision"] = bc.CapturedPricingRevision
 			}
 		}
@@ -272,10 +281,9 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 // 当任务成功且返回了 totalTokens 时，根据模型倍率和分组倍率重新计算实际扣费额度，
 // 与预扣费的差额进行补扣或退还。支持钱包和订阅计费来源。
 //
-// Cutover capture: when CapturedConfigHash/PolicyHash/PricingRevision are set,
-// rates are resolved only from the frozen generation/config identity. Live
-// mutable ratio maps and the current pricing revision are never consulted.
-// Hash mismatch or missing frozen config fails closed (keeps precharge).
+// Complete captures resolve only from their stored exact config/policy JSON.
+// Any partial capture, malformed JSON, identity gap, or hash mismatch fails
+// closed and keeps the precharge. Only zero-capture legacy tasks read live maps.
 func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTokens int) {
 	if totalTokens <= 0 {
 		return
@@ -299,49 +307,45 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 
 	reason := fmt.Sprintf("token重算：tokens=%d, modelRatio=%.2f, groupRatio=%.2f, otherMultiplier=%.4f", totalTokens, modelRatio, finalGroupRatio, otherMultiplier)
 	if bc := task.PrivateData.BillingContext; bc != nil && bc.HasPricingCutoverCapture() {
-		reason = fmt.Sprintf("%s, capture_rev=%d, config_hash=%s", reason, bc.CapturedPricingRevision, strings.TrimSpace(bc.CapturedConfigHash))
+		reason = fmt.Sprintf("%s, capture_rev=%d, config_hash=%s", reason, bc.Revision, strings.TrimSpace(bc.ConfigHash))
 	}
 	RecalculateTaskQuota(ctx, task, actualQuota, reason)
 }
 
 // resolveTaskTokenSettlementRates resolves model/group/other multipliers for
-// async token settlement. Capture path is fail-closed and never reads live maps.
+// async token settlement. A captured task reads only its stored decision.
 func resolveTaskTokenSettlementRates(task *model.Task) (modelRatio, groupRatio, otherMultiplier float64, err error) {
 	otherMultiplier = 1.0
 	bc := task.PrivateData.BillingContext
 	if bc != nil {
-		for _, r := range bc.OtherRatios {
-			if r != 1.0 && r > 0 {
-				otherMultiplier *= r
+		for _, ratio := range bc.OtherRatios {
+			if ratio != 1.0 && ratio > 0 {
+				otherMultiplier *= ratio
 			}
 		}
 	}
 
 	if bc != nil && bc.HasPricingCutoverCapture() {
-		cfg, resolveErr := resolveCapturedTaskPricingConfig(bc)
+		config, resolveErr := resolveCapturedTaskPricingConfig(bc)
 		if resolveErr != nil {
 			return 0, 0, 0, resolveErr
 		}
-		if err := verifyCapturedPolicyHash(bc); err != nil {
-			return 0, 0, 0, err
-		}
-		switch cfg.Mode {
-		case model.ModelPricingModePerToken:
-			if cfg.Ratio == nil || *cfg.Ratio <= 0 {
+		switch config.Mode {
+		case pricingruntime.PricingModePerToken:
+			if config.Ratio == nil {
 				return 0, 0, 0, fmt.Errorf("%w: captured per-token config missing ratio", ErrTaskPricingCaptureInvalid)
 			}
-			// Group ratio stays the submit-time freeze on BillingContext; never live.
-			return *cfg.Ratio, bc.GroupRatio, otherMultiplier, nil
-		case model.ModelPricingModePerRequest:
-			// Token settlement is not applicable to per-request freeze; fail closed
-			// rather than consulting live model-ratio maps.
+			// Explicit zero is complete and valid. It intentionally produces no
+			// polling delta instead of falling back to a current ratio map.
+			return *config.Ratio, bc.GroupRatio, otherMultiplier, nil
+		case pricingruntime.PricingModePerRequest:
 			return 0, 0, 0, fmt.Errorf("%w: captured per-request config cannot token-settle", ErrTaskPricingCaptureInvalid)
 		default:
-			return 0, 0, 0, fmt.Errorf("%w: unsupported captured pricing mode %q", ErrTaskPricingCaptureInvalid, cfg.Mode)
+			return 0, 0, 0, fmt.Errorf("%w: unsupported captured pricing mode %q", ErrTaskPricingCaptureInvalid, config.Mode)
 		}
 	}
 
-	// ---- legacy pre-E3 path (no capture) ----
+	// ---- isolated legacy path: old tasks with every capture field zero ----
 	modelName := taskModelName(task)
 	if bc != nil && bc.ModelRatio > 0 {
 		return bc.ModelRatio, bc.GroupRatio, otherMultiplier, nil
@@ -374,192 +378,109 @@ func resolveTaskTokenSettlementRates(task *model.Task) (modelRatio, groupRatio, 
 	return modelRatio, groupRatio, otherMultiplier, nil
 }
 
-// resolveCapturedTaskPricingConfig reconstructs or looks up the frozen complete
-// config and verifies it against CapturedConfigHash. Never returns live maps.
-func resolveCapturedTaskPricingConfig(bc *model.TaskBillingContext) (model.ModelPricingConfig, error) {
+// resolveCapturedTaskPricingConfig parses and validates the exact complete
+// config stored on the task. It never loads a pricing generation or DB row.
+func resolveCapturedTaskPricingConfig(bc *model.TaskBillingContext) (pricingruntime.CompletePricingConfig, error) {
+	if err := validateCapturedTaskIdentity(bc); err != nil {
+		return pricingruntime.CompletePricingConfig{}, err
+	}
+
+	var config pricingruntime.CompletePricingConfig
+	decoder := json.NewDecoder(strings.NewReader(bc.ConfigJSON))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&config); err != nil {
+		return pricingruntime.CompletePricingConfig{}, fmt.Errorf("%w: decode config JSON: %v", ErrTaskPricingCaptureInvalid, err)
+	}
+	if err := requireTaskCaptureJSONEnd(decoder); err != nil {
+		return pricingruntime.CompletePricingConfig{}, fmt.Errorf("%w: decode config JSON: %v", ErrTaskPricingCaptureInvalid, err)
+	}
+	if err := config.Validate(); err != nil {
+		return pricingruntime.CompletePricingConfig{}, fmt.Errorf("%w: invalid complete config: %v", ErrTaskPricingCaptureInvalid, err)
+	}
+	if got := taskCaptureRawHash(bc.ConfigJSON); got != strings.TrimSpace(bc.ConfigHash) {
+		return pricingruntime.CompletePricingConfig{}, fmt.Errorf("%w: config hash mismatch (have %s want %s)", ErrTaskPricingCaptureInvalid, got, strings.TrimSpace(bc.ConfigHash))
+	}
+	if err := validateCapturedTaskPolicy(bc); err != nil {
+		return pricingruntime.CompletePricingConfig{}, err
+	}
+	return config, nil
+}
+
+func validateCapturedTaskIdentity(bc *model.TaskBillingContext) error {
 	if bc == nil || !bc.HasPricingCutoverCapture() {
-		return model.ModelPricingConfig{}, fmt.Errorf("%w: missing capture", ErrTaskPricingCaptureInvalid)
+		return fmt.Errorf("%w: missing capture", ErrTaskPricingCaptureInvalid)
 	}
-	wantHash := strings.TrimSpace(bc.CapturedConfigHash)
-	if wantHash == "" {
-		return model.ModelPricingConfig{}, fmt.Errorf("%w: captured_config_hash required", ErrTaskPricingCaptureInvalid)
+	required := []struct {
+		name  string
+		value string
+	}{
+		{name: "requested_model_id", value: bc.RequestedModelID},
+		{name: "canonical_model_id", value: bc.CanonicalModelID},
+		{name: "authority", value: bc.Authority},
+		{name: "config_json", value: bc.ConfigJSON},
+		{name: "config_hash", value: bc.ConfigHash},
+		{name: "policy_key", value: bc.PolicyKey},
+		{name: "policy_json", value: bc.PolicyJSON},
+		{name: "policy_hash", value: bc.PolicyHash},
+		{name: "generation_inputs_hash", value: bc.GenerationInputsHash},
 	}
-
-	// 1) Prefer reconstruct from BillingContext (cutover inventory source of truth).
-	if complete, ok, err := bc.ReconstructCapturedPricingConfig(); err != nil {
-		return model.ModelPricingConfig{}, fmt.Errorf("%w: reconstruct billing context: %v", ErrTaskPricingCaptureInvalid, err)
-	} else if ok {
-		hash, hashErr := model.ModelPricingConfigHash(complete)
-		if hashErr != nil {
-			return model.ModelPricingConfig{}, fmt.Errorf("%w: hash reconstruct: %v", ErrTaskPricingCaptureInvalid, hashErr)
-		}
-		if hash != wantHash {
-			return model.ModelPricingConfig{}, fmt.Errorf("%w: billing context config hash mismatch (have %s want %s)", ErrTaskPricingCaptureInvalid, hash, wantHash)
-		}
-		return complete, nil
-	}
-
-	// 2) Immutable generation store (shadow) by revision + hash.
-	if cfg, ok := lookupCapturedConfigFromGeneration(bc, wantHash); ok {
-		return cfg, nil
-	}
-
-	// 3) Local complete override / audit rows keyed by config hash (not live ratio maps).
-	if cfg, ok, err := lookupCapturedConfigFromDB(bc, wantHash); err != nil {
-		return model.ModelPricingConfig{}, fmt.Errorf("%w: %v", ErrTaskPricingCaptureInvalid, err)
-	} else if ok {
-		return cfg, nil
-	}
-
-	return model.ModelPricingConfig{}, fmt.Errorf("%w: frozen config not found for hash %s rev=%d", ErrTaskPricingCaptureInvalid, wantHash, bc.CapturedPricingRevision)
-}
-
-func lookupCapturedConfigFromGeneration(bc *model.TaskBillingContext, wantHash string) (model.ModelPricingConfig, bool) {
-	gen := pricingruntime.Global.Load()
-	if gen == nil {
-		return model.ModelPricingConfig{}, false
-	}
-	// Prefer exact revision match; same-revision identity is the freeze point.
-	if bc.CapturedPricingRevision > 0 && gen.Revision != bc.CapturedPricingRevision {
-		return model.ModelPricingConfig{}, false
-	}
-	canonical := strings.TrimSpace(bc.CanonicalModelID)
-	if canonical != "" {
-		if price, ok := gen.Prices[canonical]; ok {
-			if strings.TrimSpace(price.ConfigHash) == wantHash {
-				if cfg, parsed, err := model.ParseModelPricingConfig(price.ConfigJSON); err == nil && parsed {
-					if complete, nerr := model.NormalizeCompleteModelPricingConfig(cfg); nerr == nil {
-						if h, herr := model.ModelPricingConfigHash(complete); herr == nil && h == wantHash {
-							return complete, true
-						}
-					}
-				}
-			}
+	for _, field := range required {
+		if strings.TrimSpace(field.value) == "" {
+			return fmt.Errorf("%w: %s required", ErrTaskPricingCaptureInvalid, field.name)
 		}
 	}
-	for _, price := range gen.Prices {
-		if strings.TrimSpace(price.ConfigHash) != wantHash {
-			continue
-		}
-		cfg, parsed, err := model.ParseModelPricingConfig(price.ConfigJSON)
-		if err != nil || !parsed {
-			continue
-		}
-		complete, nerr := model.NormalizeCompleteModelPricingConfig(cfg)
-		if nerr != nil {
-			continue
-		}
-		h, herr := model.ModelPricingConfigHash(complete)
-		if herr != nil || h != wantHash {
-			continue
-		}
-		return complete, true
+	if bc.Revision <= 0 {
+		return fmt.Errorf("%w: positive revision required", ErrTaskPricingCaptureInvalid)
 	}
-	return model.ModelPricingConfig{}, false
-}
-
-func lookupCapturedConfigFromDB(bc *model.TaskBillingContext, wantHash string) (model.ModelPricingConfig, bool, error) {
-	if model.DB == nil {
-		return model.ModelPricingConfig{}, false, nil
+	if bc.Authority != string(pricingruntime.AuthorityLocal) && bc.Authority != string(pricingruntime.AuthorityOfficial) {
+		return fmt.Errorf("%w: invalid authority %q", ErrTaskPricingCaptureInvalid, bc.Authority)
 	}
-	canonical := strings.TrimSpace(bc.CanonicalModelID)
-
-	// Active local complete row with matching hash (may still be the freeze target).
-	var override model.ModelPricingOverride
-	q := model.DB.Where("config_hash = ?", wantHash)
-	if canonical != "" {
-		q = q.Where("model_name = ?", canonical)
+	if bc.CapturedConfigHash != "" && strings.TrimSpace(bc.CapturedConfigHash) != strings.TrimSpace(bc.ConfigHash) {
+		return fmt.Errorf("%w: conflicting config hash aliases", ErrTaskPricingCaptureInvalid)
 	}
-	err := q.Order("version DESC").First(&override).Error
-	if err == nil {
-		cfg, ok, parseErr := model.ParseModelPricingConfig(override.PricingConfig)
-		if parseErr != nil {
-			return model.ModelPricingConfig{}, false, parseErr
-		}
-		if ok {
-			complete, nerr := model.NormalizeCompleteModelPricingConfig(cfg)
-			if nerr != nil {
-				return model.ModelPricingConfig{}, false, nerr
-			}
-			h, herr := model.ModelPricingConfigHash(complete)
-			if herr != nil {
-				return model.ModelPricingConfig{}, false, herr
-			}
-			if h == wantHash {
-				return complete, true, nil
-			}
-		}
-	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-		return model.ModelPricingConfig{}, false, err
+	if bc.CapturedPolicyHash != "" && strings.TrimSpace(bc.CapturedPolicyHash) != strings.TrimSpace(bc.PolicyHash) {
+		return fmt.Errorf("%w: conflicting policy hash aliases", ErrTaskPricingCaptureInvalid)
 	}
-
-	// Immutable audit trail: new_config_hash or old_config_hash at captured revision.
-	var rev model.ModelPricingRevision
-	rq := model.DB.Where("new_config_hash = ? OR old_config_hash = ?", wantHash, wantHash)
-	if canonical != "" {
-		rq = rq.Where("canonical_model_id = ?", canonical)
+	if bc.CapturedPricingRevision != 0 && bc.CapturedPricingRevision != bc.Revision {
+		return fmt.Errorf("%w: conflicting revision aliases", ErrTaskPricingCaptureInvalid)
 	}
-	if bc.CapturedPricingRevision > 0 {
-		rq = rq.Where("pricing_revision = ?", bc.CapturedPricingRevision)
-	}
-	if err := rq.Order("id DESC").First(&rev).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return model.ModelPricingConfig{}, false, nil
-		}
-		return model.ModelPricingConfig{}, false, err
-	}
-	raw := rev.NewConfig
-	if strings.TrimSpace(rev.NewConfigHash) != wantHash {
-		raw = rev.OldConfig
-	}
-	cfg, ok, parseErr := model.ParseModelPricingConfig(raw)
-	if parseErr != nil {
-		return model.ModelPricingConfig{}, false, parseErr
-	}
-	if !ok {
-		return model.ModelPricingConfig{}, false, nil
-	}
-	complete, nerr := model.NormalizeCompleteModelPricingConfig(cfg)
-	if nerr != nil {
-		return model.ModelPricingConfig{}, false, nerr
-	}
-	h, herr := model.ModelPricingConfigHash(complete)
-	if herr != nil {
-		return model.ModelPricingConfig{}, false, herr
-	}
-	if h != wantHash {
-		return model.ModelPricingConfig{}, false, nil
-	}
-	return complete, true, nil
-}
-
-func verifyCapturedPolicyHash(bc *model.TaskBillingContext) error {
-	want := strings.TrimSpace(bc.CapturedPolicyHash)
-	if want == "" {
-		return nil
-	}
-	// Prefer immutable generation store at the captured revision.
-	if gen := pricingruntime.Global.Load(); gen != nil {
-		if bc.CapturedPricingRevision > 0 && gen.Revision != bc.CapturedPricingRevision {
-			// Generation moved; cannot prove policy identity from live gen — do not
-			// consult live policy rows as a substitute for a different revision.
-			// Policy is a freeze stamp; absence of matching gen is OK when config
-			// already verified. Only fail when gen matches revision but hash drifts.
-			return nil
-		}
-		if bc.CapturedPricingRevision == 0 || gen.Revision == bc.CapturedPricingRevision {
-			for _, policy := range gen.ModifierPolicies {
-				if strings.TrimSpace(policy.PolicyHash) == want {
-					return nil
-				}
-			}
-			if len(gen.ModifierPolicies) > 0 {
-				return fmt.Errorf("%w: captured policy hash %s not in generation rev=%d", ErrTaskPricingCaptureInvalid, want, gen.Revision)
-			}
-		}
-	}
-	// No generation policies loaded: accept opaque policy stamp after config verify.
 	return nil
+}
+
+func validateCapturedTaskPolicy(bc *model.TaskBillingContext) error {
+	var envelope struct {
+		SchemaVersion int `json:"schema_version"`
+	}
+	decoder := json.NewDecoder(strings.NewReader(bc.PolicyJSON))
+	if err := decoder.Decode(&envelope); err != nil {
+		return fmt.Errorf("%w: decode policy JSON: %v", ErrTaskPricingCaptureInvalid, err)
+	}
+	if err := requireTaskCaptureJSONEnd(decoder); err != nil {
+		return fmt.Errorf("%w: decode policy JSON: %v", ErrTaskPricingCaptureInvalid, err)
+	}
+	if envelope.SchemaVersion <= 0 {
+		return fmt.Errorf("%w: policy schema_version must be positive", ErrTaskPricingCaptureInvalid)
+	}
+	if got := taskCaptureRawHash(bc.PolicyJSON); got != strings.TrimSpace(bc.PolicyHash) {
+		return fmt.Errorf("%w: policy hash mismatch (have %s want %s)", ErrTaskPricingCaptureInvalid, got, strings.TrimSpace(bc.PolicyHash))
+	}
+	return nil
+}
+
+func requireTaskCaptureJSONEnd(decoder *json.Decoder) error {
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return fmt.Errorf("multiple JSON values are not allowed")
+		}
+		return err
+	}
+	return nil
+}
+
+func taskCaptureRawHash(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return fmt.Sprintf("%x", sum)
 }
 
 // assertTaskPricingCaptureSettling validates capture before any delta settlement
@@ -570,8 +491,5 @@ func assertTaskPricingCaptureSettling(task *model.Task) error {
 		return nil
 	}
 	_, err := resolveCapturedTaskPricingConfig(bc)
-	if err != nil {
-		return err
-	}
-	return verifyCapturedPolicyHash(bc)
+	return err
 }

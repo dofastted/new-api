@@ -38,12 +38,12 @@ type TaskAdaptor interface {
 
 	// ── Billing ──────────────────────────────────────────────────────
 
-	// EstimateBilling returns OtherRatios for pre-charge based on user request.
-	// Called after ValidateRequestAndSetAction, before price calculation.
-	// Adaptors should extract duration, resolution, etc. from the parsed request
-	// and return them as ratio multipliers (e.g. {"seconds": 5, "size": 1.666}).
-	// Return nil to use the base model price without extra ratios.
-	EstimateBilling(c *gin.Context, info *relaycommon.RelayInfo) map[string]float64
+	// EstimateBilling returns OtherRatios for pre-charge based on the user request.
+	// Called after ValidateRequestAndSetAction and immutable price/policy capture.
+	// Adaptors should extract request shape locally, but must resolve every billing
+	// default and multiplier from info.PriceData.BillingDecision.
+	// Returning an error aborts submission before pre-charge.
+	EstimateBilling(c *gin.Context, info *relaycommon.RelayInfo) (map[string]float64, error)
 
 	// AdjustBillingOnSubmit returns adjusted OtherRatios from the upstream
 	// submit response. Called after a successful DoResponse.

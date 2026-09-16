@@ -25,7 +25,7 @@ func TestConvertToAliRequestWan27I2VBuildsMediaFromImage(t *testing.T) {
 		Duration: 10,
 	}
 
-	aliReq, err := adaptor.convertToAliRequest(testRelayInfo(), req)
+	aliReq, err := adaptor.convertToAliRequest(testRelayInfo(), req, 5)
 
 	require.NoError(t, err)
 	require.Equal(t, "wan2.7-i2v", aliReq.Model)
@@ -53,7 +53,7 @@ func TestConvertToAliRequestWan27I2VBuildsFirstAndLastFrameFromImages(t *testing
 		},
 	}
 
-	aliReq, err := adaptor.convertToAliRequest(testRelayInfo(), req)
+	aliReq, err := adaptor.convertToAliRequest(testRelayInfo(), req, 5)
 
 	require.NoError(t, err)
 	require.Equal(t, []AliVideoMedia{
@@ -72,7 +72,7 @@ func TestConvertToAliRequestWan27I2VPrefersImageBeforeImagesAndInputReference(t 
 		InputReference: "https://example.com/input-reference.png",
 	}
 
-	aliReq, err := adaptor.convertToAliRequest(testRelayInfo(), req)
+	aliReq, err := adaptor.convertToAliRequest(testRelayInfo(), req, 5)
 
 	require.NoError(t, err)
 	require.Equal(t, []AliVideoMedia{
@@ -95,7 +95,7 @@ func TestConvertToAliRequestWan27I2VFallsBackToFirstNonEmptyImage(t *testing.T) 
 		InputReference: "https://example.com/input-reference.png",
 	}
 
-	aliReq, err := adaptor.convertToAliRequest(testRelayInfo(), req)
+	aliReq, err := adaptor.convertToAliRequest(testRelayInfo(), req, 5)
 
 	require.NoError(t, err)
 	require.Equal(t, []AliVideoMedia{
@@ -124,7 +124,7 @@ func TestConvertToAliRequestWan27I2VKeepsExplicitMetadataMedia(t *testing.T) {
 		},
 	}
 
-	aliReq, err := adaptor.convertToAliRequest(testRelayInfo(), req)
+	aliReq, err := adaptor.convertToAliRequest(testRelayInfo(), req, 5)
 
 	require.NoError(t, err)
 	require.Equal(t, []AliVideoMedia{
@@ -145,7 +145,7 @@ func TestConvertToAliRequestWan27I2VRequiresMedia(t *testing.T) {
 		Prompt: "animate without a frame",
 	}
 
-	_, err := adaptor.convertToAliRequest(testRelayInfo(), req)
+	_, err := adaptor.convertToAliRequest(testRelayInfo(), req, 5)
 
 	require.Error(t, err)
 	require.True(t, strings.Contains(err.Error(), "requires image"))
@@ -159,7 +159,7 @@ func TestConvertToAliRequestWan25I2VKeepsLegacyImgURL(t *testing.T) {
 		Image:  "https://example.com/first.png",
 	}
 
-	aliReq, err := adaptor.convertToAliRequest(testRelayInfo(), req)
+	aliReq, err := adaptor.convertToAliRequest(testRelayInfo(), req, 5)
 
 	require.NoError(t, err)
 	require.Equal(t, "https://example.com/first.png", aliReq.Input.ImgURL)

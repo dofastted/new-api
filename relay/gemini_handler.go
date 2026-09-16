@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/pkg/pricingruntime"
 	"github.com/QuantumNous/new-api/relay/channel/gemini"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -51,6 +52,15 @@ func trimModelThinking(modelName string) string {
 	return modelName
 }
 
+func hasPublishedGeminiBillingConfig(modelName string) bool {
+	generation := pricingruntime.Global.Load()
+	if generation == nil {
+		return false
+	}
+	authority := generation.Resolve(modelName).Authority
+	return authority == pricingruntime.AuthorityLocal || authority == pricingruntime.AuthorityOfficial
+}
+
 func GeminiHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
 	info.InitChannelMeta(c)
 
@@ -74,11 +84,10 @@ func GeminiHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		if isNoThinkingRequest(request) {
 			// check is thinking
 			if !strings.Contains(info.OriginModelName, "-nothinking") {
-				// try to get no thinking model price
+				// The suffix is an upstream adapter choice. Keep OriginModelName bound
+				// to the already-captured billing decision and change only the target.
 				noThinkingModelName := info.OriginModelName + "-nothinking"
-				containPrice := helper.HasModelBillingConfig(noThinkingModelName)
-				if containPrice {
-					info.OriginModelName = noThinkingModelName
+				if hasPublishedGeminiBillingConfig(noThinkingModelName) {
 					info.UpstreamModelName = noThinkingModelName
 				}
 			}

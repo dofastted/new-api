@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/pricingruntime"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -134,19 +135,25 @@ func (a *TaskAdaptor) BuildRequestHeader(_ *gin.Context, req *http.Request, _ *r
 	return nil
 }
 
-// EstimateBilling 根据请求 metadata 中的输出分辨率与是否包含视频输入，返回相对基准价的计费 OtherRatio。
-func (a *TaskAdaptor) EstimateBilling(c *gin.Context, info *relaycommon.RelayInfo) map[string]float64 {
+// EstimateBilling detects video input locally and resolves its exact-model
+// discount only from the captured modifier policy.
+func (a *TaskAdaptor) EstimateBilling(c *gin.Context, info *relaycommon.RelayInfo) (map[string]float64, error) {
 	req, err := relaycommon.GetTaskRequest(c)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	hasVideo := hasVideoInMetadata(req.Metadata)
-	resolution, _ := req.Metadata["resolution"].(string)
-	ratio, ok := GetVideoInputRatio(info.OriginModelName, resolution, hasVideo)
-	if !ok || ratio == 1.0 {
-		return nil
+	if !hasVideoInMetadata(req.Metadata) {
+		return nil, nil
 	}
-	return map[string]float64{"video_input": ratio}
+	policy, err := pricingruntime.ParseModifierPolicy(info.PriceData.BillingDecision)
+	if err != nil {
+		return nil, err
+	}
+	ratio, ok := policy.TaskRatio("doubao", "video_input:"+info.OriginModelName)
+	if !ok || ratio <= 0 {
+		return nil, fmt.Errorf("doubao modifier policy missing positive video-input ratio for model %q", info.OriginModelName)
+	}
+	return map[string]float64{"video_input": ratio}, nil
 }
 
 // hasVideoInMetadata 直接检查 metadata 的 content 数组是否包含 video_url 条目，

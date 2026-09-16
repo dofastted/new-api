@@ -110,35 +110,61 @@ type TaskPrivateData struct {
 	BillingContext *TaskBillingContext `json:"billing_context,omitempty"` // 计费参数快照（用于轮询阶段重新计算）
 }
 
-// TaskBillingContext 记录任务提交时的计费参数，以便轮询阶段可以重新计算额度。
+// TaskBillingContext freezes the complete submit-time billing decision plus
+// post-base request modifiers for asynchronous settlement.
 type TaskBillingContext struct {
-	ModelPrice      float64            `json:"model_price,omitempty"`       // 模型单价
-	GroupRatio      float64            `json:"group_ratio,omitempty"`       // 分组倍率
-	ModelRatio      float64            `json:"model_ratio,omitempty"`       // 模型倍率
-	OtherRatios     map[string]float64 `json:"other_ratios,omitempty"`      // 附加倍率（时长、分辨率等）
-	OriginModelName string             `json:"origin_model_name,omitempty"` // 模型名称，必须为OriginModelName
-	PerCallBilling  bool               `json:"per_call_billing,omitempty"`  // 按次计费：跳过轮询阶段的差额结算
-	// Cutover capture fields: settlement must use the generation frozen at apply.
-	CanonicalModelID        string `json:"canonical_model_id,omitempty"`
+	ModelPrice      float64            `json:"model_price,omitempty"`       // legacy/display snapshot
+	GroupRatio      float64            `json:"group_ratio,omitempty"`       // submit-time post-base group multiplier
+	ModelRatio      float64            `json:"model_ratio,omitempty"`       // legacy/display snapshot
+	OtherRatios     map[string]float64 `json:"other_ratios,omitempty"`      // submit-time adaptor modifiers
+	OriginModelName string             `json:"origin_model_name,omitempty"` // legacy/display model name
+	PerCallBilling  bool               `json:"per_call_billing,omitempty"`  // per-request pricing skips polling deltas
+
+	// BillingDecision identity and exact immutable documents.
+	RequestedModelID     string `json:"requested_model_id,omitempty"`
+	CanonicalModelID     string `json:"canonical_model_id,omitempty"`
+	Authority            string `json:"authority,omitempty"`
+	ConfigJSON           string `json:"config_json,omitempty"`
+	ConfigHash           string `json:"config_hash,omitempty"`
+	PolicyKey            string `json:"policy_key,omitempty"`
+	PolicyJSON           string `json:"policy_json,omitempty"`
+	PolicyHash           string `json:"policy_hash,omitempty"`
+	Revision             int64  `json:"revision,omitempty"`
+	OfficialSnapshotID   string `json:"official_snapshot_id,omitempty"`
+	GenerationInputsHash string `json:"generation_inputs_hash,omitempty"`
+
+	// Deprecated cutover aliases are retained so old persisted tasks remain
+	// readable. Normal submissions populate only the shared-contract fields.
 	CapturedConfigHash      string `json:"captured_config_hash,omitempty"`
 	CapturedPolicyHash      string `json:"captured_policy_hash,omitempty"`
 	CapturedPricingRevision int64  `json:"captured_pricing_revision,omitempty"`
 }
 
-// HasPricingCutoverCapture reports whether cutover freeze fields are present.
-// Any of config/policy/revision capture means settlement must not consult live maps.
+// HasPricingCutoverCapture reports whether any decision-capture field is
+// present. Any partial capture must use the strict, fail-closed path; only old
+// tasks with every capture field at its zero value may use legacy settlement.
 func (bc *TaskBillingContext) HasPricingCutoverCapture() bool {
 	if bc == nil {
 		return false
 	}
-	return strings.TrimSpace(bc.CapturedConfigHash) != "" ||
+	return strings.TrimSpace(bc.RequestedModelID) != "" ||
+		strings.TrimSpace(bc.CanonicalModelID) != "" ||
+		strings.TrimSpace(bc.Authority) != "" ||
+		strings.TrimSpace(bc.ConfigJSON) != "" ||
+		strings.TrimSpace(bc.ConfigHash) != "" ||
+		strings.TrimSpace(bc.PolicyKey) != "" ||
+		strings.TrimSpace(bc.PolicyJSON) != "" ||
+		strings.TrimSpace(bc.PolicyHash) != "" ||
+		bc.Revision != 0 ||
+		strings.TrimSpace(bc.OfficialSnapshotID) != "" ||
+		strings.TrimSpace(bc.GenerationInputsHash) != "" ||
+		strings.TrimSpace(bc.CapturedConfigHash) != "" ||
 		strings.TrimSpace(bc.CapturedPolicyHash) != "" ||
-		bc.CapturedPricingRevision > 0
+		bc.CapturedPricingRevision != 0
 }
 
-// ReconstructCapturedPricingConfig rebuilds the complete config implied by the
-// frozen BillingContext price/ratio fields (same path cutover inventory uses).
-// Returns ok=false when the context has no reconstructible price basis.
+// ReconstructCapturedPricingConfig is retained for cutover tooling that reads
+// old task snapshots. New settlement parses ConfigJSON directly.
 func (bc *TaskBillingContext) ReconstructCapturedPricingConfig() (ModelPricingConfig, bool, error) {
 	if bc == nil {
 		return ModelPricingConfig{}, false, nil
@@ -226,6 +252,32 @@ func InitTask(platform constant.TaskPlatform, relayInfo *commonRelay.RelayInfo) 
 		}
 		if relayInfo.OriginModelName != "" {
 			properties.OriginModelName = relayInfo.OriginModelName
+		}
+	}
+	if relayInfo != nil {
+		decision := relayInfo.PriceData.BillingDecision
+		otherRatios := make(map[string]float64, len(relayInfo.PriceData.OtherRatios))
+		for key, ratio := range relayInfo.PriceData.OtherRatios {
+			otherRatios[key] = ratio
+		}
+		privateData.BillingContext = &TaskBillingContext{
+			ModelPrice:           relayInfo.PriceData.ModelPrice,
+			GroupRatio:           relayInfo.PriceData.GroupRatioInfo.GroupRatio,
+			ModelRatio:           relayInfo.PriceData.ModelRatio,
+			OtherRatios:          otherRatios,
+			OriginModelName:      relayInfo.OriginModelName,
+			PerCallBilling:       decision.Config.Mode == "per-request",
+			RequestedModelID:     decision.RequestedModelID,
+			CanonicalModelID:     decision.CanonicalModelID,
+			Authority:            string(decision.Authority),
+			ConfigJSON:           decision.ConfigJSON,
+			ConfigHash:           decision.ConfigHash,
+			PolicyKey:            decision.PolicyKey,
+			PolicyJSON:           decision.PolicyJSON,
+			PolicyHash:           decision.PolicyHash,
+			Revision:             decision.Revision,
+			OfficialSnapshotID:   decision.OfficialSnapshotID,
+			GenerationInputsHash: decision.GenerationInputsHash,
 		}
 	}
 

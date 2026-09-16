@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/pricingruntime"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -151,8 +152,16 @@ func (a *TaskAdaptor) BuildRequestBody(c *gin.Context, info *relaycommon.RelayIn
 	if err != nil {
 		return nil, errors.Wrap(err, "get_task_request_failed")
 	}
+	policy, err := pricingruntime.ParseModifierPolicy(info.PriceData.BillingDecision)
+	if err != nil {
+		return nil, err
+	}
+	defaultSeconds, ok := policy.TaskRatio("ali", "default_seconds")
+	if !ok || defaultSeconds <= 0 {
+		return nil, fmt.Errorf("ali modifier policy missing positive default_seconds")
+	}
 
-	aliReq, err := a.convertToAliRequest(info, taskReq)
+	aliReq, err := a.convertToAliRequest(info, taskReq, int(defaultSeconds))
 	if err != nil {
 		return nil, errors.Wrap(err, "convert_to_ali_request_failed")
 	}
@@ -198,48 +207,11 @@ func sizeToResolution(size string) (string, error) {
 	return "", fmt.Errorf("invalid size: %s", size)
 }
 
-func ProcessAliOtherRatios(aliReq *AliVideoRequest) (map[string]float64, error) {
+func ProcessAliOtherRatios(policy pricingruntime.ModifierPolicyEvaluator, aliReq *AliVideoRequest) (map[string]float64, error) {
 	otherRatios := make(map[string]float64)
-	aliRatios := map[string]map[string]float64{
-		"wan2.6-i2v": {
-			"720P":  1,
-			"1080P": 1 / 0.6,
-		},
-		"wan2.5-t2v-preview": {
-			"480P":  1,
-			"720P":  2,
-			"1080P": 1 / 0.3,
-		},
-		"wan2.2-t2v-plus": {
-			"480P":  1,
-			"1080P": 0.7 / 0.14,
-		},
-		"wan2.5-i2v-preview": {
-			"480P":  1,
-			"720P":  2,
-			"1080P": 1 / 0.3,
-		},
-		"wan2.2-i2v-plus": {
-			"480P":  1,
-			"1080P": 0.7 / 0.14,
-		},
-		"wan2.2-kf2v-flash": {
-			"480P":  1,
-			"720P":  2,
-			"1080P": 4.8,
-		},
-		"wan2.2-i2v-flash": {
-			"480P": 1,
-			"720P": 2,
-		},
-		"wan2.2-s2v": {
-			"480P": 1,
-			"720P": 0.9 / 0.5,
-		},
-	}
 	var resolution string
 
-	// size match
+	// Request size/resolution parsing remains adapter-local.
 	if aliReq.Parameters.Size != "" {
 		toResolution, err := sizeToResolution(aliReq.Parameters.Size)
 		if err != nil {
@@ -249,13 +221,15 @@ func ProcessAliOtherRatios(aliReq *AliVideoRequest) (map[string]float64, error) 
 	} else {
 		resolution = strings.ToUpper(aliReq.Parameters.Resolution)
 		if !strings.HasSuffix(resolution, "P") {
-			resolution = resolution + "P"
+			resolution += "P"
 		}
 	}
-	if otherRatio, ok := aliRatios[aliReq.Model]; ok {
-		if ratio, ok := otherRatio[resolution]; ok {
-			otherRatios[fmt.Sprintf("resolution-%s", resolution)] = ratio
+	key := fmt.Sprintf("resolution:%s:%s", aliReq.Model, resolution)
+	if ratio, ok := policy.TaskRatio("ali", key); ok {
+		if ratio <= 0 {
+			return nil, fmt.Errorf("ali modifier policy has non-positive ratio for %q", key)
 		}
+		otherRatios[fmt.Sprintf("resolution-%s", resolution)] = ratio
 	}
 	return otherRatios, nil
 }
@@ -347,7 +321,7 @@ func normalizeWan27I2VInput(aliReq *AliVideoRequest, req relaycommon.TaskSubmitR
 	return nil
 }
 
-func (a *TaskAdaptor) convertToAliRequest(info *relaycommon.RelayInfo, req relaycommon.TaskSubmitReq) (*AliVideoRequest, error) {
+func (a *TaskAdaptor) convertToAliRequest(info *relaycommon.RelayInfo, req relaycommon.TaskSubmitReq, defaultDuration int) (*AliVideoRequest, error) {
 	upstreamModel := req.Model
 	if info.IsModelMapped {
 		upstreamModel = info.UpstreamModelName
@@ -416,7 +390,7 @@ func (a *TaskAdaptor) convertToAliRequest(info *relaycommon.RelayInfo, req relay
 			aliReq.Parameters.Duration = seconds
 		}
 	} else {
-		aliReq.Parameters.Duration = 5 // 默认5秒
+		aliReq.Parameters.Duration = defaultDuration
 	}
 
 	// 从 metadata 中提取额外参数
@@ -442,30 +416,35 @@ func (a *TaskAdaptor) convertToAliRequest(info *relaycommon.RelayInfo, req relay
 	return aliReq, nil
 }
 
-// EstimateBilling 根据用户请求参数计算 OtherRatios（时长、分辨率等）。
-// 在 ValidateRequestAndSetAction 之后、价格计算之前调用。
-func (a *TaskAdaptor) EstimateBilling(c *gin.Context, info *relaycommon.RelayInfo) map[string]float64 {
+// EstimateBilling parses Ali request shape locally and resolves duration and
+// resolution billing values from the captured modifier policy.
+func (a *TaskAdaptor) EstimateBilling(c *gin.Context, info *relaycommon.RelayInfo) (map[string]float64, error) {
 	taskReq, err := relaycommon.GetTaskRequest(c)
 	if err != nil {
-		return nil
+		return nil, err
+	}
+	policy, err := pricingruntime.ParseModifierPolicy(info.PriceData.BillingDecision)
+	if err != nil {
+		return nil, err
+	}
+	defaultSeconds, ok := policy.TaskRatio("ali", "default_seconds")
+	if !ok || defaultSeconds <= 0 {
+		return nil, fmt.Errorf("ali modifier policy missing positive default_seconds")
 	}
 
-	aliReq, err := a.convertToAliRequest(info, taskReq)
+	aliReq, err := a.convertToAliRequest(info, taskReq, int(defaultSeconds))
 	if err != nil {
-		return nil
+		return nil, err
 	}
-
-	otherRatios := map[string]float64{
-		"seconds": float64(aliReq.Parameters.Duration),
-	}
-	ratios, err := ProcessAliOtherRatios(aliReq)
+	otherRatios := map[string]float64{"seconds": float64(aliReq.Parameters.Duration)}
+	ratios, err := ProcessAliOtherRatios(policy, aliReq)
 	if err != nil {
-		return otherRatios
+		return nil, err
 	}
-	for k, v := range ratios {
-		otherRatios[k] = v
+	for key, ratio := range ratios {
+		otherRatios[key] = ratio
 	}
-	return otherRatios
+	return otherRatios, nil
 }
 
 // DoRequest delegates to common helper

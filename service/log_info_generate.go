@@ -82,6 +82,7 @@ func GenerateTextOtherInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, m
 	appendSelectedEndpoint(relayInfo, other)
 	appendRequestDecisionSummary(relayInfo, other)
 	appendBillingInfo(relayInfo, other)
+	appendPricingDecisionInfo(relayInfo, other)
 	appendParamOverrideInfo(relayInfo, other)
 	appendStreamStatus(relayInfo, other)
 	return other
@@ -173,6 +174,23 @@ func appendBillingInfo(relayInfo *relaycommon.RelayInfo, other map[string]interf
 		// Wallet quota is not deducted when billed from subscription.
 		other["wallet_quota_deducted"] = 0
 	}
+}
+
+func appendPricingDecisionInfo(relayInfo *relaycommon.RelayInfo, other map[string]interface{}) {
+	if relayInfo == nil || other == nil {
+		return
+	}
+	decision := relayInfo.PriceData.BillingDecision
+	if decision.RequestedModelID == "" && decision.CanonicalModelID == "" && decision.ConfigHash == "" {
+		return
+	}
+	other["requested_model_id"] = decision.RequestedModelID
+	other["canonical_model_id"] = decision.CanonicalModelID
+	other["pricing_authority"] = string(decision.Authority)
+	other["pricing_config_hash"] = decision.ConfigHash
+	other["billing_policy_hash"] = decision.PolicyHash
+	other["pricing_revision"] = decision.Revision
+	other["official_snapshot_id"] = decision.OfficialSnapshotID
 }
 
 func appendRequestDecisionSummary(relayInfo *relaycommon.RelayInfo, other map[string]interface{}) {
@@ -331,6 +349,7 @@ func GenerateMjOtherInfo(relayInfo *relaycommon.RelayInfo, priceData types.Price
 		other["user_group_ratio"] = priceData.GroupRatioInfo.GroupSpecialRatio
 	}
 	appendRequestPath(nil, relayInfo, other)
+	appendPricingDecisionInfo(relayInfo, other)
 	return other
 }
 
@@ -341,12 +360,12 @@ func InjectTieredBillingInfo(other map[string]interface{}, relayInfo *relaycommo
 	if relayInfo == nil || other == nil {
 		return
 	}
-	snap := relayInfo.TieredBillingSnapshot
-	if snap == nil {
+	expr, ok := frozenTieredBillingExpr(relayInfo)
+	if !ok {
 		return
 	}
 	other["billing_mode"] = "tiered_expr"
-	other["expr_b64"] = base64.StdEncoding.EncodeToString([]byte(snap.ExprString))
+	other["expr_b64"] = base64.StdEncoding.EncodeToString([]byte(expr))
 	if result != nil {
 		other["matched_tier"] = result.MatchedTier
 	}

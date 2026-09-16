@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/pricingruntime"
 	"github.com/QuantumNous/new-api/relay/channel"
 	taskcommon "github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -94,39 +95,78 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 	return relaycommon.ValidateMultipartDirect(c, info)
 }
 
-// EstimateBilling 根据用户请求的 seconds 和 size 计算 OtherRatios。
-func (a *TaskAdaptor) EstimateBilling(c *gin.Context, info *relaycommon.RelayInfo) map[string]float64 {
-	// remix 路径的 OtherRatios 已在 ResolveOriginTask 中设置
+// EstimateBilling parses the Sora request shape locally and resolves every
+// numeric default/multiplier from the captured modifier policy.
+func (a *TaskAdaptor) EstimateBilling(c *gin.Context, info *relaycommon.RelayInfo) (map[string]float64, error) {
+	policy, err := pricingruntime.ParseModifierPolicy(info.PriceData.BillingDecision)
+	if err != nil {
+		return nil, err
+	}
 	if info.Action == constant.TaskActionRemix {
-		return nil
+		if value, ok := c.Get("origin_task_other_ratios"); ok {
+			if ratios, ok := value.(map[string]float64); ok {
+				return ratios, nil
+			}
+		}
 	}
 
 	req, err := relaycommon.GetTaskRequest(c)
 	if err != nil {
-		return nil
+		return nil, err
+	}
+	secondsValue := any(req.Seconds)
+	size := req.Size
+	if info.Action == constant.TaskActionRemix {
+		if value, ok := c.Get("origin_task_seconds"); ok {
+			secondsValue = value
+		}
+		if value, ok := c.Get("origin_task_size"); ok {
+			if originSize, ok := value.(string); ok {
+				size = originSize
+			}
+		}
 	}
 
-	seconds, _ := strconv.Atoi(req.Seconds)
+	seconds := positiveSoraSeconds(secondsValue)
 	if seconds == 0 {
 		seconds = req.Duration
 	}
 	if seconds <= 0 {
-		seconds = 4
+		defaultSeconds, ok := policy.TaskRatio("sora", "default_seconds")
+		if !ok || defaultSeconds <= 0 {
+			return nil, fmt.Errorf("sora modifier policy missing positive default_seconds")
+		}
+		seconds = int(defaultSeconds)
 	}
 
-	size := req.Size
-	if size == "" {
-		size = "720x1280"
-	}
-
-	ratios := map[string]float64{
-		"seconds": float64(seconds),
-		"size":    1,
-	}
+	sizeRatioKey := "default_size"
 	if size == "1792x1024" || size == "1024x1792" {
-		ratios["size"] = 1.666667
+		sizeRatioKey = "landscape_size"
 	}
-	return ratios
+	sizeRatio, ok := policy.TaskRatio("sora", sizeRatioKey)
+	if !ok || sizeRatio <= 0 {
+		return nil, fmt.Errorf("sora modifier policy missing positive %s", sizeRatioKey)
+	}
+	return map[string]float64{"seconds": float64(seconds), "size": sizeRatio}, nil
+}
+
+func positiveSoraSeconds(value any) int {
+	switch seconds := value.(type) {
+	case string:
+		parsed, _ := strconv.Atoi(seconds)
+		if parsed > 0 {
+			return parsed
+		}
+	case int:
+		if seconds > 0 {
+			return seconds
+		}
+	case float64:
+		if seconds > 0 {
+			return int(seconds)
+		}
+	}
+	return 0
 }
 
 func (a *TaskAdaptor) BuildRequestURL(info *relaycommon.RelayInfo) (string, error) {

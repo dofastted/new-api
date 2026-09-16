@@ -8,8 +8,8 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	"github.com/QuantumNous/new-api/pkg/pricingruntime"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
@@ -17,23 +17,36 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func modelPriceNotConfiguredError(modelName string, userId int) error {
-	if model.IsAdmin(userId) {
-		return fmt.Errorf(
-			"模型 %s 的价格未配置。请前往「系统设置 → 运营设置」开启自用模式，或在「系统设置 → 分组与模型定价设置」中为该模型配置价格；"+
-				"Model %s price not configured. Go to System Settings → Operation Settings to enable self-use mode, or configure the model price in System Settings → Group & Model Pricing.",
-			modelName, modelName,
-		)
+func billingConfigValue(value *float64) float64 {
+	if value == nil {
+		return 0
 	}
-	return fmt.Errorf(
-		"模型 %s 的价格尚未由管理员配置，暂时无法使用，请联系站点管理员开启该模型；"+
-			"Model %s has not been priced by the administrator yet. Please contact the site administrator to enable this model.",
-		modelName, modelName,
-	)
+	return *value
+}
+func captureOrReuseBillingDecision(info *relaycommon.RelayInfo) (pricingruntime.BillingDecision, error) {
+	if strings.TrimSpace(info.PriceData.BillingDecision.ConfigJSON) != "" {
+		return info.PriceData.BillingDecision, nil
+	}
+	return pricingruntime.CaptureBilling(info.OriginModelName, model.BillingModifierPolicyKeyDefault)
 }
 
-// https://docs.claude.com/en/docs/build-with-claude/prompt-caching#1-hour-cache-duration
-const claudeCacheCreation1hMultiplier = 6 / 3.75
+func priceDataFromBillingDecision(decision pricingruntime.BillingDecision) types.PriceData {
+	config := decision.Config
+	return types.PriceData{
+		BillingDecision:      decision,
+		ModelPrice:           billingConfigValue(config.Price),
+		ModelRatio:           billingConfigValue(config.Ratio),
+		CompletionRatio:      billingConfigValue(config.CompletionRatio),
+		CacheRatio:           billingConfigValue(config.CacheRatio),
+		CacheCreationRatio:   billingConfigValue(config.CreateCacheRatio),
+		CacheCreation5mRatio: billingConfigValue(config.CreateCache5mRatio),
+		CacheCreation1hRatio: billingConfigValue(config.CreateCache1hRatio),
+		ImageRatio:           billingConfigValue(config.ImageRatio),
+		AudioRatio:           billingConfigValue(config.AudioRatio),
+		AudioCompletionRatio: billingConfigValue(config.AudioCompletionRatio),
+		UsePrice:             config.Mode == pricingruntime.PricingModePerRequest,
+	}
+}
 
 // HandleGroupRatio checks for "auto_group" in the context and updates the group ratio and relayInfo.UsingGroup if present
 func HandleGroupRatio(ctx *gin.Context, relayInfo *relaycommon.RelayInfo) types.GroupRatioInfo {
@@ -59,110 +72,42 @@ func HandleGroupRatio(ctx *gin.Context, relayInfo *relaycommon.RelayInfo) types.
 	return groupRatioInfo
 }
 
-func getModelBillingMode(modelName string) string {
-	if mode := ratio_setting.GetMetadataBillingMode(modelName); mode != "" {
-		return mode
-	}
-	return billing_setting.GetBillingMode(modelName)
-}
-
-func getModelBillingExpr(modelName string) (string, bool) {
-	if expr, ok := ratio_setting.GetMetadataBillingExpr(modelName); ok {
-		return expr, true
-	}
-	return billing_setting.GetBillingExpr(modelName)
-}
-
 func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens int, meta *types.TokenCountMeta) (types.PriceData, error) {
-	modelPrice, usePrice := ratio_setting.GetModelPrice(info.OriginModelName, false)
-
-	groupRatioInfo := HandleGroupRatio(c, info)
-
-	// Check if this model uses tiered_expr billing
-	if getModelBillingMode(info.OriginModelName) == billing_setting.BillingModeTieredExpr {
-		return modelPriceHelperTiered(c, info, promptTokens, meta, groupRatioInfo)
+	decision, err := captureOrReuseBillingDecision(info)
+	if err != nil {
+		return types.PriceData{}, err
 	}
 
-	var preConsumedQuota int
-	var modelRatio float64
-	var completionRatio float64
-	var cacheRatio float64
-	var imageRatio float64
-	var cacheCreationRatio float64
-	var cacheCreationRatio5m float64
-	var cacheCreationRatio1h float64
-	var audioRatio float64
-	var audioCompletionRatio float64
-	var freeModel bool
-	if !usePrice {
+	priceData := priceDataFromBillingDecision(decision)
+	priceData.GroupRatioInfo = HandleGroupRatio(c, info)
+
+	if decision.Config.Mode == pricingruntime.PricingModeTieredExpr {
+		return modelPriceHelperTiered(c, info, promptTokens, meta, priceData)
+	}
+
+	switch decision.Config.Mode {
+	case pricingruntime.PricingModePerToken:
 		preConsumedTokens := common.Max(promptTokens, common.PreConsumedQuota)
-		if meta.MaxTokens != 0 {
+		if meta != nil && meta.MaxTokens != 0 {
 			preConsumedTokens += meta.MaxTokens
 		}
-		var success bool
-		var matchName string
-		modelRatio, success, matchName = ratio_setting.GetModelRatio(info.OriginModelName)
-		if !success {
-			acceptUnsetRatio := false
-			if info.UserSetting.AcceptUnsetRatioModel {
-				acceptUnsetRatio = true
-			}
-			if !acceptUnsetRatio {
-				return types.PriceData{}, modelPriceNotConfiguredError(matchName, info.UserId)
-			}
+		ratio := priceData.ModelRatio * priceData.GroupRatioInfo.GroupRatio
+		priceData.QuotaToPreConsume = int(float64(preConsumedTokens) * ratio)
+	case pricingruntime.PricingModePerRequest:
+		// Keep request-specific image pricing after immutable base-price capture.
+		if meta != nil && meta.ImagePriceRatio != 0 {
+			priceData.ModelPrice *= meta.ImagePriceRatio
 		}
-		completionRatio = ratio_setting.GetCompletionRatio(info.OriginModelName)
-		cacheRatio, _ = ratio_setting.GetCacheRatio(info.OriginModelName)
-		cacheCreationRatio, _ = ratio_setting.GetCreateCacheRatio(info.OriginModelName)
-		cacheCreationRatio5m = cacheCreationRatio
-		// 固定1h和5min缓存写入价格的比例
-		cacheCreationRatio1h = cacheCreationRatio * claudeCacheCreation1hMultiplier
-		imageRatio, _ = ratio_setting.GetImageRatio(info.OriginModelName)
-		audioRatio = ratio_setting.GetAudioRatio(info.OriginModelName)
-		audioCompletionRatio = ratio_setting.GetAudioCompletionRatio(info.OriginModelName)
-		ratio := modelRatio * groupRatioInfo.GroupRatio
-		preConsumedQuota = int(float64(preConsumedTokens) * ratio)
-	} else {
-		if meta.ImagePriceRatio != 0 {
-			modelPrice = modelPrice * meta.ImagePriceRatio
-		}
-		preConsumedQuota = int(modelPrice * common.QuotaPerUnit * groupRatioInfo.GroupRatio)
+		priceData.QuotaToPreConsume = int(priceData.ModelPrice * common.QuotaPerUnit * priceData.GroupRatioInfo.GroupRatio)
 	}
 
-	// check if free model pre-consume is disabled
 	if !operation_setting.GetQuotaSetting().EnableFreeModelPreConsume {
-		// if model price or ratio is 0, do not pre-consume quota
-		if groupRatioInfo.GroupRatio == 0 {
-			preConsumedQuota = 0
-			freeModel = true
-		} else if usePrice {
-			if modelPrice == 0 {
-				preConsumedQuota = 0
-				freeModel = true
-			}
-		} else {
-			if modelRatio == 0 {
-				preConsumedQuota = 0
-				freeModel = true
-			}
+		if priceData.GroupRatioInfo.GroupRatio == 0 ||
+			(priceData.UsePrice && priceData.ModelPrice == 0) ||
+			(!priceData.UsePrice && priceData.ModelRatio == 0) {
+			priceData.QuotaToPreConsume = 0
+			priceData.FreeModel = true
 		}
-	}
-
-	priceData := types.PriceData{
-		FreeModel:            freeModel,
-		ModelPrice:           modelPrice,
-		ModelRatio:           modelRatio,
-		CompletionRatio:      completionRatio,
-		GroupRatioInfo:       groupRatioInfo,
-		UsePrice:             usePrice,
-		CacheRatio:           cacheRatio,
-		ImageRatio:           imageRatio,
-		AudioRatio:           audioRatio,
-		AudioCompletionRatio: audioCompletionRatio,
-		CacheCreationRatio:   cacheCreationRatio,
-		CacheCreation5mRatio: cacheCreationRatio5m,
-		CacheCreation1hRatio: cacheCreationRatio1h,
-		QuotaToPreConsume:    preConsumedQuota,
 	}
 
 	if common.DebugEnabled {
@@ -174,87 +119,44 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 
 // ModelPriceHelperPerCall 按次/按量计费的 PriceHelper (MJ、Task)
 func ModelPriceHelperPerCall(c *gin.Context, info *relaycommon.RelayInfo) (types.PriceData, error) {
-	groupRatioInfo := HandleGroupRatio(c, info)
-
-	modelPrice, success := ratio_setting.GetModelPrice(info.OriginModelName, true)
-	usePrice := success
-	var modelRatio float64
-
-	if !success {
-		defaultPrice, ok := ratio_setting.GetDefaultModelPriceMap()[info.OriginModelName]
-		if ok {
-			modelPrice = defaultPrice
-			usePrice = true
-		} else {
-			var ratioSuccess bool
-			var matchName string
-			modelRatio, ratioSuccess, matchName = ratio_setting.GetModelRatio(info.OriginModelName)
-			acceptUnsetRatio := false
-			if info.UserSetting.AcceptUnsetRatioModel {
-				acceptUnsetRatio = true
-			}
-			if !ratioSuccess && !acceptUnsetRatio {
-				return types.PriceData{}, modelPriceNotConfiguredError(matchName, info.UserId)
-			}
-		}
+	decision, err := captureOrReuseBillingDecision(info)
+	if err != nil {
+		return types.PriceData{}, err
 	}
 
-	var quota int
-	freeModel := false
+	priceData := priceDataFromBillingDecision(decision)
+	priceData.GroupRatioInfo = HandleGroupRatio(c, info)
 
-	if usePrice {
-		quota = int(modelPrice * common.QuotaPerUnit * groupRatioInfo.GroupRatio)
-		if !operation_setting.GetQuotaSetting().EnableFreeModelPreConsume {
-			if groupRatioInfo.GroupRatio == 0 || modelPrice == 0 {
-				quota = 0
-				freeModel = true
-			}
-		}
+	if priceData.UsePrice {
+		priceData.Quota = int(priceData.ModelPrice * common.QuotaPerUnit * priceData.GroupRatioInfo.GroupRatio)
 	} else {
 		// 按量计费：以模型倍率的一半作为预扣额度
-		quota = int(modelRatio / 2 * common.QuotaPerUnit * groupRatioInfo.GroupRatio)
-		modelPrice = -1
-		if !operation_setting.GetQuotaSetting().EnableFreeModelPreConsume {
-			if groupRatioInfo.GroupRatio == 0 || modelRatio == 0 {
-				quota = 0
-				freeModel = true
-			}
+		priceData.Quota = int(priceData.ModelRatio / 2 * common.QuotaPerUnit * priceData.GroupRatioInfo.GroupRatio)
+		priceData.ModelPrice = -1
+	}
+
+	if !operation_setting.GetQuotaSetting().EnableFreeModelPreConsume {
+		if priceData.GroupRatioInfo.GroupRatio == 0 ||
+			(priceData.UsePrice && priceData.ModelPrice == 0) ||
+			(!priceData.UsePrice && priceData.ModelRatio == 0) {
+			priceData.Quota = 0
+			priceData.FreeModel = true
 		}
 	}
 
-	priceData := types.PriceData{
-		FreeModel:      freeModel,
-		ModelPrice:     modelPrice,
-		ModelRatio:     modelRatio,
-		UsePrice:       usePrice,
-		Quota:          quota,
-		GroupRatioInfo: groupRatioInfo,
-	}
+	info.PriceData = priceData
 	return priceData, nil
 }
 
 func HasModelBillingConfig(modelName string) bool {
-	if _, ok := ratio_setting.GetModelPrice(modelName, false); ok {
-		return true
-	}
-	if _, ok, _ := ratio_setting.GetModelRatio(modelName); ok {
-		return true
-	}
-	if getModelBillingMode(modelName) != billing_setting.BillingModeTieredExpr {
-		return false
-	}
-	expr, ok := getModelBillingExpr(modelName)
-	return ok && strings.TrimSpace(expr) != ""
+	_, err := pricingruntime.CaptureBilling(modelName, model.BillingModifierPolicyKeyDefault)
+	return err == nil
 }
 
-func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, promptTokens int, meta *types.TokenCountMeta, groupRatioInfo types.GroupRatioInfo) (types.PriceData, error) {
-	exprStr, ok := getModelBillingExpr(info.OriginModelName)
-	if !ok {
-		return types.PriceData{}, fmt.Errorf("model %s is configured as tiered_expr but has no billing expression", info.OriginModelName)
-	}
-
+func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, promptTokens int, meta *types.TokenCountMeta, priceData types.PriceData) (types.PriceData, error) {
+	exprStr := priceData.BillingDecision.Config.BillingExpr
 	estimatedCompletionTokens := 0
-	if meta.MaxTokens != 0 {
+	if meta != nil && meta.MaxTokens != 0 {
 		estimatedCompletionTokens = meta.MaxTokens
 	}
 
@@ -274,27 +176,23 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, promptT
 
 	// Expression coefficients are $/1M tokens prices; convert to quota the same way per-call billing does.
 	quotaBeforeGroup := rawCost / 1_000_000 * common.QuotaPerUnit
-	preConsumedQuota := billingexpr.QuotaRound(quotaBeforeGroup * groupRatioInfo.GroupRatio)
+	priceData.QuotaToPreConsume = billingexpr.QuotaRound(quotaBeforeGroup * priceData.GroupRatioInfo.GroupRatio)
 
-	freeModel := false
-	if !operation_setting.GetQuotaSetting().EnableFreeModelPreConsume {
-		if groupRatioInfo.GroupRatio == 0 {
-			preConsumedQuota = 0
-			freeModel = true
-		}
+	if !operation_setting.GetQuotaSetting().EnableFreeModelPreConsume && priceData.GroupRatioInfo.GroupRatio == 0 {
+		priceData.QuotaToPreConsume = 0
+		priceData.FreeModel = true
 	}
 
-	exprHash := billingexpr.ExprHashString(exprStr)
 	snapshot := &billingexpr.BillingSnapshot{
-		BillingMode:               billing_setting.BillingModeTieredExpr,
+		BillingMode:               pricingruntime.PricingModeTieredExpr,
 		ModelName:                 info.OriginModelName,
 		ExprString:                exprStr,
-		ExprHash:                  exprHash,
-		GroupRatio:                groupRatioInfo.GroupRatio,
+		ExprHash:                  billingexpr.ExprHashString(exprStr),
+		GroupRatio:                priceData.GroupRatioInfo.GroupRatio,
 		EstimatedPromptTokens:     promptTokens,
 		EstimatedCompletionTokens: estimatedCompletionTokens,
 		EstimatedQuotaBeforeGroup: quotaBeforeGroup,
-		EstimatedQuotaAfterGroup:  preConsumedQuota,
+		EstimatedQuotaAfterGroup:  priceData.QuotaToPreConsume,
 		EstimatedTier:             trace.MatchedTier,
 		QuotaPerUnit:              common.QuotaPerUnit,
 		ExprVersion:               billingexpr.ExprVersion(exprStr),
@@ -302,13 +200,7 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, promptT
 	info.TieredBillingSnapshot = snapshot
 	info.BillingRequestInput = &requestInput
 
-	priceData := types.PriceData{
-		FreeModel:         freeModel,
-		GroupRatioInfo:    groupRatioInfo,
-		QuotaToPreConsume: preConsumedQuota,
-	}
-
-	logger.LogDebug(c, "model_price_helper_tiered result: model=%s preConsume=%d quotaBeforeGroup=%.2f groupRatio=%.2f tier=%s", info.OriginModelName, preConsumedQuota, quotaBeforeGroup, groupRatioInfo.GroupRatio, trace.MatchedTier)
+	logger.LogDebug(c, "model_price_helper_tiered result: model=%s preConsume=%d quotaBeforeGroup=%.2f groupRatio=%.2f tier=%s", info.OriginModelName, priceData.QuotaToPreConsume, quotaBeforeGroup, priceData.GroupRatioInfo.GroupRatio, trace.MatchedTier)
 
 	info.PriceData = priceData
 	return priceData, nil

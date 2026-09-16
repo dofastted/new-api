@@ -157,25 +157,18 @@ func (a *TaskAdaptor) GetChannelName() string {
 	return "gemini"
 }
 
-// EstimateBilling returns OtherRatios based on durationSeconds and resolution.
-func (a *TaskAdaptor) EstimateBilling(c *gin.Context, info *relaycommon.RelayInfo) map[string]float64 {
+// EstimateBilling returns policy-owned duration and resolution modifiers for
+// the request shape parsed by this adapter.
+func (a *TaskAdaptor) EstimateBilling(c *gin.Context, info *relaycommon.RelayInfo) (map[string]float64, error) {
 	v, ok := c.Get("task_request")
 	if !ok {
-		return nil
+		return nil, fmt.Errorf("request not found in context")
 	}
 	req, ok := v.(relaycommon.TaskSubmitReq)
 	if !ok {
-		return nil
+		return nil, fmt.Errorf("unexpected task_request type")
 	}
-
-	seconds := ResolveVeoDuration(req.Metadata, req.Duration, req.Seconds)
-	resolution := ResolveVeoResolution(req.Metadata, req.Size)
-	resRatio := VeoResolutionRatio(info.UpstreamModelName, resolution)
-
-	return map[string]float64{
-		"seconds":    float64(seconds),
-		"resolution": resRatio,
-	}
+	return VeoBillingRatios(info.PriceData.BillingDecision, info.UpstreamModelName, req.Metadata, req.Duration, req.Seconds, req.Size)
 }
 
 // FetchTask polls task status via the Gemini operations GET endpoint.

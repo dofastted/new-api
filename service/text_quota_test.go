@@ -31,7 +31,7 @@ func TestCalculateTextQuotaSummaryUnifiedForClaudeSemantic(t *testing.T) {
 		ClaudeCacheCreation1hTokens: 20,
 	}
 
-	priceData := types.PriceData{
+	priceData := capturedPerTokenPriceDataForTest(t, "claude-3-7-sonnet", types.PriceData{
 		ModelRatio:           1,
 		CompletionRatio:      2,
 		CacheRatio:           0.1,
@@ -41,7 +41,7 @@ func TestCalculateTextQuotaSummaryUnifiedForClaudeSemantic(t *testing.T) {
 		GroupRatioInfo: types.GroupRatioInfo{
 			GroupRatio: 1,
 		},
-	}
+	})
 
 	chatRelayInfo := &relaycommon.RelayInfo{
 		RelayFormat:             types.RelayFormatOpenAI,
@@ -77,7 +77,7 @@ func TestCalculateTextQuotaSummaryUsesSplitClaudeCacheCreationRatios(t *testing.
 		RelayFormat:             types.RelayFormatOpenAI,
 		FinalRequestRelayFormat: types.RelayFormatClaude,
 		OriginModelName:         "claude-3-7-sonnet",
-		PriceData: types.PriceData{
+		PriceData: capturedPerTokenPriceDataForTest(t, "claude-3-7-sonnet", types.PriceData{
 			ModelRatio:           1,
 			CompletionRatio:      1,
 			CacheRatio:           0,
@@ -87,7 +87,7 @@ func TestCalculateTextQuotaSummaryUsesSplitClaudeCacheCreationRatios(t *testing.
 			GroupRatioInfo: types.GroupRatioInfo{
 				GroupRatio: 1,
 			},
-		},
+		}),
 		StartTime: time.Now(),
 	}
 
@@ -115,7 +115,7 @@ func TestCalculateTextQuotaSummaryUsesAnthropicUsageSemanticFromUpstreamUsage(t 
 	relayInfo := &relaycommon.RelayInfo{
 		RelayFormat:     types.RelayFormatOpenAI,
 		OriginModelName: "claude-3-7-sonnet",
-		PriceData: types.PriceData{
+		PriceData: capturedPerTokenPriceDataForTest(t, "claude-3-7-sonnet", types.PriceData{
 			ModelRatio:           1,
 			CompletionRatio:      2,
 			CacheRatio:           0.1,
@@ -125,7 +125,7 @@ func TestCalculateTextQuotaSummaryUsesAnthropicUsageSemanticFromUpstreamUsage(t 
 			GroupRatioInfo: types.GroupRatioInfo{
 				GroupRatio: 1,
 			},
-		},
+		}),
 		StartTime: time.Now(),
 	}
 
@@ -180,7 +180,7 @@ func TestCalculateTextQuotaSummaryHandlesLegacyClaudeDerivedOpenAIUsage(t *testi
 	relayInfo := &relaycommon.RelayInfo{
 		RelayFormat:     types.RelayFormatOpenAI,
 		OriginModelName: "claude-3-7-sonnet",
-		PriceData: types.PriceData{
+		PriceData: capturedPerTokenPriceDataForTest(t, "claude-3-7-sonnet", types.PriceData{
 			ModelRatio:           1,
 			CompletionRatio:      5,
 			CacheRatio:           0.1,
@@ -188,7 +188,7 @@ func TestCalculateTextQuotaSummaryHandlesLegacyClaudeDerivedOpenAIUsage(t *testi
 			CacheCreation5mRatio: 1.25,
 			CacheCreation1hRatio: 2,
 			GroupRatioInfo:       types.GroupRatioInfo{GroupRatio: 1},
-		},
+		}),
 		StartTime: time.Now(),
 	}
 
@@ -217,13 +217,13 @@ func TestCalculateTextQuotaSummarySeparatesOpenRouterCacheReadFromPromptBilling(
 		ChannelMeta: &relaycommon.ChannelMeta{
 			ChannelType: constant.ChannelTypeOpenRouter,
 		},
-		PriceData: types.PriceData{
+		PriceData: capturedPerTokenPriceDataForTest(t, "openai/gpt-4.1", types.PriceData{
 			ModelRatio:         1,
 			CompletionRatio:    1,
 			CacheRatio:         0.1,
 			CacheCreationRatio: 1.25,
 			GroupRatioInfo:     types.GroupRatioInfo{GroupRatio: 1},
-		},
+		}),
 		StartTime: time.Now(),
 	}
 
@@ -254,12 +254,12 @@ func TestCalculateTextQuotaSummarySeparatesOpenRouterCacheCreationFromPromptBill
 		ChannelMeta: &relaycommon.ChannelMeta{
 			ChannelType: constant.ChannelTypeOpenRouter,
 		},
-		PriceData: types.PriceData{
+		PriceData: capturedPerTokenPriceDataForTest(t, "openai/gpt-4.1", types.PriceData{
 			ModelRatio:         1,
 			CompletionRatio:    1,
 			CacheCreationRatio: 1.25,
 			GroupRatioInfo:     types.GroupRatioInfo{GroupRatio: 1},
-		},
+		}),
 		StartTime: time.Now(),
 	}
 
@@ -290,13 +290,13 @@ func TestCalculateTextQuotaSummaryKeepsPrePRClaudeOpenRouterBilling(t *testing.T
 		ChannelMeta: &relaycommon.ChannelMeta{
 			ChannelType: constant.ChannelTypeOpenRouter,
 		},
-		PriceData: types.PriceData{
+		PriceData: capturedPerTokenPriceDataForTest(t, "anthropic/claude-3.7-sonnet", types.PriceData{
 			ModelRatio:         1,
 			CompletionRatio:    1,
 			CacheRatio:         0.1,
 			CacheCreationRatio: 1.25,
 			GroupRatioInfo:     types.GroupRatioInfo{GroupRatio: 1},
-		},
+		}),
 		StartTime: time.Now(),
 	}
 
@@ -328,11 +328,12 @@ func TestComposeTieredTextQuotaKeepsToolCallSurcharges(t *testing.T) {
 
 	relayInfo := &relaycommon.RelayInfo{
 		OriginModelName: "o1",
-		PriceData: types.PriceData{
-			ModelRatio:      1,
-			CompletionRatio: 1,
-			GroupRatioInfo:  types.GroupRatioInfo{GroupRatio: 1},
-		},
+		PriceData: capturedTieredPriceDataForTest(t, "o1", flatExpr, types.PriceData{
+			ModelRatio:        1,
+			CompletionRatio:   1,
+			QuotaToPreConsume: 1000,
+			GroupRatioInfo:    types.GroupRatioInfo{GroupRatio: 1},
+		}),
 		ResponsesUsageInfo: &relaycommon.ResponsesUsageInfo{
 			BuiltInTools: map[string]*relaycommon.BuildInToolInfo{
 				dto.BuildInToolWebSearchPreview: &relaycommon.BuildInToolInfo{
@@ -345,10 +346,16 @@ func TestComposeTieredTextQuotaKeepsToolCallSurcharges(t *testing.T) {
 		},
 		TieredBillingSnapshot: &billingexpr.BillingSnapshot{
 			BillingMode:               "tiered_expr",
+			ExprString:                flatExpr,
+			ExprHash:                  billingexpr.ExprHashString(flatExpr),
 			GroupRatio:                1,
 			EstimatedQuotaBeforeGroup: 1000,
+			EstimatedQuotaAfterGroup:  1000,
+			QuotaPerUnit:              500_000,
+			ExprVersion:               1,
 		},
-		StartTime: time.Now(),
+		FinalPreConsumedQuota: 1000,
+		StartTime:             time.Now(),
 	}
 
 	usage := &dto.Usage{
@@ -375,17 +382,24 @@ func TestComposeTieredTextQuotaFallbackKeepsToolCallSurcharges(t *testing.T) {
 
 	relayInfo := &relaycommon.RelayInfo{
 		OriginModelName: "claude-3-7-sonnet",
-		PriceData: types.PriceData{
-			ModelRatio:      1,
-			CompletionRatio: 1,
-			GroupRatioInfo:  types.GroupRatioInfo{GroupRatio: 1.25},
-		},
+		PriceData: capturedTieredPriceDataForTest(t, "claude-3-7-sonnet", flatExpr, types.PriceData{
+			ModelRatio:        1,
+			CompletionRatio:   1,
+			QuotaToPreConsume: 1250,
+			GroupRatioInfo:    types.GroupRatioInfo{GroupRatio: 1.25},
+		}),
 		TieredBillingSnapshot: &billingexpr.BillingSnapshot{
 			BillingMode:               "tiered_expr",
+			ExprString:                flatExpr,
+			ExprHash:                  billingexpr.ExprHashString(flatExpr),
 			GroupRatio:                1.25,
 			EstimatedQuotaBeforeGroup: 1000,
+			EstimatedQuotaAfterGroup:  1250,
+			QuotaPerUnit:              500_000,
+			ExprVersion:               1,
 		},
-		StartTime: time.Now(),
+		FinalPreConsumedQuota: 1250,
+		StartTime:             time.Now(),
 	}
 
 	usage := &dto.Usage{
@@ -409,17 +423,24 @@ func TestComposeTieredTextQuotaErrorFallbackUsesPreConsumedQuota(t *testing.T) {
 
 	relayInfo := &relaycommon.RelayInfo{
 		OriginModelName: "claude-3-7-sonnet",
-		PriceData: types.PriceData{
-			ModelRatio:      1,
-			CompletionRatio: 1,
-			GroupRatioInfo:  types.GroupRatioInfo{GroupRatio: 1.25},
-		},
+		PriceData: capturedTieredPriceDataForTest(t, "claude-3-7-sonnet", flatExpr, types.PriceData{
+			ModelRatio:        1,
+			CompletionRatio:   1,
+			QuotaToPreConsume: 2000,
+			GroupRatioInfo:    types.GroupRatioInfo{GroupRatio: 1.25},
+		}),
 		TieredBillingSnapshot: &billingexpr.BillingSnapshot{
 			BillingMode:               "tiered_expr",
+			ExprString:                flatExpr,
+			ExprHash:                  billingexpr.ExprHashString(flatExpr),
 			GroupRatio:                1.25,
 			EstimatedQuotaBeforeGroup: 1000,
+			EstimatedQuotaAfterGroup:  1250,
+			QuotaPerUnit:              500_000,
+			ExprVersion:               1,
 		},
-		StartTime: time.Now(),
+		FinalPreConsumedQuota: 2000,
+		StartTime:             time.Now(),
 	}
 
 	usage := &dto.Usage{

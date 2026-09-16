@@ -30,6 +30,12 @@ type TaskSubmitResult struct {
 	//PerCallPrice   types.PriceData
 }
 
+const (
+	originTaskOtherRatiosContextKey = "origin_task_other_ratios"
+	originTaskSecondsContextKey     = "origin_task_seconds"
+	originTaskSizeContextKey        = "origin_task_size"
+)
+
 // ResolveOriginTask 处理基于已有任务的提交（remix / continuation）：
 // 查找原始任务、从中提取模型名称、将渠道锁定到原始任务的渠道
 // （通过 info.LockedChannel，重试时复用同一渠道并轮换 key），
@@ -105,31 +111,21 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 		info.ApiKey = key
 	}
 
-	// 提取 remix 参数（时长、分辨率 → OtherRatios）
+	// Preserve the origin billing snapshot, or only its raw request shape for
+	// legacy tasks. Policy-owned defaults and multipliers are resolved later,
+	// after this submission captures its immutable billing decision.
 	if info.Action == constant.TaskActionRemix {
-		if originTask.PrivateData.BillingContext != nil {
-			// 新的 remix 逻辑：直接从原始任务的 BillingContext 中提取 OtherRatios（如果存在）
-			for s, f := range originTask.PrivateData.BillingContext.OtherRatios {
-				info.PriceData.AddOtherRatio(s, f)
+		if billingContext := originTask.PrivateData.BillingContext; billingContext != nil {
+			otherRatios := make(map[string]float64, len(billingContext.OtherRatios))
+			for key, ratio := range billingContext.OtherRatios {
+				otherRatios[key] = ratio
 			}
+			c.Set(originTaskOtherRatiosContextKey, otherRatios)
 		} else {
-			// 旧的 remix 逻辑：直接从 task data 解析 seconds 和 size（如果存在）
 			var taskData map[string]interface{}
 			_ = common.Unmarshal(originTask.Data, &taskData)
-			secondsStr, _ := taskData["seconds"].(string)
-			seconds, _ := strconv.Atoi(secondsStr)
-			if seconds <= 0 {
-				seconds = 4
-			}
-			sizeStr, _ := taskData["size"].(string)
-			if info.PriceData.OtherRatios == nil {
-				info.PriceData.OtherRatios = map[string]float64{}
-			}
-			info.PriceData.OtherRatios["seconds"] = float64(seconds)
-			info.PriceData.OtherRatios["size"] = 1
-			if sizeStr == "1792x1024" || sizeStr == "1024x1792" {
-				info.PriceData.OtherRatios["size"] = 1.666667
-			}
+			c.Set(originTaskSecondsContextKey, taskData["seconds"])
+			c.Set(originTaskSizeContextKey, taskData["size"])
 		}
 	}
 
@@ -184,23 +180,19 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	}
 	info.PriceData = priceData
 
-	// 5. 计费估算：让适配器根据用户请求提供 OtherRatios（时长、分辨率等）
-	//    必须在 ModelPriceHelperPerCall 之后调用（它会重建 PriceData）。
-	//    ResolveOriginTask 可能已在 remix 路径中预设了 OtherRatios，此处合并。
-	if estimatedRatios := adaptor.EstimateBilling(c, info); len(estimatedRatios) > 0 {
-		for k, v := range estimatedRatios {
-			info.PriceData.AddOtherRatio(k, v)
-		}
+	// 5. Billing estimation: request parsing stays adapter-local while every
+	//    numeric default and multiplier comes from the captured modifier policy.
+	estimatedRatios, err := adaptor.EstimateBilling(c, info)
+	if err != nil {
+		return nil, service.TaskErrorWrapper(err, "billing_modifier_policy_error", http.StatusBadRequest)
+	}
+	for key, ratio := range estimatedRatios {
+		info.PriceData.AddOtherRatio(key, ratio)
 	}
 
-	// 6. 将 OtherRatios 应用到基础额度
-	if !common.StringsContains(constant.TaskPricePatches, modelName) {
-		for _, ra := range info.PriceData.OtherRatios {
-			if ra != 1.0 {
-				info.PriceData.Quota = int(float64(info.PriceData.Quota) * ra)
-			}
-		}
-	}
+	// 6. E3 base config/policy is authoritative: apply all captured modifiers
+	// uniformly, including models that used to be listed in TASK_PRICE_PATCH.
+	info.PriceData.Quota = quotaWithTaskRatios(info.PriceData.Quota, info.PriceData.OtherRatios)
 
 	// 7. 预扣费（仅首次 — 重试时 info.Billing 已存在，跳过）
 	if info.Billing == nil && !info.PriceData.FreeModel {
@@ -257,22 +249,23 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	}, nil
 }
 
-// recalcQuotaFromRatios 根据 adjustedRatios 重新计算 quota。
-// 公式: baseQuota × ∏(ratio) — 其中 baseQuota 是不含 OtherRatios 的基础额度。
+// recalcQuotaFromRatios recomputes quota from the captured base pricing fields,
+// avoiding cumulative integer truncation when submit-time ratios are adjusted.
 func recalcQuotaFromRatios(info *relaycommon.RelayInfo, ratios map[string]float64) int {
-	// 从 PriceData 获取不含 OtherRatios 的基础价格
-	baseQuota := info.PriceData.Quota
-	// 先除掉原有的 OtherRatios 恢复基础额度
-	for _, ra := range info.PriceData.OtherRatios {
-		if ra != 1.0 && ra > 0 {
-			baseQuota = int(float64(baseQuota) / ra)
-		}
+	baseQuota := 0
+	if info.PriceData.UsePrice {
+		baseQuota = int(info.PriceData.ModelPrice * common.QuotaPerUnit * info.PriceData.GroupRatioInfo.GroupRatio)
+	} else {
+		baseQuota = int(info.PriceData.ModelRatio / 2 * common.QuotaPerUnit * info.PriceData.GroupRatioInfo.GroupRatio)
 	}
-	// 应用新的 ratios
+	return quotaWithTaskRatios(baseQuota, ratios)
+}
+
+func quotaWithTaskRatios(baseQuota int, ratios map[string]float64) int {
 	result := float64(baseQuota)
-	for _, ra := range ratios {
-		if ra != 1.0 {
-			result *= ra
+	for _, ratio := range ratios {
+		if ratio > 0 && ratio != 1.0 {
+			result *= ratio
 		}
 	}
 	return int(result)

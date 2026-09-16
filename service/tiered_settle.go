@@ -1,8 +1,11 @@
 package service
 
 import (
+	"strings"
+
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	"github.com/QuantumNous/new-api/pkg/pricingruntime"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 )
 
@@ -88,26 +91,43 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 	}
 }
 
-// TryTieredSettle checks if the request uses tiered_expr billing and, if so,
-// computes the actual quota using the frozen BillingSnapshot. Returns:
-//   - ok=true, quota, result  when tiered billing applies
-//   - ok=false, 0, nil        when it doesn't (caller should fall through to existing logic)
+func frozenTieredBillingExpr(relayInfo *relaycommon.RelayInfo) (string, bool) {
+	if relayInfo == nil || relayInfo.PriceData.BillingDecision.Config.Mode != pricingruntime.PricingModeTieredExpr {
+		return "", false
+	}
+	expr := relayInfo.PriceData.BillingDecision.Config.BillingExpr
+	return expr, strings.TrimSpace(expr) != ""
+}
+
+// TryTieredSettle computes actual quota from the expression and request input
+// frozen on RelayInfo at request start. The legacy BillingSnapshot contributes
+// only request-start numeric estimates and trace metadata; its expression is
+// never an authority during settlement.
 func TryTieredSettle(relayInfo *relaycommon.RelayInfo, params billingexpr.TokenParams) (ok bool, quota int, result *billingexpr.TieredResult) {
-	snap := relayInfo.TieredBillingSnapshot
-	if snap == nil || snap.BillingMode != "tiered_expr" {
+	expr, ok := frozenTieredBillingExpr(relayInfo)
+	if !ok || relayInfo.TieredBillingSnapshot == nil {
 		return false, 0, nil
 	}
+
+	snapshot := *relayInfo.TieredBillingSnapshot
+	snapshot.BillingMode = pricingruntime.PricingModeTieredExpr
+	snapshot.ExprString = expr
+	snapshot.ExprHash = billingexpr.ExprHashString(expr)
+	snapshot.GroupRatio = relayInfo.PriceData.GroupRatioInfo.GroupRatio
 
 	requestInput := billingexpr.RequestInput{}
 	if relayInfo.BillingRequestInput != nil {
 		requestInput = *relayInfo.BillingRequestInput
 	}
 
-	tr, err := billingexpr.ComputeTieredQuotaWithRequest(snap, params, requestInput)
+	tr, err := billingexpr.ComputeTieredQuotaWithRequest(&snapshot, params, requestInput)
 	if err != nil {
 		quota = relayInfo.FinalPreConsumedQuota
 		if quota <= 0 {
-			quota = snap.EstimatedQuotaAfterGroup
+			quota = relayInfo.PriceData.QuotaToPreConsume
+		}
+		if quota <= 0 {
+			quota = snapshot.EstimatedQuotaAfterGroup
 		}
 		return true, quota, nil
 	}
