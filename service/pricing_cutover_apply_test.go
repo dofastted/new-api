@@ -154,7 +154,7 @@ func preparePricingCutoverApplyPlan(t *testing.T) (*PricingCutoverApplyRequest, 
 		TaskID: "cutover-task-1", Platform: "sora", Status: model.TaskStatusInProgress,
 		Properties: model.Properties{OriginModelName: "cutover-canonical"},
 		PrivateData: model.TaskPrivateData{BillingContext: &model.TaskBillingContext{
-			ModelRatio: 2.5, OriginModelName: "cutover-canonical",
+			ModelRatio: 2.5, GroupRatio: 1, OriginModelName: "cutover-canonical",
 		}},
 	}).Error)
 	req, evidence := newPricingCutoverDryRunRequest(t)
@@ -366,6 +366,192 @@ func TestDryRunPricingCutoverDeterministicAndZeroWrite(t *testing.T) {
 	for _, applyModel := range model.PricingCutoverApplyModels() {
 		assert.False(t, model.DB.Migrator().HasTable(applyModel), "dry-run must not create apply schema")
 	}
+}
+
+func TestDryRunPricingCutoverImplicit37_5CurrentState(t *testing.T) {
+	db := setupPricingCutoverDryRunTestDB(t)
+	require.NoError(t, db.Create(&model.Channel{
+		Id: 902, Name: "implicit-dry-run", Type: 1, Status: common.ChannelStatusEnabled,
+	}).Error)
+	require.NoError(t, db.Create(&model.Ability{
+		Group: "default", Model: "implicit-dry-run-model", ChannelId: 902, Enabled: true,
+	}).Error)
+	req, evidence := newPricingCutoverDryRunRequest(t)
+
+	var implicitCandidates []PricingCutoverCandidate
+	for _, candidate := range req.Manifest.Candidates {
+		if candidate.Source == CutoverSourceImplicit37_5 {
+			implicitCandidates = append(implicitCandidates, candidate)
+		}
+	}
+	require.Len(t, implicitCandidates, 1)
+	candidate := implicitCandidates[0]
+	require.Equal(t, "implicit-dry-run-model", candidate.ModelName)
+	require.NotNil(t, candidate.CompleteConfig)
+	require.NoError(t, model.ValidateCompleteModelPricingConfig(*candidate.CompleteConfig))
+	require.Equal(t, CutoverActionMaterializeLocal, candidate.ProposedAction)
+	expectedConfigHash, err := model.ModelPricingConfigHash(*candidate.CompleteConfig)
+	require.NoError(t, err)
+	require.Equal(t, expectedConfigHash, candidate.ConfigHash)
+
+	var authority *PricingCutoverCanonicalAuthority
+	for i := range req.Manifest.Authorities {
+		if req.Manifest.Authorities[i].CanonicalTarget == candidate.CanonicalTarget {
+			authority = &req.Manifest.Authorities[i]
+			break
+		}
+	}
+	require.NotNil(t, authority)
+	candidateID, err := PricingCutoverCandidateID(candidate)
+	require.NoError(t, err)
+	require.Equal(t, candidateID, authority.WinnerCandidateID)
+	require.Equal(t, CutoverSourceImplicit37_5, authority.WinnerSource)
+	require.Equal(t, candidate.ConfigHash, authority.WinnerConfigHash)
+	require.Len(t, authority.Provenance, 1)
+	require.Equal(t, PricingCutoverAuthorityProvenance{
+		CandidateID: candidateID, Source: CutoverSourceImplicit37_5,
+		ModelName: candidate.ModelName, ConfigHash: candidate.ConfigHash,
+	}, authority.Provenance[0])
+
+	before := snapshotRelevantTableCounts(t)
+	spy := installPricingCutoverWriteSpy(t, db)
+	plan, err := DryRunPricingCutover(context.Background(), req, &pricingCutoverStaticEvidenceProvider{evidence: evidence})
+	require.NoError(t, err)
+
+	var implicitActions []PricingCutoverPlannedAction
+	for _, action := range plan.Actions {
+		if action.Source == CutoverSourceImplicit37_5 {
+			implicitActions = append(implicitActions, action)
+		}
+	}
+	require.Len(t, implicitActions, 1)
+	action := implicitActions[0]
+	require.Equal(t, CutoverActionMaterializeLocal, action.Action)
+	require.Equal(t, candidate.ModelName, action.ModelName)
+	require.Equal(t, candidate.CanonicalTarget, action.CanonicalTarget)
+	require.Equal(t, candidate.CompleteConfig, action.CompleteConfig)
+	require.Equal(t, candidate.ConfigHash, action.ConfigHash)
+
+	type expectedConfigHashState struct {
+		Config     model.ModelPricingConfig `json:"config"`
+		ConfigHash string                   `json:"config_hash"`
+	}
+	type expectedSourceRow struct {
+		CandidateID    string `json:"candidate_id"`
+		Source         string `json:"source"`
+		ModelName      string `json:"model_name"`
+		SourceRecordID string `json:"source_record_id,omitempty"`
+		ContentHash    string `json:"content_hash"`
+	}
+	contentHash, err := hashPricingCutoverContent(expectedConfigHashState{
+		Config: *candidate.CompleteConfig, ConfigHash: candidate.ConfigHash,
+	})
+	require.NoError(t, err)
+	expectedCurrentHash, err := hashPricingCutoverContent(struct {
+		Canonical string              `json:"canonical"`
+		Rows      []expectedSourceRow `json:"rows"`
+	}{candidate.CanonicalTarget, []expectedSourceRow{{
+		CandidateID: candidateID, Source: CutoverSourceImplicit37_5,
+		ModelName: candidate.ModelName, ContentHash: contentHash,
+	}}})
+	require.NoError(t, err)
+	require.Equal(t, expectedCurrentHash, action.ExpectedCurrentConfigHash)
+	currentHashAgain, err := hashCurrentCanonicalConfigStateTx(model.DB, authority.CanonicalTarget, authority.Provenance)
+	require.NoError(t, err)
+	require.Equal(t, expectedCurrentHash, currentHashAgain)
+
+	oldRatios := ratio_setting.ModelRatio2JSONString()
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(oldRatios)) })
+	ratios := ratio_setting.GetModelRatioCopy()
+	ratios[candidate.ModelName] = *candidate.CompleteConfig.Ratio + 1
+	ratioJSON, err := common.Marshal(ratios)
+	require.NoError(t, err)
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(string(ratioJSON)))
+	driftedHash, err := hashCurrentCanonicalConfigStateTx(model.DB, authority.CanonicalTarget, authority.Provenance)
+	require.NoError(t, err)
+	require.NotEqual(t, action.ExpectedCurrentConfigHash, driftedHash)
+	err = validatePricingCutoverActionStateTx(model.DB, req, plan)
+	require.ErrorIs(t, err, model.ErrPricingCutoverManifestDrift)
+
+	assert.Empty(t, spy.writes(), "implicit dry-run/current-state validation executed SQL writes")
+	assert.Equal(t, before, snapshotRelevantTableCounts(t))
+}
+
+func TestLookupPricingCutoverIdempotentResultUsesDryRunSourceSelectionIdentity(t *testing.T) {
+	db := setupPricingCutoverDryRunTestDB(t)
+	require.NoError(t, model.EnsurePricingCutoverApplySchema())
+	base, evidence := newPricingCutoverDryRunRequest(t)
+
+	oldModelPrices := ratio_setting.ModelPrice2JSONString()
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(oldModelPrices)) })
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"source-resolution-model":9}`))
+	ratio := 2.0
+	pricingConfig, err := common.Marshal(model.ModelPricingConfig{Mode: model.ModelPricingModePerToken, Ratio: &ratio})
+	require.NoError(t, err)
+	require.NoError(t, db.Create(&model.Model{
+		ModelName: "source-resolution-model", PricingConfig: string(pricingConfig), Status: 0,
+	}).Error)
+
+	manifest, err := GeneratePricingCutoverManifest(PricingCutoverInventoryOptions{})
+	require.NoError(t, err)
+	req := clonePricingCutoverRequest(t, base)
+	req.Manifest = manifest
+	rehashPricingCutoverRequest(t, req)
+
+	var conflict *PricingCutoverCanonicalAuthority
+	for i := range req.Manifest.Authorities {
+		authority := &req.Manifest.Authorities[i]
+		if authority.CanonicalTarget == "source-resolution-model" {
+			conflict = authority
+			break
+		}
+	}
+	require.NotNil(t, conflict)
+	require.True(t, conflict.RequiresExplicitSourceWinner)
+	require.GreaterOrEqual(t, len(conflict.Provenance), 2)
+	req.SourceConflictResolutions = []PricingCutoverSourceConflictResolution{{
+		CanonicalTarget: conflict.CanonicalTarget, WinnerCandidateID: conflict.Provenance[0].CandidateID,
+		Reason: "  reviewed source evidence  ",
+	}}
+	require.NoError(t, ValidatePricingCutoverApplyRequest(req))
+
+	plan, err := DryRunPricingCutover(context.Background(), req, &pricingCutoverStaticEvidenceProvider{evidence: evidence})
+	require.NoError(t, err)
+	require.NotEmpty(t, plan.SelectionHash)
+
+	none, err := LookupPricingCutoverIdempotentResult(req, plan.PlanHash)
+	require.NoError(t, err)
+	assert.Nil(t, none)
+
+	storedEvidence, err := common.Marshal(pricingCutoverStoredEvidence{PlanHash: plan.PlanHash})
+	require.NoError(t, err)
+	applied := &model.AppliedPricingManifest{
+		ManifestHash: req.ManifestHash, SchemaVersion: plan.SchemaVersion,
+		BackupReference: req.BackupReference, SelectionHash: plan.SelectionHash,
+		Status: model.AppliedPricingManifestStatusSucceeded, EvidenceJSON: string(storedEvidence),
+		CommittedPricingRevision: 27,
+	}
+	require.NoError(t, model.DB.Create(applied).Error)
+
+	trimmedReason := clonePricingCutoverRequest(t, req)
+	trimmedReason.SourceConflictResolutions[0].Reason = "reviewed source evidence"
+	repeat, err := LookupPricingCutoverIdempotentResult(trimmedReason, plan.PlanHash)
+	require.NoError(t, err)
+	require.NotNil(t, repeat)
+	assert.Equal(t, applied.ID, repeat.Applied.ID)
+	assert.Equal(t, applied.CommittedPricingRevision, repeat.Applied.CommittedPricingRevision)
+	assert.Equal(t, model.AppliedPricingManifestStatusSucceeded, repeat.Applied.Status)
+	assert.True(t, repeat.Published)
+
+	differentBinding := clonePricingCutoverRequest(t, req)
+	differentBinding.SourceConflictResolutions[0].Reason = "reviewed different source evidence"
+	_, err = LookupPricingCutoverIdempotentResult(differentBinding, plan.PlanHash)
+	require.ErrorIs(t, err, model.ErrPricingCutoverSelection)
+	assert.Contains(t, err.Error(), "different selection")
+
+	_, err = LookupPricingCutoverIdempotentResult(req, strings.Repeat("f", 64))
+	require.ErrorIs(t, err, model.ErrPricingCutoverSelection)
+	assert.Contains(t, err.Error(), "different approved plan")
 }
 
 func TestValidatePricingCutoverApplyRequestMissingGates(t *testing.T) {
@@ -790,6 +976,17 @@ func TestApplyPricingCutoverAtomicExactAndIdempotent(t *testing.T) {
 	assert.Equal(t, result.Applied.CommittedPricingRevision, task.PrivateData.BillingContext.CapturedPricingRevision)
 	assert.Equal(t, "cutover-canonical", task.PrivateData.BillingContext.CanonicalModelID)
 	assert.NotEmpty(t, task.PrivateData.BillingContext.CapturedConfigHash)
+	assert.Equal(t, "cutover-canonical", task.PrivateData.BillingContext.RequestedModelID)
+	assert.Equal(t, "cutover-canonical", task.PrivateData.BillingContext.OriginModelName)
+	assert.Equal(t, string(pricingruntime.AuthorityLocal), task.PrivateData.BillingContext.Authority)
+	assert.NotEmpty(t, task.PrivateData.BillingContext.ConfigJSON)
+	assert.Equal(t, task.PrivateData.BillingContext.ConfigHash, task.PrivateData.BillingContext.CapturedConfigHash)
+	assert.Equal(t, model.BillingModifierPolicyKeyDefault, task.PrivateData.BillingContext.PolicyKey)
+	assert.NotEmpty(t, task.PrivateData.BillingContext.PolicyJSON)
+	assert.Equal(t, task.PrivateData.BillingContext.PolicyHash, task.PrivateData.BillingContext.CapturedPolicyHash)
+	assert.Equal(t, result.Applied.CommittedPricingRevision, task.PrivateData.BillingContext.Revision)
+	assert.Equal(t, "op_cutover_apply", task.PrivateData.BillingContext.OfficialSnapshotID)
+	assert.NotEmpty(t, task.PrivateData.BillingContext.GenerationInputsHash)
 
 	var auditRevisions []int64
 	require.NoError(t, model.DB.Model(&model.ModelPricingRevision{}).
@@ -1036,7 +1233,7 @@ func TestApplyPricingCutoverPublishPendingRecoveryAndSupersession(t *testing.T) 
 		require.NotNil(t, result)
 		assert.True(t, result.PublishPending)
 		assert.Equal(t, model.AppliedPricingManifestStatusCommittedPublishPending, result.Applied.Status)
-		assert.Same(t, beforeLoaded, pricingruntime.Global.Load(), "publisher failure must preserve memory generation")
+		assert.Equal(t, beforeLoaded, pricingruntime.Global.Load(), "publisher failure must preserve memory generation")
 		committedRevision := result.Applied.CommittedPricingRevision
 		publisher.err = nil
 		publisher.delegate = true

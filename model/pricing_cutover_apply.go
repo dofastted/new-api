@@ -14,6 +14,7 @@ import (
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"gorm.io/gorm/schema"
 )
 
 const (
@@ -39,9 +40,10 @@ const (
 	// Default maintenance lease TTL when caller does not specify one.
 	PricingMaintenanceLeaseDefaultTTLSeconds int64 = 15 * 60
 
-	ModelPricingOverrideOriginCutover  = "cutover"
-	ModelPricingRevisionReasonCutover  = "cutover_apply"
-	ModelPricingRevisionReasonRollback = "cutover_rollback"
+	ModelPricingOverrideOriginCutover       = "cutover"
+	ModelPricingRevisionReasonCutover       = "cutover_apply"
+	ModelPricingRevisionReasonRollback      = "cutover_rollback"
+	ModelPricingRevisionReasonChannelImport = "channel_import"
 )
 
 var (
@@ -74,29 +76,41 @@ type PricingMaintenanceLease struct {
 
 func (PricingMaintenanceLease) TableName() string { return "pricing_maintenance_leases" }
 
+// PricingCutoverRollbackSnapshotJSON stores rollback snapshot JSON as a string.
+type PricingCutoverRollbackSnapshotJSON string
+
+func (PricingCutoverRollbackSnapshotJSON) GormDataType() string { return "text" }
+
+func (PricingCutoverRollbackSnapshotJSON) GormDBDataType(db *gorm.DB, _ *schema.Field) string {
+	if db != nil && db.Config != nil && db.Dialector != nil && db.Dialector.Name() == "mysql" {
+		return "longtext"
+	}
+	return "text"
+}
+
 // AppliedPricingManifest records one confirmed cutover apply (or rollback provenance).
 type AppliedPricingManifest struct {
-	ID                       int64  `json:"id" gorm:"primary_key"`
-	ManifestHash             string `json:"manifest_hash" gorm:"type:varchar(128);uniqueIndex"`
-	SchemaVersion            int    `json:"schema_version"`
-	BackupReference          string `json:"backup_reference" gorm:"type:varchar(512)"`
-	SelectionHash            string `json:"selection_hash" gorm:"type:varchar(128);index"`
-	Status                   string `json:"status" gorm:"type:varchar(64);index"`
-	Actor                    string `json:"actor" gorm:"type:varchar(128);index"`
-	Reason                   string `json:"reason" gorm:"type:varchar(255)"`
-	EvidenceJSON             string `json:"evidence_json" gorm:"type:text"`
-	CountsJSON               string `json:"counts_json" gorm:"type:text"`
-	RollbackSnapshotJSON     string `json:"rollback_snapshot_json" gorm:"type:longtext"`
-	SourceDBFingerprint      string `json:"source_db_fingerprint" gorm:"type:varchar(128)"`
-	LogDBFingerprint         string `json:"log_db_fingerprint" gorm:"type:varchar(128)"`
-	ExpectedPricingRevision  int64  `json:"expected_pricing_revision" gorm:"bigint;index"`
-	CommittedPricingRevision int64  `json:"committed_pricing_revision" gorm:"bigint;index"`
-	OfficialSnapshotID       string `json:"official_snapshot_id" gorm:"type:varchar(64);index"`
-	PublishError             string `json:"publish_error" gorm:"type:text"`
-	RolledBackByManifestID   int64  `json:"rolled_back_by_manifest_id" gorm:"bigint;index"`
-	CreatedAt                int64  `json:"created_at" gorm:"bigint;index"`
-	UpdatedAt                int64  `json:"updated_at" gorm:"bigint;index"`
-	CompletedAt              int64  `json:"completed_at" gorm:"bigint;index"`
+	ID                       int64                              `json:"id" gorm:"primary_key"`
+	ManifestHash             string                             `json:"manifest_hash" gorm:"type:varchar(128);uniqueIndex"`
+	SchemaVersion            int                                `json:"schema_version"`
+	BackupReference          string                             `json:"backup_reference" gorm:"type:varchar(512)"`
+	SelectionHash            string                             `json:"selection_hash" gorm:"type:varchar(128);index"`
+	Status                   string                             `json:"status" gorm:"type:varchar(64);index"`
+	Actor                    string                             `json:"actor" gorm:"type:varchar(128);index"`
+	Reason                   string                             `json:"reason" gorm:"type:varchar(255)"`
+	EvidenceJSON             string                             `json:"evidence_json" gorm:"type:text"`
+	CountsJSON               string                             `json:"counts_json" gorm:"type:text"`
+	RollbackSnapshotJSON     PricingCutoverRollbackSnapshotJSON `json:"rollback_snapshot_json" gorm:"column:rollback_snapshot_json"`
+	SourceDBFingerprint      string                             `json:"source_db_fingerprint" gorm:"type:varchar(128)"`
+	LogDBFingerprint         string                             `json:"log_db_fingerprint" gorm:"type:varchar(128)"`
+	ExpectedPricingRevision  int64                              `json:"expected_pricing_revision" gorm:"bigint;index"`
+	CommittedPricingRevision int64                              `json:"committed_pricing_revision" gorm:"bigint;index"`
+	OfficialSnapshotID       string                             `json:"official_snapshot_id" gorm:"type:varchar(64);index"`
+	PublishError             string                             `json:"publish_error" gorm:"type:text"`
+	RolledBackByManifestID   int64                              `json:"rolled_back_by_manifest_id" gorm:"bigint;index"`
+	CreatedAt                int64                              `json:"created_at" gorm:"bigint;index"`
+	UpdatedAt                int64                              `json:"updated_at" gorm:"bigint;index"`
+	CompletedAt              int64                              `json:"completed_at" gorm:"bigint;index"`
 }
 
 func (AppliedPricingManifest) TableName() string { return "applied_pricing_manifests" }
@@ -130,17 +144,26 @@ type PricingCutoverRollbackSnapshot struct {
 	PointerProvenance   string                      `json:"pointer_provenance"`
 }
 
-// PricingCutoverTaskCapture freezes settlement identity for an unfinished task.
+// PricingCutoverTaskCapture freezes the complete F2 settlement identity for an unfinished task.
 type PricingCutoverTaskCapture struct {
-	TaskRowID           int64  `json:"task_row_id"`
-	TaskID              string `json:"task_id"`
-	ModelName           string `json:"model_name"`
-	CanonicalModelID    string `json:"canonical_model_id"`
-	ConfigHash          string `json:"config_hash"`
-	PolicyHash          string `json:"policy_hash"`
-	ExpectedTaskHash    string `json:"expected_task_hash"`
-	PricingRevision     int64  `json:"pricing_revision"`
-	PreviousBillingJSON string `json:"previous_billing_json,omitempty"`
+	TaskRowID            int64  `json:"task_row_id"`
+	TaskID               string `json:"task_id"`
+	ModelName            string `json:"model_name"`
+	RequestedModelID     string `json:"requested_model_id"`
+	OriginModelName      string `json:"origin_model_name"`
+	CanonicalModelID     string `json:"canonical_model_id"`
+	Authority            string `json:"authority"`
+	ConfigJSON           string `json:"config_json"`
+	ConfigHash           string `json:"config_hash"`
+	PolicyKey            string `json:"policy_key"`
+	PolicyJSON           string `json:"policy_json"`
+	PolicyHash           string `json:"policy_hash"`
+	ExpectedTaskHash     string `json:"expected_task_hash"`
+	PricingRevision      int64  `json:"pricing_revision"`
+	OfficialSnapshotID   string `json:"official_snapshot_id,omitempty"`
+	GenerationInputsHash string `json:"generation_inputs_hash"`
+	ManifestHash         string `json:"manifest_hash"`
+	PreviousBillingJSON  string `json:"previous_billing_json,omitempty"`
 }
 
 // PricingCutoverApplyEvidence is stored on the applied record for audit.
@@ -696,11 +719,49 @@ func UpsertBillingModifierPolicyForCutoverTx(tx *gorm.DB, doc BillingModifierPol
 	return &item, nil
 }
 
-// ApplyTaskSettlementCaptureTx freezes canonical/config/policy/revision on unfinished tasks.
+// ApplyTaskSettlementCaptureTx freezes the complete F2 billing decision on an unfinished task.
 func ApplyTaskSettlementCaptureTx(tx *gorm.DB, capture PricingCutoverTaskCapture) error {
 	if tx == nil {
 		return fmt.Errorf("transaction is required")
 	}
+	required := []struct{ name, value string }{
+		{"requested model id", capture.RequestedModelID}, {"origin model name", capture.OriginModelName},
+		{"canonical model id", capture.CanonicalModelID}, {"authority", capture.Authority},
+		{"config JSON", capture.ConfigJSON}, {"config hash", capture.ConfigHash},
+		{"policy key", capture.PolicyKey}, {"policy JSON", capture.PolicyJSON},
+		{"policy hash", capture.PolicyHash}, {"generation inputs hash", capture.GenerationInputsHash},
+		{"manifest hash", capture.ManifestHash},
+	}
+	for _, field := range required {
+		if strings.TrimSpace(field.value) == "" {
+			return fmt.Errorf("pricing cutover task capture %s is required", field.name)
+		}
+	}
+	if capture.Authority != "local" && capture.Authority != "official" {
+		return fmt.Errorf("pricing cutover task capture authority %q is invalid", capture.Authority)
+	}
+	if capture.PricingRevision <= 0 {
+		return fmt.Errorf("pricing cutover task capture revision must be positive")
+	}
+	configSum := sha256.Sum256([]byte(capture.ConfigJSON))
+	if fmt.Sprintf("%x", configSum) != strings.TrimSpace(capture.ConfigHash) {
+		return fmt.Errorf("pricing cutover task capture config hash mismatch")
+	}
+	config, ok, err := ParseModelPricingConfig(capture.ConfigJSON)
+	if err != nil || !ok || ValidateCompleteModelPricingConfig(config) != nil {
+		return fmt.Errorf("pricing cutover task capture config is invalid")
+	}
+	policySum := sha256.Sum256([]byte(capture.PolicyJSON))
+	if fmt.Sprintf("%x", policySum) != strings.TrimSpace(capture.PolicyHash) {
+		return fmt.Errorf("pricing cutover task capture policy hash mismatch")
+	}
+	var policyEnvelope struct {
+		SchemaVersion int `json:"schema_version"`
+	}
+	if err := json.Unmarshal([]byte(capture.PolicyJSON), &policyEnvelope); err != nil || policyEnvelope.SchemaVersion <= 0 {
+		return fmt.Errorf("pricing cutover task capture policy is invalid")
+	}
+
 	var task Task
 	if err := tx.Where("id = ?", capture.TaskRowID).First(&task).Error; err != nil {
 		return err
@@ -709,17 +770,28 @@ func ApplyTaskSettlementCaptureTx(tx *gorm.DB, capture PricingCutoverTaskCapture
 		task.PrivateData.BillingContext = &TaskBillingContext{}
 	}
 	bc := task.PrivateData.BillingContext
+	bc.RequestedModelID = strings.TrimSpace(capture.RequestedModelID)
+	bc.OriginModelName = strings.TrimSpace(capture.OriginModelName)
 	bc.CanonicalModelID = strings.TrimSpace(capture.CanonicalModelID)
-	bc.CapturedConfigHash = strings.TrimSpace(capture.ConfigHash)
-	bc.CapturedPolicyHash = strings.TrimSpace(capture.PolicyHash)
-	bc.CapturedPricingRevision = capture.PricingRevision
-	if strings.TrimSpace(bc.OriginModelName) == "" {
-		bc.OriginModelName = strings.TrimSpace(capture.ModelName)
+	bc.Authority = capture.Authority
+	bc.ConfigJSON = capture.ConfigJSON
+	bc.ConfigHash = strings.TrimSpace(capture.ConfigHash)
+	bc.PolicyKey = strings.TrimSpace(capture.PolicyKey)
+	bc.PolicyJSON = capture.PolicyJSON
+	bc.PolicyHash = strings.TrimSpace(capture.PolicyHash)
+	bc.Revision = capture.PricingRevision
+	bc.OfficialSnapshotID = strings.TrimSpace(capture.OfficialSnapshotID)
+	bc.GenerationInputsHash = strings.TrimSpace(capture.GenerationInputsHash)
+	bc.CapturedConfigHash, bc.CapturedPolicyHash, bc.CapturedPricingRevision = bc.ConfigHash, bc.PolicyHash, bc.Revision
+	switch config.Mode {
+	case ModelPricingModePerRequest:
+		bc.ModelPrice, bc.ModelRatio, bc.PerCallBilling = *config.Price, 0, true
+	case ModelPricingModePerToken:
+		bc.ModelPrice, bc.ModelRatio, bc.PerCallBilling = 0, *config.Ratio, false
 	}
 	task.UpdatedAt = common.GetTimestamp()
 	return tx.Model(&Task{}).Where("id = ?", task.ID).Updates(map[string]any{
-		"private_data": task.PrivateData,
-		"updated_at":   task.UpdatedAt,
+		"private_data": task.PrivateData, "updated_at": task.UpdatedAt,
 	}).Error
 }
 
@@ -738,6 +810,45 @@ func RestoreTaskBillingContextTx(tx *gorm.DB, taskRowID int64, previousJSON stri
 		"private_data": private,
 		"updated_at":   common.GetTimestamp(),
 	}).Error
+}
+
+// BuildPricingCutoverGenerationInputsHashTx derives the exact post-write generation identity.
+func BuildPricingCutoverGenerationInputsHashTx(tx *gorm.DB, revision int64, officialSnapshotID string) (string, error) {
+	if tx == nil {
+		return "", fmt.Errorf("transaction is required")
+	}
+	officialSnapshotID = strings.TrimSpace(officialSnapshotID)
+	var officialRows []OfficialModelPrice
+	if officialSnapshotID != "" {
+		if err := tx.Where("snapshot_id = ?", officialSnapshotID).Find(&officialRows).Error; err != nil {
+			return "", err
+		}
+		if len(officialRows) == 0 {
+			return "", fmt.Errorf("official pricing snapshot %q has no rows", officialSnapshotID)
+		}
+	}
+	var aliases []CatalogModelAlias
+	if officialSnapshotID != "" {
+		if err := tx.Where("snapshot_id = ?", officialSnapshotID).Order("precedence DESC, id ASC").Find(&aliases).Error; err != nil {
+			return "", err
+		}
+	}
+	var overrides []ModelPricingOverride
+	if err := tx.Order("model_name ASC").Find(&overrides).Error; err != nil {
+		return "", err
+	}
+	var policies []BillingModifierPolicy
+	if err := tx.Order("policy_key ASC").Find(&policies).Error; err != nil {
+		return "", err
+	}
+	gen, err := buildShadowPricingGenerationFromInputs(revision, officialSnapshotID, officialRows, aliases, overrides, policies)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(gen.BuiltFromInputsHash) == "" {
+		return "", fmt.Errorf("pricing cutover generation inputs hash is empty")
+	}
+	return gen.BuiltFromInputsHash, nil
 }
 
 // RestoreOverridesSnapshotTx replaces current overrides with the exact snapshot set.

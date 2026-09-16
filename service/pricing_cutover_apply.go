@@ -306,6 +306,7 @@ type PricingCutoverPlannedAlias struct {
 type PricingCutoverPlannedPolicy struct {
 	CandidateID               string                               `json:"candidate_id"`
 	PolicyKey                 string                               `json:"policy_key"`
+	PolicyJSON                string                               `json:"policy_json"`
 	PolicyHash                string                               `json:"policy_hash"`
 	Version                   int64                                `json:"version"`
 	Action                    string                               `json:"action"`
@@ -336,6 +337,41 @@ func PricingCutoverCandidateID(candidate PricingCutoverCandidate) (string, error
 func ValidatePricingCutoverApplyRequest(req *PricingCutoverApplyRequest) error {
 	_, _, err := validatePricingCutoverApplyRequest(req)
 	return err
+}
+
+// LookupPricingCutoverIdempotentResult validates the exact request identity and
+// returns the matching durable Apply result without rebuilding a dry-run plan.
+// A nil result with a nil error means this manifest has not been applied.
+func LookupPricingCutoverIdempotentResult(req *PricingCutoverApplyRequest, planHash string) (*PricingCutoverApplyResult, error) {
+	candidatesByID, _, err := validatePricingCutoverApplyRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	planHash = strings.TrimSpace(planHash)
+	if !isCanonicalPricingCutoverHash(planHash) {
+		return nil, cutoverValidationError("canonical approved plan hash is required")
+	}
+	_, selectionHash := pricingCutoverSelectionIdentity(req, candidatesByID)
+	return pricingCutoverIdempotentResult(req.ManifestHash, selectionHash, planHash)
+}
+
+func pricingCutoverSelectionIdentity(req *PricingCutoverApplyRequest, candidatesByID map[string]PricingCutoverCandidate) ([]string, string) {
+	ids := make([]string, 0, len(candidatesByID))
+	for id := range candidatesByID {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	bindings := make(map[string]string, len(req.AliasConflictResolutions)+len(req.SourceConflictResolutions))
+	for _, resolution := range req.AliasConflictResolutions {
+		bindings["alias:"+resolution.CandidateID] = resolution.WinnerModelName + "|" + strings.TrimSpace(resolution.Reason)
+	}
+	resolvedSources := append([]PricingCutoverSourceConflictResolution(nil), req.SourceConflictResolutions...)
+	sort.Slice(resolvedSources, func(i, j int) bool { return resolvedSources[i].CanonicalTarget < resolvedSources[j].CanonicalTarget })
+	for _, resolution := range resolvedSources {
+		bindings["source:"+resolution.CanonicalTarget] = resolution.WinnerCandidateID + "|" + strings.TrimSpace(resolution.Reason)
+	}
+	return ids, model.SelectionHashFromIDs(ids, bindings)
 }
 
 // DryRunPricingCutover validates a cutover request against a freshly regenerated
@@ -841,25 +877,41 @@ func comparePricingCutoverCurrentState(req *PricingCutoverApplyRequest, current 
 	return nil
 }
 
-func buildPricingCutoverDryRunPlan(req *PricingCutoverApplyRequest, candidatesByID map[string]PricingCutoverCandidate, selectionsByID map[string]PricingCutoverCandidateSelection, evidence PricingCutoverLogEvidence) (*PricingCutoverDryRunPlan, error) {
-	ids := make([]string, 0, len(candidatesByID))
-	for id := range candidatesByID {
-		ids = append(ids, id)
+func loadBillingModifierPolicyCutoverTarget(policyKey string) (model.BillingModifierPolicyDocument, error) {
+	if strings.TrimSpace(policyKey) != model.BillingModifierPolicyKeyDefault {
+		return model.BillingModifierPolicyDocument{}, cutoverValidationError("unsupported billing modifier policy key")
 	}
-	sort.Strings(ids)
+	var row model.BillingModifierPolicy
+	err := model.DB.Where("policy_key = ?", policyKey).First(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return model.BuildBillingModifierMigrationTemplate(), nil
+	}
+	if err != nil {
+		return model.BillingModifierPolicyDocument{}, err
+	}
+	var current model.BillingModifierPolicyDocument
+	if err := common.UnmarshalJsonStr(row.PolicyJSON, &current); err != nil {
+		return model.BillingModifierPolicyDocument{}, fmt.Errorf("decode billing modifier policy cutover target: %w", err)
+	}
+	upgraded, _, err := model.UpgradeBillingModifierPolicyTaskRatios(current)
+	if err != nil {
+		return model.BillingModifierPolicyDocument{}, err
+	}
+	return upgraded, nil
+}
+
+func buildPricingCutoverDryRunPlan(req *PricingCutoverApplyRequest, candidatesByID map[string]PricingCutoverCandidate, selectionsByID map[string]PricingCutoverCandidateSelection, evidence PricingCutoverLogEvidence) (*PricingCutoverDryRunPlan, error) {
+	ids, selectionHash := pricingCutoverSelectionIdentity(req, candidatesByID)
 
 	aliasByID := make(map[string]PricingCutoverAliasConflictResolution, len(req.AliasConflictResolutions))
-	selectionBindings := make(map[string]string, len(req.AliasConflictResolutions)+len(req.SourceConflictResolutions))
 	for _, resolution := range req.AliasConflictResolutions {
 		aliasByID[resolution.CandidateID] = resolution
-		selectionBindings["alias:"+resolution.CandidateID] = resolution.WinnerModelName + "|" + strings.TrimSpace(resolution.Reason)
 	}
 	sourceByCanonical := make(map[string]PricingCutoverSourceConflictResolution, len(req.SourceConflictResolutions))
 	resolvedSources := append([]PricingCutoverSourceConflictResolution(nil), req.SourceConflictResolutions...)
 	sort.Slice(resolvedSources, func(i, j int) bool { return resolvedSources[i].CanonicalTarget < resolvedSources[j].CanonicalTarget })
 	for _, resolution := range resolvedSources {
 		sourceByCanonical[resolution.CanonicalTarget] = resolution
-		selectionBindings["source:"+resolution.CanonicalTarget] = resolution.WinnerCandidateID + "|" + strings.TrimSpace(resolution.Reason)
 	}
 
 	actions := make([]PricingCutoverPlannedAction, 0, len(req.Manifest.Authorities))
@@ -887,12 +939,26 @@ func buildPricingCutoverDryRunPlan(req *PricingCutoverApplyRequest, candidatesBy
 				ExpectedCurrentPolicyHash: currentHash,
 			}
 			if selection.Action == CutoverActionSeedPolicy {
-				doc := model.BuildBillingModifierMigrationTemplate()
-				hash, err := model.BillingModifierPolicyHash(doc)
+				doc, err := loadBillingModifierPolicyCutoverTarget(candidate.ModelName)
+				if err != nil {
+					return nil, err
+				}
+				payload, hash, err := model.MarshalBillingModifierPolicyDocument(doc)
 				if err != nil || hash != candidate.PolicyHash {
 					return nil, cutoverValidationError("seed policy document hash mismatch")
 				}
 				policy.SeedDocument = &doc
+				policy.PolicyJSON = payload
+			} else {
+				var row model.BillingModifierPolicy
+				if err := model.DB.Where("policy_key = ?", candidate.ModelName).First(&row).Error; err != nil {
+					return nil, err
+				}
+				rawHash := sha256.Sum256([]byte(row.PolicyJSON))
+				if strings.TrimSpace(row.PolicyHash) != candidate.PolicyHash || fmt.Sprintf("%x", rawHash) != candidate.PolicyHash {
+					return nil, cutoverValidationError("stored policy JSON/hash mismatch")
+				}
+				policy.PolicyJSON = row.PolicyJSON
 			}
 			policies = append(policies, policy)
 		}
@@ -948,13 +1014,52 @@ func buildPricingCutoverDryRunPlan(req *PricingCutoverApplyRequest, candidatesBy
 		})
 	}
 	sort.Slice(actions, func(i, j int) bool { return actions[i].CanonicalTarget < actions[j].CanonicalTarget })
+	actionsByCanonical := make(map[string]PricingCutoverPlannedAction, len(actions))
+	for _, action := range actions {
+		actionsByCanonical[action.CanonicalTarget] = action
+	}
+	var capturePolicy *PricingCutoverPlannedPolicy
+	for i := range policies {
+		if policies[i].PolicyKey == model.BillingModifierPolicyKeyDefault {
+			capturePolicy = &policies[i]
+			break
+		}
+	}
+	if len(taskCaptures) > 0 && capturePolicy == nil {
+		return nil, cutoverValidationError("unfinished task capture policy is missing")
+	}
+	for i := range taskCaptures {
+		action, ok := actionsByCanonical[taskCaptures[i].CanonicalModelID]
+		if !ok || action.CompleteConfig == nil {
+			return nil, cutoverValidationError("unfinished task canonical action is missing")
+		}
+		configJSON, err := common.Marshal(action.CompleteConfig)
+		if err != nil {
+			return nil, err
+		}
+		configHash := sha256.Sum256(configJSON)
+		if fmt.Sprintf("%x", configHash) != action.ConfigHash {
+			return nil, cutoverValidationError("unfinished task canonical config JSON/hash mismatch")
+		}
+		authority := string(pricingruntime.AuthorityLocal)
+		if action.Action == CutoverActionKeepOfficial {
+			authority = string(pricingruntime.AuthorityOfficial)
+		}
+		taskCaptures[i].Authority = authority
+		taskCaptures[i].ConfigJSON = string(configJSON)
+		taskCaptures[i].ConfigHash = action.ConfigHash
+		taskCaptures[i].PolicyKey = capturePolicy.PolicyKey
+		taskCaptures[i].PolicyJSON = capturePolicy.PolicyJSON
+		taskCaptures[i].PolicyHash = capturePolicy.PolicyHash
+		taskCaptures[i].OfficialSnapshotID = req.Manifest.OfficialSnapshotID
+		taskCaptures[i].ManifestHash = req.ManifestHash
+	}
 
 	evidencePayload, err := marshalStableJSON(evidence)
 	if err != nil {
 		return nil, err
 	}
 	evidenceSum := sha256.Sum256(evidencePayload)
-	selectionHash := model.SelectionHashFromIDs(ids, selectionBindings)
 	plan := &PricingCutoverDryRunPlan{
 		SchemaVersion: PricingCutoverDryRunPlanSchemaV2,
 		ManifestHash:  req.ManifestHash, SelectionHash: selectionHash,
@@ -1055,12 +1160,28 @@ func buildPricingCutoverTaskCapture(candidate PricingCutoverCandidate) (model.Pr
 	if err != nil {
 		return model.PricingCutoverTaskCapture{}, err
 	}
+	requested := strings.TrimSpace(candidate.ModelName)
+	origin := requested
+	if bc := task.PrivateData.BillingContext; bc != nil {
+		if value := strings.TrimSpace(bc.RequestedModelID); value != "" {
+			requested = value
+		}
+		if value := strings.TrimSpace(bc.OriginModelName); value != "" {
+			origin = value
+		}
+	}
 	return model.PricingCutoverTaskCapture{
 		TaskRowID: task.ID, TaskID: task.TaskID, ModelName: candidate.ModelName,
+		RequestedModelID: requested, OriginModelName: origin,
 		CanonicalModelID: candidate.CanonicalTarget, ConfigHash: candidate.ConfigHash,
 		PolicyHash: candidate.PolicyHash, PricingRevision: candidate.TargetPricingRevision,
 		ExpectedTaskHash: taskHash,
 	}, nil
+}
+
+type pricingCutoverConfigHashState struct {
+	Config     model.ModelPricingConfig `json:"config"`
+	ConfigHash string                   `json:"config_hash"`
 }
 
 func hashCurrentCanonicalConfigStateTx(tx *gorm.DB, canonical string, provenance []PricingCutoverAuthorityProvenance) (string, error) {
@@ -1128,10 +1249,7 @@ func hashCurrentCanonicalConfigStateTx(tx *gorm.DB, canonical string, provenance
 			if !ok {
 				return "", fmt.Errorf("current task price source missing for %s", item.ModelName)
 			}
-			current = struct {
-				Config     model.ModelPricingConfig `json:"config"`
-				ConfigHash string                   `json:"config_hash"`
-			}{cfg, hash}
+			current = pricingCutoverConfigHashState{Config: cfg, ConfigHash: hash}
 		case CutoverSourceLegacyOption, CutoverSourceFallbackOnly:
 			cfg, ok := lookupLegacyComplete(item.ModelName)
 			if !ok {
@@ -1141,10 +1259,13 @@ func hashCurrentCanonicalConfigStateTx(tx *gorm.DB, canonical string, provenance
 			if err != nil {
 				return "", err
 			}
-			current = struct {
-				Config     model.ModelPricingConfig `json:"config"`
-				ConfigHash string                   `json:"config_hash"`
-			}{cfg, hash}
+			current = pricingCutoverConfigHashState{Config: cfg, ConfigHash: hash}
+		case CutoverSourceImplicit37_5:
+			cfg, hash, err := deriveImplicit37_5CompleteTarget(item.ModelName)
+			if err != nil {
+				return "", err
+			}
+			current = pricingCutoverConfigHashState{Config: cfg, ConfigHash: hash}
 		default:
 			return "", fmt.Errorf("unsupported canonical provenance source %s", item.Source)
 		}
@@ -1495,7 +1616,7 @@ func ApplyPricingCutover(ctx context.Context, req *PricingCutoverApplyRequest, a
 			ManifestHash: approved.ManifestHash, SchemaVersion: approved.SchemaVersion,
 			BackupReference: approved.BackupReference, SelectionHash: approved.SelectionHash,
 			Status: model.AppliedPricingManifestStatusPrepared, Actor: approved.Actor, Reason: approved.Reason,
-			EvidenceJSON: string(evidenceJSON), CountsJSON: string(countsJSON), RollbackSnapshotJSON: rollbackJSON,
+			EvidenceJSON: string(evidenceJSON), CountsJSON: string(countsJSON), RollbackSnapshotJSON: model.PricingCutoverRollbackSnapshotJSON(rollbackJSON),
 			SourceDBFingerprint: approved.PrimaryDBFingerprint, LogDBFingerprint: approved.LogDBFingerprint,
 			ExpectedPricingRevision: approved.PricingRevision, OfficialSnapshotID: approved.ActiveSnapshotID,
 		}
@@ -1527,11 +1648,30 @@ func ApplyPricingCutover(ctx context.Context, req *PricingCutoverApplyRequest, a
 				if err != nil {
 					return err
 				}
-				if written.PolicyHash != policy.PolicyHash {
-					return fmt.Errorf("%w: seeded policy hash changed", model.ErrPricingCutoverManifestDrift)
+				if written.PolicyHash != policy.PolicyHash || written.PolicyJSON != policy.PolicyJSON {
+					return fmt.Errorf("%w: seeded policy content changed", model.ErrPricingCutoverManifestDrift)
 				}
 			}
 		}
+		generationInputsHash, err := model.BuildPricingCutoverGenerationInputsHashTx(tx, targetRevision, approved.ActiveSnapshotID)
+		if err != nil {
+			return err
+		}
+		for i := range taskCaptures {
+			taskCaptures[i].PricingRevision = targetRevision
+			taskCaptures[i].OfficialSnapshotID = approved.ActiveSnapshotID
+			taskCaptures[i].GenerationInputsHash = generationInputsHash
+			taskCaptures[i].ManifestHash = approved.ManifestHash
+		}
+		snapshot.TaskCaptures = taskCaptures
+		rollbackJSON, err = model.MarshalRollbackSnapshot(snapshot)
+		if err != nil {
+			return err
+		}
+		if err := tx.Model(applied).Update("rollback_snapshot_json", model.PricingCutoverRollbackSnapshotJSON(rollbackJSON)).Error; err != nil {
+			return err
+		}
+		applied.RollbackSnapshotJSON = model.PricingCutoverRollbackSnapshotJSON(rollbackJSON)
 		for _, capture := range taskCaptures {
 			if err := model.ApplyTaskSettlementCaptureTx(tx, capture); err != nil {
 				return err
@@ -1735,7 +1875,7 @@ func RollbackPricingCutover(ctx context.Context, req PricingCutoverRollbackReque
 			strings.TrimSpace(state.ActiveOfficialSnapshotID) != strings.TrimSpace(current.OfficialSnapshotID) {
 			return fmt.Errorf("%w: current runtime revision or pointer changed", model.ErrPricingCutoverRollback)
 		}
-		snapshot, err := model.UnmarshalRollbackSnapshot(current.RollbackSnapshotJSON)
+		snapshot, err := model.UnmarshalRollbackSnapshot(string(current.RollbackSnapshotJSON))
 		if err != nil {
 			return err
 		}
@@ -2241,26 +2381,6 @@ func capturePricingCutoverTasksTx(tx *gorm.DB, planned []model.PricingCutoverTas
 		canonical, err := model.ResolveCanonicalModelIDTx(tx, modelName)
 		if err != nil || canonical != capture.CanonicalModelID {
 			return nil, fmt.Errorf("%w: task %d canonical identity changed", model.ErrPricingCutoverManifestDrift, task.ID)
-		}
-		if bc := task.PrivateData.BillingContext; bc != nil {
-			var cfg *model.ModelPricingConfig
-			if bc.PerCallBilling || bc.ModelPrice > 0 {
-				candidate := model.ModelPricingConfig{Mode: model.ModelPricingModePerRequest, Price: &bc.ModelPrice}
-				cfg = &candidate
-			} else if bc.ModelRatio > 0 {
-				candidate := model.ModelPricingConfig{Mode: model.ModelPricingModePerToken, Ratio: &bc.ModelRatio}
-				cfg = &candidate
-			}
-			if cfg != nil {
-				complete, normalizeErr := model.NormalizeCompleteModelPricingConfig(*cfg)
-				if normalizeErr != nil {
-					return nil, normalizeErr
-				}
-				hash, hashErr := model.ModelPricingConfigHash(complete)
-				if hashErr != nil || hash != capture.ConfigHash {
-					return nil, fmt.Errorf("%w: task %d pricing capture changed", model.ErrPricingCutoverManifestDrift, task.ID)
-				}
-			}
 		}
 		privateJSON, err := common.Marshal(task.PrivateData)
 		if err != nil {

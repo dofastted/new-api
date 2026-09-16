@@ -12,10 +12,12 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/pricingruntime"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -54,6 +56,10 @@ const (
 	// unfinishedTaskPageSize streams unfinished tasks without silent truncation.
 	unfinishedTaskPageSize = 500
 )
+
+// pricingCutoverAfterCanonicalizerCaptureTestHook mutates live state only in
+// focused tests, after the manifest resolver has frozen its snapshot inputs.
+var pricingCutoverAfterCanonicalizerCaptureTestHook func()
 
 // PricingCutoverCandidate is one inventory row for the cutover manifest.
 type PricingCutoverCandidate struct {
@@ -166,6 +172,77 @@ type PricingCutoverInventoryOptions struct {
 	FailLogDB bool
 }
 
+type pricingCutoverCanonicalizer struct {
+	declarations map[string]string
+	patterns     []pricingruntime.AliasBinding
+}
+
+func loadPricingCutoverCanonicalizer(snapshotID string) (*pricingCutoverCanonicalizer, error) {
+	resolver := &pricingCutoverCanonicalizer{declarations: map[string]string{}, patterns: []pricingruntime.AliasBinding{}}
+	snapshotID = strings.TrimSpace(snapshotID)
+	if snapshotID == "" {
+		return resolver, nil
+	}
+	var aliases []model.CatalogModelAlias
+	if err := model.DB.Where("snapshot_id = ?", snapshotID).Find(&aliases).Error; err != nil {
+		return nil, err
+	}
+	for _, alias := range aliases {
+		if id := strings.TrimSpace(alias.SnapshotID); id != "" && id != snapshotID {
+			return nil, fmt.Errorf("catalog alias %q belongs to snapshot %q, expected %q", alias.NormalizedExpression, id, snapshotID)
+		}
+		expression := strings.ToLower(strings.TrimSpace(alias.NormalizedExpression))
+		canonical := strings.TrimSpace(alias.CanonicalModelID)
+		if expression == "" || canonical == "" {
+			return nil, fmt.Errorf("catalog alias has empty expression or canonical id")
+		}
+		if existing, ok := resolver.declarations[expression]; ok && existing != canonical {
+			return nil, fmt.Errorf("catalog alias declaration %q resolves to both %q and %q", expression, existing, canonical)
+		}
+		resolver.declarations[expression] = canonical
+		switch strings.TrimSpace(alias.MatchKind) {
+		case model.CatalogAliasMatchExact:
+		case model.CatalogAliasMatchPattern:
+			if !strings.ContainsAny(expression, "*?") {
+				return nil, fmt.Errorf("pattern alias %q has no wildcard", expression)
+			}
+			resolver.patterns = append(resolver.patterns, pricingruntime.AliasBinding{
+				Expression: expression, MatchKind: pricingruntime.MatchPattern,
+				CanonicalModelID: canonical, Provider: strings.TrimSpace(alias.Provider),
+				Source: strings.TrimSpace(alias.Source), Evidence: strings.TrimSpace(alias.Evidence),
+				Lifecycle: strings.TrimSpace(alias.Lifecycle), Precedence: alias.Precedence,
+			})
+		default:
+			return nil, fmt.Errorf("catalog alias %q has unsupported match kind %q", expression, alias.MatchKind)
+		}
+	}
+	pricingruntime.SortPatternAliases(resolver.patterns)
+	if err := pricingruntime.ValidatePatternAliasOverlaps(resolver.patterns); err != nil {
+		return nil, err
+	}
+	return resolver, nil
+}
+
+func (resolver *pricingCutoverCanonicalizer) Resolve(name string) string {
+	requested := strings.TrimSpace(name)
+	if resolver == nil || requested == "" {
+		return requested
+	}
+	normalized := strings.ToLower(requested)
+	if canonical, ok := resolver.declarations[normalized]; ok {
+		return canonical
+	}
+	if strings.ContainsAny(normalized, "*?") {
+		return requested
+	}
+	for _, alias := range resolver.patterns {
+		if pricingruntime.MatchPatternAlias(alias.Expression, normalized) {
+			return alias.CanonicalModelID
+		}
+	}
+	return requested
+}
+
 // GeneratePricingCutoverManifest inventories migration inputs and returns a
 // deterministic manifest. It performs zero writes and never seeds foundation/policy.
 func GeneratePricingCutoverManifest(opts PricingCutoverInventoryOptions) (*PricingCutoverManifest, error) {
@@ -179,6 +256,13 @@ func GeneratePricingCutoverManifest(opts PricingCutoverInventoryOptions) (*Prici
 	}
 	revision := state.Revision
 	snapshotID := strings.TrimSpace(state.ActiveOfficialSnapshotID)
+	canonicalizer, err := loadPricingCutoverCanonicalizer(snapshotID)
+	if err != nil {
+		return nil, err
+	}
+	if pricingCutoverAfterCanonicalizerCaptureTestHook != nil {
+		pricingCutoverAfterCanonicalizerCaptureTestHook()
+	}
 
 	overrides, err := model.GetAllModelPricingOverrides()
 	if err != nil {
@@ -214,10 +298,13 @@ func GeneratePricingCutoverManifest(opts PricingCutoverInventoryOptions) (*Prici
 	routable := append([]string(nil), abilityNames...)
 	sort.Strings(routable)
 
-	policyHash, policyVersion, policyMissing, err := loadLiveModifierPolicyAuthority()
+	policyAuthority, err := loadLiveModifierPolicyAuthority()
 	if err != nil {
 		return nil, err
 	}
+	policyHash := policyAuthority.TargetHash
+	policyVersion := policyAuthority.Version
+	policyMissing := policyAuthority.Missing
 
 	usageByModel, usageUnknown, err := inventoryLogUsageByModel(opts)
 	if err != nil {
@@ -247,10 +334,7 @@ func GeneratePricingCutoverManifest(opts PricingCutoverInventoryOptions) (*Prici
 
 	// 1) Current local overrides (including historical alias-specific keys).
 	for _, item := range overrides {
-		canonical, cerr := model.ResolveCanonicalModelID(item.ModelName)
-		if cerr != nil {
-			return nil, cerr
-		}
+		canonical := canonicalizer.Resolve(item.ModelName)
 		cfg, valid, perr := model.ParseModelPricingConfig(item.PricingConfig)
 		c := PricingCutoverCandidate{
 			Source:                CutoverSourceLocalOverride,
@@ -330,10 +414,7 @@ func GeneratePricingCutoverManifest(opts PricingCutoverInventoryOptions) (*Prici
 		if raw == "" || raw == "{}" {
 			continue
 		}
-		canonical, cerr := model.ResolveCanonicalModelID(m.ModelName)
-		if cerr != nil {
-			return nil, cerr
-		}
+		canonical := canonicalizer.Resolve(m.ModelName)
 		cfg, valid, perr := model.ParseModelPricingConfig(raw)
 		c := PricingCutoverCandidate{
 			Source:                CutoverSourceModelsPricingConfig,
@@ -374,10 +455,7 @@ func GeneratePricingCutoverManifest(opts PricingCutoverInventoryOptions) (*Prici
 
 	// 3) Explicit classification for every routable model name.
 	for _, name := range routable {
-		canonical, cerr := model.ResolveCanonicalModelID(name)
-		if cerr != nil {
-			return nil, cerr
-		}
+		canonical := canonicalizer.Resolve(name)
 		_, hasLocal := overrideByName[name]
 		if !hasLocal {
 			_, hasLocal = overrideByName[canonical]
@@ -471,15 +549,21 @@ func GeneratePricingCutoverManifest(opts PricingCutoverInventoryOptions) (*Prici
 		}
 
 		// Implicit 37.5 / unset path for token models with no configured price.
+		complete, configHash, ierr := deriveImplicit37_5CompleteTarget(name)
+		if ierr != nil {
+			return nil, ierr
+		}
 		c := PricingCutoverCandidate{
 			Source:                CutoverSourceImplicit37_5,
 			ModelName:             name,
 			CanonicalTarget:       canonical,
+			CompleteConfig:        &complete,
+			ConfigHash:            configHash,
 			ExpectedOldRevision:   revision,
 			ExpectedOldCount:      0,
 			TargetPricingRevision: revision,
 			Routable:              true,
-			HasExactPrice:         false,
+			HasExactPrice:         true,
 			ProposedAction:        CutoverActionMaterializeLocal,
 			Reason:                "no_exact_official_local_or_fallback;_would_hit_implicit_or_unpriced",
 			PolicyHash:            policyHash,
@@ -495,10 +579,7 @@ func GeneratePricingCutoverManifest(opts PricingCutoverInventoryOptions) (*Prici
 		if _, ok := classifiedRoutable[name]; ok {
 			continue
 		}
-		canonical, cerr := model.ResolveCanonicalModelID(name)
-		if cerr != nil {
-			return nil, cerr
-		}
+		canonical := canonicalizer.Resolve(name)
 		c := PricingCutoverCandidate{
 			Source:                CutoverSourceUnclassified,
 			ModelName:             name,
@@ -518,7 +599,7 @@ func GeneratePricingCutoverManifest(opts PricingCutoverInventoryOptions) (*Prici
 	}
 
 	// 4) Explicit legacy option inventory (all keys, including non-routable / dual-source).
-	legacyCandidates, err := inventoryLegacyOptionCandidates(revision, policyHash, abilitySet, usageUnknown, usageByModel)
+	legacyCandidates, err := inventoryLegacyOptionCandidates(canonicalizer, revision, policyHash, abilitySet, usageUnknown, usageByModel)
 	if err != nil {
 		return nil, err
 	}
@@ -530,10 +611,7 @@ func GeneratePricingCutoverManifest(opts PricingCutoverInventoryOptions) (*Prici
 		if name == "" {
 			continue
 		}
-		canonical, cerr := model.ResolveCanonicalModelID(name)
-		if cerr != nil {
-			return nil, cerr
-		}
+		canonical := canonicalizer.Resolve(name)
 		c := PricingCutoverCandidate{
 			Source:                CutoverSourceTaskPricePatch,
 			ModelName:             name,
@@ -562,7 +640,7 @@ func GeneratePricingCutoverManifest(opts PricingCutoverInventoryOptions) (*Prici
 
 	// Approved server-side channel import candidates are inventory only until
 	// the E3 request explicitly selects their source provenance.
-	channelImportCandidates, err := inventoryChannelImportCandidates(revision, policyHash, abilitySet, usageUnknown, usageByModel)
+	channelImportCandidates, err := inventoryChannelImportCandidates(canonicalizer, revision, policyHash, abilitySet, usageUnknown, usageByModel)
 	if err != nil {
 		return nil, err
 	}
@@ -570,10 +648,7 @@ func GeneratePricingCutoverManifest(opts PricingCutoverInventoryOptions) (*Prici
 
 	// 6) Live ModelPrice map (operator options + defaults), not compile-time defaults only.
 	for name, price := range ratio_setting.GetModelPriceCopy() {
-		canonical, cerr := model.ResolveCanonicalModelID(name)
-		if cerr != nil {
-			return nil, cerr
-		}
+		canonical := canonicalizer.Resolve(name)
 		complete, nerr := model.NormalizeCompleteModelPricingConfig(model.ModelPricingConfig{
 			Mode:  model.ModelPricingModePerRequest,
 			Price: float64Ptr(price),
@@ -626,12 +701,38 @@ func GeneratePricingCutoverManifest(opts PricingCutoverInventoryOptions) (*Prici
 			Blocker:               true,
 			Conflict:              true,
 		})
+	} else if policyAuthority.HashMismatch {
+		candidates = append(candidates, PricingCutoverCandidate{
+			Source:                CutoverSourceModifierPolicy,
+			ModelName:             model.BillingModifierPolicyKeyDefault,
+			CanonicalTarget:       model.BillingModifierPolicyKeyDefault,
+			PolicyHash:            policyAuthority.TargetHash,
+			ExpectedOldRevision:   revision,
+			ExpectedOldCount:      1,
+			TargetPricingRevision: revision,
+			ProposedAction:        CutoverActionBlock,
+			Reason:                "live_billing_modifier_policy_hash_mismatch",
+			Conflict:              true,
+			Blocker:               true,
+		})
+	} else if policyAuthority.NeedsUpgrade {
+		candidates = append(candidates, PricingCutoverCandidate{
+			Source:                CutoverSourceModifierPolicy,
+			ModelName:             model.BillingModifierPolicyKeyDefault,
+			CanonicalTarget:       model.BillingModifierPolicyKeyDefault,
+			PolicyHash:            policyAuthority.TargetHash,
+			ExpectedOldRevision:   revision,
+			ExpectedOldCount:      1,
+			TargetPricingRevision: revision,
+			ProposedAction:        CutoverActionSeedPolicy,
+			Reason:                "live_billing_modifier_policy_requires_task_ratio_upgrade",
+		})
 	} else {
 		candidates = append(candidates, PricingCutoverCandidate{
 			Source:                CutoverSourceModifierPolicy,
 			ModelName:             model.BillingModifierPolicyKeyDefault,
 			CanonicalTarget:       model.BillingModifierPolicyKeyDefault,
-			PolicyHash:            policyHash,
+			PolicyHash:            policyAuthority.CurrentHash,
 			ExpectedOldRevision:   revision,
 			ExpectedOldCount:      1,
 			TargetPricingRevision: revision,
@@ -648,7 +749,7 @@ func GeneratePricingCutoverManifest(opts PricingCutoverInventoryOptions) (*Prici
 	candidates = append(candidates, formulaCandidates...)
 
 	// 8) Unfinished task/video settlement rows — full stream, no silent Limit cap.
-	unfinished, err := inventoryUnfinishedTasks(revision, policyHash, usageUnknown, usageByModel)
+	unfinished, err := inventoryUnfinishedTasks(canonicalizer, revision, policyHash, usageUnknown, usageByModel)
 	if err != nil {
 		return nil, err
 	}
@@ -745,7 +846,7 @@ func GeneratePricingCutoverManifest(opts PricingCutoverInventoryOptions) (*Prici
 		LogDBFingerprint:      logFP,
 		PricingRevision:       revision,
 		OfficialSnapshotID:    snapshotID,
-		ModifierPolicyHash:    policyHash,
+		ModifierPolicyHash:    policyAuthority.CurrentHash,
 		ModifierPolicyVersion: policyVersion,
 		Counts:                counts,
 		UsageUnknown:          usageUnknown,
@@ -790,33 +891,66 @@ func WritePricingCutoverManifestArtifacts(manifest *PricingCutoverManifest, outp
 	return jsonPath, csvPath, nil
 }
 
-func loadLiveModifierPolicyAuthority() (hash string, version int64, missing bool, err error) {
+type liveModifierPolicyAuthority struct {
+	CurrentHash  string
+	TargetHash   string
+	Version      int64
+	Missing      bool
+	NeedsUpgrade bool
+	HashMismatch bool
+}
+
+func loadLiveModifierPolicyAuthority() (liveModifierPolicyAuthority, error) {
 	if model.DB == nil {
-		return "", 0, true, fmt.Errorf("database is not initialized")
+		return liveModifierPolicyAuthority{}, fmt.Errorf("database is not initialized")
+	}
+	template := model.BuildBillingModifierMigrationTemplate()
+	_, templateHash, err := model.MarshalBillingModifierPolicyDocument(template)
+	if err != nil {
+		return liveModifierPolicyAuthority{}, err
 	}
 	if !model.DB.Migrator().HasTable(&model.BillingModifierPolicy{}) {
-		return "", 0, true, nil
+		return liveModifierPolicyAuthority{CurrentHash: templateHash, TargetHash: templateHash, Missing: true}, nil
 	}
+
 	var policy model.BillingModifierPolicy
 	err = model.DB.Where("policy_key = ?", model.BillingModifierPolicyKeyDefault).First(&policy).Error
 	if err == gorm.ErrRecordNotFound {
-		// Proposed template hash for inventory only; never write.
-		h, herr := model.BillingModifierPolicyHash(model.BuildBillingModifierMigrationTemplate())
-		if herr != nil {
-			return "", 0, true, herr
-		}
-		return h, 0, true, nil
+		return liveModifierPolicyAuthority{CurrentHash: templateHash, TargetHash: templateHash, Missing: true}, nil
 	}
 	if err != nil {
-		return "", 0, false, err
+		return liveModifierPolicyAuthority{}, err
 	}
-	hash = strings.TrimSpace(policy.PolicyHash)
-	if hash == "" && strings.TrimSpace(policy.PolicyJSON) != "" {
-		// Fall back to hashing stored JSON body when hash column empty.
-		sum := sha256.Sum256([]byte(policy.PolicyJSON))
-		hash = fmt.Sprintf("%x", sum)
+
+	var current model.BillingModifierPolicyDocument
+	if err := common.UnmarshalJsonStr(policy.PolicyJSON, &current); err != nil {
+		return liveModifierPolicyAuthority{}, fmt.Errorf("decode live billing modifier policy: %w", err)
 	}
-	return hash, policy.Version, false, nil
+	_, currentHash, err := model.MarshalBillingModifierPolicyDocument(current)
+	if err != nil {
+		return liveModifierPolicyAuthority{}, err
+	}
+	storedHash := strings.TrimSpace(policy.PolicyHash)
+	hashMismatch := storedHash != "" && storedHash != currentHash
+	if storedHash == "" {
+		storedHash = currentHash
+	}
+
+	upgraded, changed, err := model.UpgradeBillingModifierPolicyTaskRatios(current)
+	if err != nil {
+		return liveModifierPolicyAuthority{}, err
+	}
+	_, targetHash, err := model.MarshalBillingModifierPolicyDocument(upgraded)
+	if err != nil {
+		return liveModifierPolicyAuthority{}, err
+	}
+	return liveModifierPolicyAuthority{
+		CurrentHash:  storedHash,
+		TargetHash:   targetHash,
+		Version:      policy.Version,
+		NeedsUpgrade: changed,
+		HashMismatch: hashMismatch,
+	}, nil
 }
 
 func derivePerCallCompleteTarget(name string) (model.ModelPricingConfig, string, bool) {
@@ -862,6 +996,7 @@ func lookupLegacyComplete(name string) (model.ModelPricingConfig, bool) {
 }
 
 func inventoryChannelImportCandidates(
+	canonicalizer *pricingCutoverCanonicalizer,
 	revision int64,
 	policyHash string,
 	abilitySet map[string]struct{},
@@ -890,7 +1025,7 @@ func inventoryChannelImportCandidates(
 		}
 		for _, entry := range entries {
 			name := strings.TrimSpace(entry.ModelName)
-			canonical, resolveErr := model.ResolveCanonicalModelID(name)
+			canonical := canonicalizer.Resolve(name)
 			complete, normalizeErr := model.NormalizeCompleteModelPricingConfig(entry.PricingConfig)
 			c := PricingCutoverCandidate{
 				Source: CutoverSourceChannelImport, SourceRecordID: row.CandidateID,
@@ -901,7 +1036,7 @@ func inventoryChannelImportCandidates(
 				Reason:         fmt.Sprintf("channel_import_candidate=%s channel_id=%d candidate_hash=%s", row.CandidateID, row.ChannelID, row.CandidateHash),
 				PolicyHash:     policyHash,
 			}
-			if name == "" || resolveErr != nil || normalizeErr != nil {
+			if name == "" || normalizeErr != nil {
 				c.Blocker, c.Conflict, c.ProposedAction = true, true, CutoverActionBlock
 				c.Reason = "invalid_channel_import_complete_config"
 			} else {
@@ -985,19 +1120,25 @@ func buildPricingCutoverCanonicalAuthorities(candidates []PricingCutoverCandidat
 		authority := PricingCutoverCanonicalAuthority{CanonicalTarget: canonical, Provenance: provenance}
 		materializable := make([]PricingCutoverAuthorityProvenance, 0, len(provenance))
 		locals := make([]PricingCutoverAuthorityProvenance, 0)
+		officials := make([]PricingCutoverAuthorityProvenance, 0)
+		legacyProjections := make([]PricingCutoverAuthorityProvenance, 0)
 		for _, item := range provenance {
 			if isPricingCutoverOfficialSource(item.Source) {
+				officials = append(officials, item)
 				continue
 			}
 			materializable = append(materializable, item)
 			if item.Source == CutoverSourceLocalOverride || item.Source == CutoverSourceAliasConflict {
 				locals = append(locals, item)
 			}
+			if isPricingCutoverUnprovenLegacySource(item.Source) {
+				legacyProjections = append(legacyProjections, item)
+			}
 		}
 		pool := materializable
 		if len(locals) > 0 {
-			// Existing complete local authority always beats every projection or
-			// import source. Canonical local beats historical alias-local rows.
+			// Existing complete local authority always beats every projection
+			// or import source. Canonical local beats historical alias-local rows.
 			pool = locals
 			for _, item := range locals {
 				if item.ModelName == canonical {
@@ -1005,6 +1146,11 @@ func buildPricingCutoverCanonicalAuthorities(candidates []PricingCutoverCandidat
 					break
 				}
 			}
+		} else if len(officials) > 0 && len(legacyProjections) > 0 {
+			// Legacy option/metadata rows have no proof of an intentional
+			// manual save. Official pricing therefore wins both conflicts and
+			// equal-value collapses; legacy rows remain provenance only.
+			pool = officials
 		}
 		if len(pool) == 0 {
 			pool = provenance // official-only family: keep official, never materialize.
@@ -1013,12 +1159,10 @@ func buildPricingCutoverCanonicalAuthorities(candidates []PricingCutoverCandidat
 		for _, item := range pool {
 			configSet[item.ConfigHash] = struct{}{}
 		}
-		if len(configSet) > 1 && len(locals) == 0 {
+		if len(configSet) > 1 && len(locals) == 0 && !(len(officials) > 0 && len(legacyProjections) > 0) {
 			authority.Conflict = true
 			authority.RequiresExplicitSourceWinner = true
 		} else if len(configSet) > 1 {
-			// Unequal alias-local rows remain governed by the existing explicit
-			// alias winner resolution.
 			authority.Conflict = true
 		} else {
 			winner := pool[0]
@@ -1050,7 +1194,17 @@ func isPricingCutoverAuthoritySource(source string) bool {
 	switch source {
 	case CutoverSourceLocalOverride, CutoverSourceAliasConflict, CutoverSourceTaskPricePatch,
 		CutoverSourceChannelImport, CutoverSourceModelsPricingConfig, CutoverSourceLegacyOption,
-		CutoverSourceTaskPerCall, CutoverSourceFallbackOnly, CutoverSourceOfficialFresh, CutoverSourceOfficialStale:
+		CutoverSourceTaskPerCall, CutoverSourceFallbackOnly, CutoverSourceImplicit37_5,
+		CutoverSourceOfficialFresh, CutoverSourceOfficialStale:
+		return true
+	default:
+		return false
+	}
+}
+
+func isPricingCutoverUnprovenLegacySource(source string) bool {
+	switch source {
+	case CutoverSourceModelsPricingConfig, CutoverSourceLegacyOption:
 		return true
 	default:
 		return false
@@ -1077,6 +1231,8 @@ func pricingCutoverAuthorityPriority(source string) int {
 		return 31
 	case CutoverSourceFallbackOnly:
 		return 40
+	case CutoverSourceImplicit37_5:
+		return 50
 	case CutoverSourceOfficialFresh, CutoverSourceOfficialStale:
 		return 90
 	default:
@@ -1085,6 +1241,7 @@ func pricingCutoverAuthorityPriority(source string) int {
 }
 
 func inventoryLegacyOptionCandidates(
+	canonicalizer *pricingCutoverCanonicalizer,
 	revision int64,
 	policyHash string,
 	abilitySet map[string]struct{},
@@ -1104,10 +1261,7 @@ func inventoryLegacyOptionCandidates(
 	out := make([]PricingCutoverCandidate, 0, len(names))
 	for _, name := range names {
 		cfg := configs[name]
-		canonical, cerr := model.ResolveCanonicalModelID(name)
-		if cerr != nil {
-			return nil, cerr
-		}
+		canonical := canonicalizer.Resolve(name)
 		complete, nerr := model.NormalizeCompleteModelPricingConfig(cfg)
 		c := PricingCutoverCandidate{
 			Source:                CutoverSourceLegacyOption,
@@ -1249,6 +1403,7 @@ func inventoryLogUsageByModel(opts PricingCutoverInventoryOptions) (map[string]i
 }
 
 func inventoryUnfinishedTasks(
+	canonicalizer *pricingCutoverCanonicalizer,
 	revision int64,
 	policyHash string,
 	usageUnknown bool,
@@ -1298,11 +1453,7 @@ func inventoryUnfinishedTasks(
 			if modelName == "" {
 				modelName = fmt.Sprintf("task:%d", task.ID)
 			}
-			canonical, cerr := model.ResolveCanonicalModelID(modelName)
-			if cerr != nil {
-				// Task may reference unknown free-form names; keep self-canonical.
-				canonical = modelName
-			}
+			canonical := canonicalizer.Resolve(modelName)
 			c := PricingCutoverCandidate{
 				Source:                CutoverSourceUnfinishedTask,
 				ModelName:             modelName,
@@ -1393,6 +1544,39 @@ func inventoryUnfinishedTasks(
 func abilitySetContains(set map[string]struct{}, name string) bool {
 	_, ok := set[name]
 	return ok
+}
+
+// deriveImplicit37_5CompleteTarget freezes the values used by ModelPriceHelper
+// when an unconfigured token model is accepted through the unset-ratio path.
+func deriveImplicit37_5CompleteTarget(name string) (model.ModelPricingConfig, string, error) {
+	modelRatio, _, _ := ratio_setting.GetModelRatio(name)
+	completionRatio := ratio_setting.GetCompletionRatio(name)
+	cacheRatio, _ := ratio_setting.GetCacheRatio(name)
+	createCacheRatio, _ := ratio_setting.GetCreateCacheRatio(name)
+	imageRatio, _ := ratio_setting.GetImageRatio(name)
+	audioRatio := ratio_setting.GetAudioRatio(name)
+	audioCompletionRatio := ratio_setting.GetAudioCompletionRatio(name)
+
+	complete, err := model.NormalizeCompleteModelPricingConfig(model.ModelPricingConfig{
+		Mode:                 model.ModelPricingModePerToken,
+		Ratio:                float64Ptr(modelRatio),
+		CompletionRatio:      float64Ptr(completionRatio),
+		CacheRatio:           float64Ptr(cacheRatio),
+		CreateCacheRatio:     float64Ptr(createCacheRatio),
+		CreateCache5mRatio:   float64Ptr(createCacheRatio),
+		CreateCache1hRatio:   float64Ptr(createCacheRatio * (6.0 / 3.75)),
+		ImageRatio:           float64Ptr(imageRatio),
+		AudioRatio:           float64Ptr(audioRatio),
+		AudioCompletionRatio: float64Ptr(audioCompletionRatio),
+	})
+	if err != nil {
+		return model.ModelPricingConfig{}, "", err
+	}
+	hash, err := model.ModelPricingConfigHash(complete)
+	if err != nil {
+		return model.ModelPricingConfig{}, "", err
+	}
+	return complete, hash, nil
 }
 
 func float64Ptr(v float64) *float64 { return &v }
@@ -1587,6 +1771,24 @@ func hashOfficialRows(db *gorm.DB) (string, error) {
 	return hashPricingCutoverContent(out)
 }
 
+func buildAbilityFingerprintQuery(db *gorm.DB) *gorm.DB {
+	return db.Table("abilities").
+		Clauses(clause.Select{Columns: []clause.Column{
+			{Table: "abilities", Name: "group", Alias: "group"},
+			{Table: "abilities", Name: "model"},
+			{Table: "abilities", Name: "channel_id"},
+			{Table: "abilities", Name: "enabled"},
+			{Table: "abilities", Name: "priority"},
+			{Table: "abilities", Name: "weight"},
+			{Table: "abilities", Name: "tag"},
+			{Table: "channels", Name: "status", Alias: "channel_status"},
+		}}).
+		Joins("LEFT JOIN channels ON channels.id = abilities.channel_id").
+		Order(clause.OrderByColumn{Column: clause.Column{Table: "abilities", Name: "model"}}).
+		Order(clause.OrderByColumn{Column: clause.Column{Table: "abilities", Name: "group"}}).
+		Order(clause.OrderByColumn{Column: clause.Column{Table: "abilities", Name: "channel_id"}})
+}
+
 func hashAbilityRows(db *gorm.DB) (string, error) {
 	type content struct {
 		Group         string  `json:"group"`
@@ -1600,8 +1802,7 @@ func hashAbilityRows(db *gorm.DB) (string, error) {
 		Routable      bool    `json:"routable"`
 	}
 	var rows []content
-	if err := db.Table("abilities").Select("abilities.`group` as `group`, abilities.model, abilities.channel_id, abilities.enabled, abilities.priority, abilities.weight, abilities.tag, channels.status as channel_status").
-		Joins("LEFT JOIN channels ON channels.id = abilities.channel_id").Order("abilities.model ASC, abilities.`group` ASC, abilities.channel_id ASC").Scan(&rows).Error; err != nil {
+	if err := buildAbilityFingerprintQuery(db).Scan(&rows).Error; err != nil {
 		return "", err
 	}
 	for i := range rows {

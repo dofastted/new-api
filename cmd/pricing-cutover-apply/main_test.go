@@ -97,6 +97,140 @@ func TestApplyStaticGatesRejectBeforeWriteOpener(t *testing.T) {
 	}
 }
 
+func TestApplyCompletedRepeatBypassesDryRun(t *testing.T) {
+	dir := t.TempDir()
+	req, requestPath, requestHash, manifestPath := writeValidApplyArtifacts(t, dir)
+	planHash := strings.Repeat("e", 64)
+	args := []string{
+		"apply", "--confirm-apply", "--plan-hash", planHash,
+		"--manifest", manifestPath, "--manifest-hash", req.ManifestHash,
+		"--request", requestPath, "--request-hash", requestHash,
+	}
+
+	events := make([]string, 0, 2)
+	dryRunCalls, applyCalls := 0, 0
+	durable := &service.PricingCutoverApplyResult{
+		Applied: &model.AppliedPricingManifest{
+			ID: 41, ManifestHash: req.ManifestHash, CommittedPricingRevision: 17,
+			Status: model.AppliedPricingManifestStatusSucceeded,
+		},
+		Published: true,
+	}
+	deps := defaultCommandDeps()
+	deps.initPrimaryWrite = func() error { return nil }
+	deps.initLogReadOnly = func() error { return nil }
+	deps.loadAuthority = func() error { return nil }
+	deps.requireApplySchema = func() error { events = append(events, "schema"); return nil }
+	deps.lookupApplied = func(got *service.PricingCutoverApplyRequest, gotPlanHash string) (*service.PricingCutoverApplyResult, error) {
+		events = append(events, "lookup")
+		assert.Equal(t, req.ManifestHash, got.ManifestHash)
+		assert.Equal(t, planHash, gotPlanHash)
+		return durable, nil
+	}
+	deps.dryRun = func(context.Context, *service.PricingCutoverApplyRequest, service.LogEvidenceProvider) (*service.PricingCutoverDryRunPlan, error) {
+		dryRunCalls++
+		return nil, errors.New("dry-run must not be called")
+	}
+	deps.apply = func(context.Context, *service.PricingCutoverApplyRequest, *service.PricingCutoverDryRunPlan, service.LogEvidenceProvider) (*service.PricingCutoverApplyResult, error) {
+		applyCalls++
+		return nil, errors.New("Apply must not be called")
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), args, &stdout, &stderr, deps)
+	require.Equal(t, exitOK, code, stderr.String())
+	assert.Equal(t, []string{"schema", "lookup"}, events)
+	assert.Zero(t, dryRunCalls)
+	assert.Zero(t, applyCalls)
+	assert.JSONEq(t, fmt.Sprintf(`{"record_id":41,"manifest_hash":%q,"revision":17,"status":%q,"published":true,"publish_pending":false,"rolled_back":false}`,
+		req.ManifestHash, model.AppliedPricingManifestStatusSucceeded), strings.TrimSpace(stdout.String()))
+}
+
+func TestApplyWithoutDurableRecordContinuesThroughDryRunAndApply(t *testing.T) {
+	dir := t.TempDir()
+	req, requestPath, requestHash, manifestPath := writeValidApplyArtifacts(t, dir)
+	planHash := strings.Repeat("e", 64)
+	args := []string{
+		"apply", "--confirm-apply", "--plan-hash", planHash,
+		"--manifest", manifestPath, "--manifest-hash", req.ManifestHash,
+		"--request", requestPath, "--request-hash", requestHash,
+	}
+
+	events := make([]string, 0, 4)
+	deps := defaultCommandDeps()
+	deps.initPrimaryWrite = func() error { return nil }
+	deps.initLogReadOnly = func() error { return nil }
+	deps.loadAuthority = func() error { return nil }
+	deps.requireApplySchema = func() error { events = append(events, "schema"); return nil }
+	deps.lookupApplied = func(*service.PricingCutoverApplyRequest, string) (*service.PricingCutoverApplyResult, error) {
+		events = append(events, "lookup")
+		return nil, nil
+	}
+	deps.dryRun = func(context.Context, *service.PricingCutoverApplyRequest, service.LogEvidenceProvider) (*service.PricingCutoverDryRunPlan, error) {
+		events = append(events, "dry-run")
+		return &service.PricingCutoverDryRunPlan{PlanHash: planHash}, nil
+	}
+	deps.apply = func(context.Context, *service.PricingCutoverApplyRequest, *service.PricingCutoverDryRunPlan, service.LogEvidenceProvider) (*service.PricingCutoverApplyResult, error) {
+		events = append(events, "apply")
+		return &service.PricingCutoverApplyResult{Applied: &model.AppliedPricingManifest{
+			ID: 42, ManifestHash: req.ManifestHash, CommittedPricingRevision: 18,
+			Status: model.AppliedPricingManifestStatusSucceeded,
+		}, Published: true}, nil
+	}
+
+	var stderr bytes.Buffer
+	code := run(context.Background(), args, &bytes.Buffer{}, &stderr, deps)
+	require.Equal(t, exitOK, code, stderr.String())
+	assert.Equal(t, []string{"schema", "lookup", "dry-run", "apply"}, events)
+}
+
+func TestApplyIdempotenceMismatchFailsClosedBeforeDryRun(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{name: "selection binding", err: fmt.Errorf("%w: same manifest has a different selection", model.ErrPricingCutoverSelection)},
+		{name: "plan", err: fmt.Errorf("%w: same manifest has a different approved plan", model.ErrPricingCutoverSelection)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			req, requestPath, requestHash, manifestPath := writeValidApplyArtifacts(t, dir)
+			planHash := strings.Repeat("e", 64)
+			args := []string{
+				"apply", "--confirm-apply", "--plan-hash", planHash,
+				"--manifest", manifestPath, "--manifest-hash", req.ManifestHash,
+				"--request", requestPath, "--request-hash", requestHash,
+			}
+
+			dryRunCalls, applyCalls := 0, 0
+			deps := defaultCommandDeps()
+			deps.initPrimaryWrite = func() error { return nil }
+			deps.initLogReadOnly = func() error { return nil }
+			deps.loadAuthority = func() error { return nil }
+			deps.requireApplySchema = func() error { return nil }
+			deps.lookupApplied = func(*service.PricingCutoverApplyRequest, string) (*service.PricingCutoverApplyResult, error) {
+				return nil, tc.err
+			}
+			deps.dryRun = func(context.Context, *service.PricingCutoverApplyRequest, service.LogEvidenceProvider) (*service.PricingCutoverDryRunPlan, error) {
+				dryRunCalls++
+				return nil, errors.New("dry-run must not be called")
+			}
+			deps.apply = func(context.Context, *service.PricingCutoverApplyRequest, *service.PricingCutoverDryRunPlan, service.LogEvidenceProvider) (*service.PricingCutoverApplyResult, error) {
+				applyCalls++
+				return nil, errors.New("Apply must not be called")
+			}
+
+			var stderr bytes.Buffer
+			code := run(context.Background(), args, &bytes.Buffer{}, &stderr, deps)
+			assert.Equal(t, exitDrift, code)
+			assert.Zero(t, dryRunCalls)
+			assert.Zero(t, applyCalls)
+			assert.JSONEq(t, `{"error":"drift"}`, strings.TrimSpace(stderr.String()))
+		})
+	}
+}
+
 func TestRollbackStaticGatesRejectBeforeWriteOpener(t *testing.T) {
 	dir := t.TempDir()
 	artifact := validRollbackArtifact()
@@ -248,6 +382,33 @@ func TestIsolatedApplyRollbackSmoke(t *testing.T) {
 
 	applied, err := model.GetAppliedPricingManifestByHash(manifest.ManifestHash)
 	require.NoError(t, err)
+
+	repeatDeps := deps
+	repeatDryRunCalls, repeatApplyCalls := 0, 0
+	repeatDeps.dryRun = func(context.Context, *service.PricingCutoverApplyRequest, service.LogEvidenceProvider) (*service.PricingCutoverDryRunPlan, error) {
+		repeatDryRunCalls++
+		return nil, errors.New("repeat must bypass dry-run")
+	}
+	repeatDeps.apply = func(context.Context, *service.PricingCutoverApplyRequest, *service.PricingCutoverDryRunPlan, service.LogEvidenceProvider) (*service.PricingCutoverApplyResult, error) {
+		repeatApplyCalls++
+		return nil, errors.New("repeat must bypass Apply")
+	}
+	var repeatOut, repeatErr bytes.Buffer
+	code = run(context.Background(), []string{
+		"apply", "--confirm-apply", "--plan-hash", plan.PlanHash,
+		"--manifest", manifestPath, "--manifest-hash", manifest.ManifestHash,
+		"--request", requestPath, "--request-hash", artifactHash(requestPayload),
+	}, &repeatOut, &repeatErr, repeatDeps)
+	require.Equal(t, exitOK, code, repeatErr.String())
+	assert.Zero(t, repeatDryRunCalls)
+	assert.Zero(t, repeatApplyCalls)
+	assert.Equal(t, applyOut.String(), repeatOut.String())
+	afterRepeat, err := model.GetAppliedPricingManifestByHash(manifest.ManifestHash)
+	require.NoError(t, err)
+	assert.Equal(t, applied, afterRepeat)
+	revisionAfterRepeat, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	assert.Equal(t, applied.CommittedPricingRevision, revisionAfterRepeat)
 	rollback := rollbackArtifact{SchemaVersion: 1, AppliedID: applied.ID, Request: service.PricingCutoverRollbackRequest{
 		ManifestHash: manifest.ManifestHash, SelectionHash: applied.SelectionHash,
 		BackupReference: req.BackupReference, ConfirmationPhrase: model.PricingCutoverConfirmationPhrase,

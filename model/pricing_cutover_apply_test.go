@@ -12,8 +12,17 @@ import (
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	gormmysql "gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
+
+type pricingCutoverNamedDialector struct {
+	gorm.Dialector
+	name string
+}
+
+func (d pricingCutoverNamedDialector) Name() string { return d.name }
 
 func openPricingCutoverTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
@@ -33,6 +42,62 @@ func openPricingCutoverTestDB(t *testing.T) *gorm.DB {
 		_ = sqlDB.Close()
 	})
 	return db
+}
+
+func TestPricingCutoverRollbackSnapshotJSONDatabaseType(t *testing.T) {
+	tests := []struct {
+		name      string
+		dialector gorm.Dialector
+		want      string
+	}{
+		{name: "postgres", dialector: postgres.Open(""), want: "text"},
+		{name: "mysql", dialector: gormmysql.Open(""), want: "longtext"},
+		{name: "sqlite", dialector: sqlite.Open(""), want: "text"},
+		{
+			name: "unknown dialect fallback",
+			dialector: pricingCutoverNamedDialector{
+				Dialector: sqlite.Open(""),
+				name:      "unknown",
+			},
+			want: "text",
+		},
+	}
+
+	payload := PricingCutoverRollbackSnapshotJSON("")
+	assert.Equal(t, "text", payload.GormDataType())
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			db := &gorm.DB{Config: &gorm.Config{Dialector: test.dialector}}
+			assert.Equal(t, test.want, payload.GormDBDataType(db, nil))
+		})
+	}
+}
+
+func TestAppliedPricingManifestRollbackSnapshotJSONRoundTrip(t *testing.T) {
+	snapshot := PricingCutoverRollbackSnapshot{
+		PricingRevision:    42,
+		OfficialSnapshotID: "snapshot-42",
+		DeletedAliasKeys:   []string{"legacy-alias"},
+		MaterializedModels: []string{"priced-model"},
+		PointerProvenance:  "runtime_state:42:snapshot-42",
+	}
+	raw, err := MarshalRollbackSnapshot(snapshot)
+	require.NoError(t, err)
+
+	manifest := AppliedPricingManifest{
+		RollbackSnapshotJSON: PricingCutoverRollbackSnapshotJSON(raw),
+	}
+	encoded, err := common.Marshal(manifest)
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), `"rollback_snapshot_json":"{\"pricing_revision\":42`)
+
+	var decodedManifest AppliedPricingManifest
+	require.NoError(t, common.Unmarshal(encoded, &decodedManifest))
+	assert.Equal(t, manifest.RollbackSnapshotJSON, decodedManifest.RollbackSnapshotJSON)
+
+	decodedSnapshot, err := UnmarshalRollbackSnapshot(string(decodedManifest.RollbackSnapshotJSON))
+	require.NoError(t, err)
+	assert.Equal(t, snapshot, decodedSnapshot)
 }
 
 func preparePricingCutoverApply(t *testing.T) *gorm.DB {
@@ -265,14 +330,21 @@ func TestTaskBillingContextCaptureAndSnapshotRoundtrip(t *testing.T) {
 	}
 	require.NoError(t, task.Insert())
 
+	config, err := NormalizeCompleteModelPricingConfig(ModelPricingConfig{Mode: ModelPricingModePerRequest, Price: floatPtr(1.2)})
+	require.NoError(t, err)
+	configPayload, err := common.Marshal(config)
+	require.NoError(t, err)
+	configHash, err := ModelPricingConfigHash(config)
+	require.NoError(t, err)
+	policyJSON, policyHash, err := MarshalBillingModifierPolicyDocument(BillingModifierPolicyDocument{SchemaVersion: BillingModifierPolicySchemaV1})
+	require.NoError(t, err)
 	capture := PricingCutoverTaskCapture{
-		TaskRowID:        task.ID,
-		TaskID:           task.TaskID,
-		ModelName:        "alias-model",
-		CanonicalModelID: "canonical-model",
-		ConfigHash:       "cfghash",
-		PolicyHash:       "polhash",
-		PricingRevision:  42,
+		TaskRowID: task.ID, TaskID: task.TaskID, ModelName: "alias-model",
+		RequestedModelID: "alias-model", OriginModelName: "alias-model",
+		CanonicalModelID: "canonical-model", Authority: "local",
+		ConfigJSON: string(configPayload), ConfigHash: configHash,
+		PolicyKey: BillingModifierPolicyKeyDefault, PolicyJSON: policyJSON, PolicyHash: policyHash,
+		PricingRevision: 42, GenerationInputsHash: "generation-inputs-42", ManifestHash: "manifest-42",
 	}
 	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
 		return ApplyTaskSettlementCaptureTx(tx, capture)
@@ -281,9 +353,16 @@ func TestTaskBillingContextCaptureAndSnapshotRoundtrip(t *testing.T) {
 	var reloaded Task
 	require.NoError(t, DB.First(&reloaded, task.ID).Error)
 	require.NotNil(t, reloaded.PrivateData.BillingContext)
+	assert.Equal(t, "alias-model", reloaded.PrivateData.BillingContext.RequestedModelID)
 	assert.Equal(t, "canonical-model", reloaded.PrivateData.BillingContext.CanonicalModelID)
-	assert.Equal(t, "cfghash", reloaded.PrivateData.BillingContext.CapturedConfigHash)
-	assert.Equal(t, "polhash", reloaded.PrivateData.BillingContext.CapturedPolicyHash)
+	assert.Equal(t, "local", reloaded.PrivateData.BillingContext.Authority)
+	assert.Equal(t, string(configPayload), reloaded.PrivateData.BillingContext.ConfigJSON)
+	assert.Equal(t, configHash, reloaded.PrivateData.BillingContext.ConfigHash)
+	assert.Equal(t, policyJSON, reloaded.PrivateData.BillingContext.PolicyJSON)
+	assert.Equal(t, policyHash, reloaded.PrivateData.BillingContext.PolicyHash)
+	assert.Equal(t, int64(42), reloaded.PrivateData.BillingContext.Revision)
+	assert.Equal(t, configHash, reloaded.PrivateData.BillingContext.CapturedConfigHash)
+	assert.Equal(t, policyHash, reloaded.PrivateData.BillingContext.CapturedPolicyHash)
 	assert.Equal(t, int64(42), reloaded.PrivateData.BillingContext.CapturedPricingRevision)
 	assert.Equal(t, "alias-model", reloaded.PrivateData.BillingContext.OriginModelName)
 

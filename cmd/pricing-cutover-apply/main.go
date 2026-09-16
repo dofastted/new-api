@@ -61,6 +61,7 @@ type commandDeps struct {
 	loadAuthority       func() error
 	requireApplySchema  func() error
 	getApplied          func(string) (*model.AppliedPricingManifest, error)
+	lookupApplied       func(*service.PricingCutoverApplyRequest, string) (*service.PricingCutoverApplyResult, error)
 	dryRun              func(context.Context, *service.PricingCutoverApplyRequest, service.LogEvidenceProvider) (*service.PricingCutoverDryRunPlan, error)
 	apply               func(context.Context, *service.PricingCutoverApplyRequest, *service.PricingCutoverDryRunPlan, service.LogEvidenceProvider) (*service.PricingCutoverApplyResult, error)
 	rollback            func(context.Context, service.PricingCutoverRollbackRequest, service.LogEvidenceProvider) (*service.PricingCutoverApplyResult, error)
@@ -75,6 +76,7 @@ func defaultCommandDeps() commandDeps {
 		loadAuthority:       model.LoadOptionAuthorityReadOnly,
 		requireApplySchema:  model.RequirePricingCutoverApplySchema,
 		getApplied:          model.GetAppliedPricingManifestByHash,
+		lookupApplied:       service.LookupPricingCutoverIdempotentResult,
 		dryRun:              service.DryRunPricingCutover,
 		apply:               service.ApplyPricingCutover,
 		rollback:            service.RollbackPricingCutover,
@@ -272,6 +274,13 @@ func runApply(ctx context.Context, args []string, stdout io.Writer, deps command
 	}
 	if err := deps.requireApplySchema(); err != nil {
 		return errors.New("apply schema preflight failed")
+	}
+	existing, err := deps.lookupApplied(req, strings.TrimSpace(*planHash))
+	if err != nil {
+		return err
+	}
+	if existing != nil {
+		return writeResult(stdout, existing)
 	}
 	provider := service.DBPricingCutoverLogEvidenceProvider{QuiescenceMode: req.LogEvidenceExpectation.QuiescenceMode}
 	plan, err := deps.dryRun(ctx, req, provider)

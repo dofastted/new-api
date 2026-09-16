@@ -12,11 +12,15 @@ import (
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
 
 func prepareCutoverManifestTest(t *testing.T) {
 	t.Helper()
+	previousCanonicalizerHook := pricingCutoverAfterCanonicalizerCaptureTestHook
+	pricingCutoverAfterCanonicalizerCaptureTestHook = nil
+	t.Cleanup(func() { pricingCutoverAfterCanonicalizerCaptureTestHook = previousCanonicalizerHook })
 	ratio_setting.InitRatioSettings()
 	require.NoError(t, model.DB.AutoMigrate(
 		&model.Model{},
@@ -283,6 +287,136 @@ func TestGeneratePricingCutoverManifestDeterministicAndZeroWrite(t *testing.T) {
 	assert.Equal(t, before, after, "generation must not write primary tables")
 }
 
+func TestGeneratePricingCutoverManifestPlansNonDestructiveTaskRatioPolicyUpgrade(t *testing.T) {
+	prepareCutoverManifestTest(t)
+
+	var policy model.BillingModifierPolicy
+	require.NoError(t, model.DB.Where("policy_key = ?", model.BillingModifierPolicyKeyDefault).First(&policy).Error)
+	var legacy model.BillingModifierPolicyDocument
+	require.NoError(t, common.UnmarshalJsonStr(policy.PolicyJSON, &legacy))
+	legacy.TaskRatios = nil
+	legacyJSON, legacyHash, err := model.MarshalBillingModifierPolicyDocument(legacy)
+	require.NoError(t, err)
+	require.NoError(t, model.DB.Model(&policy).Updates(map[string]any{
+		"policy_json": legacyJSON,
+		"policy_hash": legacyHash,
+		"version":     int64(1),
+	}).Error)
+
+	manifest, err := GeneratePricingCutoverManifest(PricingCutoverInventoryOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, legacyHash, manifest.ModifierPolicyHash, "manifest drift guard remains bound to current live policy")
+
+	target := model.BuildBillingModifierMigrationTemplate()
+	_, targetHash, err := model.MarshalBillingModifierPolicyDocument(target)
+	require.NoError(t, err)
+	require.NotEqual(t, legacyHash, targetHash)
+
+	var policyCandidate *PricingCutoverCandidate
+	for i := range manifest.Candidates {
+		candidate := &manifest.Candidates[i]
+		if candidate.Source == CutoverSourceModifierPolicy {
+			policyCandidate = candidate
+		}
+		if candidate.Source == CutoverSourceModifierFormula {
+			assert.Equal(t, targetHash, candidate.PolicyHash)
+		}
+	}
+	require.NotNil(t, policyCandidate)
+	assert.Equal(t, CutoverActionSeedPolicy, policyCandidate.ProposedAction)
+	assert.Equal(t, targetHash, policyCandidate.PolicyHash)
+	assert.Equal(t, "live_billing_modifier_policy_requires_task_ratio_upgrade", policyCandidate.Reason)
+	assert.False(t, policyCandidate.Blocker)
+
+	var unchanged model.BillingModifierPolicy
+	require.NoError(t, model.DB.Where("policy_key = ?", model.BillingModifierPolicyKeyDefault).First(&unchanged).Error)
+	assert.Equal(t, legacyHash, unchanged.PolicyHash, "manifest generation must remain zero-write")
+}
+
+func TestGeneratePricingCutoverManifestImplicit37_5CompleteRuntimeDefaults(t *testing.T) {
+	prepareCutoverManifestTest(t)
+	seedReviewFixture26Routable10Unpriced(t)
+
+	manifest, err := GeneratePricingCutoverManifest(PricingCutoverInventoryOptions{})
+	require.NoError(t, err)
+	require.Equal(t, 10, manifest.Counts.ExactUnpriced)
+	authoritiesByCanonical := make(map[string]PricingCutoverCanonicalAuthority, len(manifest.Authorities))
+	for _, authority := range manifest.Authorities {
+		authoritiesByCanonical[authority.CanonicalTarget] = authority
+	}
+	implicitExplicitConflicts := 0
+
+	implicitCount := 0
+	for _, candidate := range manifest.Candidates {
+		if candidate.Source != CutoverSourceImplicit37_5 {
+			continue
+		}
+		implicitCount++
+		require.NotNil(t, candidate.CompleteConfig)
+		cfg := *candidate.CompleteConfig
+		require.NoError(t, model.ValidateCompleteModelPricingConfig(cfg))
+		assert.Equal(t, model.ModelPricingConfigSchemaV1, cfg.SchemaVersion)
+		assert.Equal(t, model.ModelPricingModePerToken, cfg.Mode)
+		assert.Nil(t, cfg.Price)
+		assert.Empty(t, cfg.BillingExpr)
+
+		runtimeRatio, _, _ := ratio_setting.GetModelRatio(candidate.ModelName)
+		runtimeCacheRatio, _ := ratio_setting.GetCacheRatio(candidate.ModelName)
+		runtimeCreateCacheRatio, _ := ratio_setting.GetCreateCacheRatio(candidate.ModelName)
+		runtimeImageRatio, _ := ratio_setting.GetImageRatio(candidate.ModelName)
+		assert.Equal(t, 37.5, runtimeRatio)
+		assert.Equal(t, 1.0, *cfg.CompletionRatio)
+		assert.Equal(t, 1.0, runtimeCacheRatio)
+		assert.Equal(t, 1.25, runtimeCreateCacheRatio)
+		assert.Equal(t, 1.0, runtimeImageRatio)
+		assert.Equal(t, 1.0, ratio_setting.GetAudioRatio(candidate.ModelName))
+		assert.Equal(t, 1.0, ratio_setting.GetAudioCompletionRatio(candidate.ModelName))
+		assert.Equal(t, runtimeRatio, *cfg.Ratio)
+		assert.Equal(t, ratio_setting.GetCompletionRatio(candidate.ModelName), *cfg.CompletionRatio)
+		assert.Equal(t, runtimeCacheRatio, *cfg.CacheRatio)
+		assert.Equal(t, runtimeCreateCacheRatio, *cfg.CreateCacheRatio)
+		assert.Equal(t, runtimeCreateCacheRatio, *cfg.CreateCache5mRatio)
+		assert.Equal(t, runtimeCreateCacheRatio*(6.0/3.75), *cfg.CreateCache1hRatio)
+		assert.Equal(t, runtimeImageRatio, *cfg.ImageRatio)
+		assert.Equal(t, ratio_setting.GetAudioRatio(candidate.ModelName), *cfg.AudioRatio)
+		assert.Equal(t, ratio_setting.GetAudioCompletionRatio(candidate.ModelName), *cfg.AudioCompletionRatio)
+
+		expectedHash, hashErr := model.ModelPricingConfigHash(cfg)
+		require.NoError(t, hashErr)
+		assert.Equal(t, expectedHash, candidate.ConfigHash)
+		assert.Regexp(t, `^[a-f0-9]{64}$`, candidate.ConfigHash)
+		assert.True(t, candidate.HasExactPrice)
+		assert.Equal(t, CutoverActionMaterializeLocal, candidate.ProposedAction)
+		assert.True(t, candidate.Conflict)
+		require.NoError(t, validatePricingCutoverCandidate(candidate, manifest))
+
+		candidateID, idErr := PricingCutoverCandidateID(candidate)
+		require.NoError(t, idErr)
+		authority, ok := authoritiesByCanonical[candidate.CanonicalTarget]
+		require.True(t, ok, "implicit candidate %s must have canonical authority", candidate.ModelName)
+		assert.Equal(t, candidateID, authority.WinnerCandidateID)
+		assert.Equal(t, candidate.Source, authority.WinnerSource)
+		assert.Equal(t, candidate.ConfigHash, authority.WinnerConfigHash)
+		assert.False(t, authority.Conflict)
+		if authority.RequiresExplicitSourceWinner {
+			implicitExplicitConflicts++
+		}
+		provenanceFound := false
+		for _, provenance := range authority.Provenance {
+			if provenance.CandidateID == candidateID && provenance.Source == candidate.Source && provenance.ConfigHash == candidate.ConfigHash {
+				provenanceFound = true
+				break
+			}
+		}
+		assert.True(t, provenanceFound, "implicit candidate %s must be authority provenance", candidate.ModelName)
+	}
+
+	assert.Equal(t, 10, implicitCount)
+	assert.Equal(t, implicitCount, manifest.Counts.Implicit37_5)
+	assert.Equal(t, implicitCount, manifest.Counts.ExactUnpriced)
+	assert.Zero(t, implicitExplicitConflicts)
+}
+
 func TestGeneratePricingCutoverManifestLogDBFailClosed(t *testing.T) {
 	prepareCutoverManifestTest(t)
 	seedReviewFixture26Routable10Unpriced(t)
@@ -474,6 +608,29 @@ func TestPricingCutoverCanonicalAuthorityOverlap(t *testing.T) {
 		assert.Len(t, winner.Provenance, 2)
 	})
 
+	t.Run("unproven legacy conflict keeps official authority", func(t *testing.T) {
+		official := pricingAuthorityTestCandidate(t, CutoverSourceOfficialFresh, "legacy-conflict", "legacy-conflict", 2)
+		legacy := pricingAuthorityTestCandidate(t, CutoverSourceLegacyOption, "legacy-conflict", "legacy-conflict", 1)
+		authorities, err := buildPricingCutoverCanonicalAuthorities([]PricingCutoverCandidate{legacy, official})
+		require.NoError(t, err)
+		require.Len(t, authorities, 1)
+		assert.Equal(t, CutoverSourceOfficialFresh, authorities[0].WinnerSource)
+		assert.Equal(t, official.ConfigHash, authorities[0].WinnerConfigHash)
+		assert.False(t, authorities[0].RequiresExplicitSourceWinner)
+		assert.Len(t, authorities[0].Provenance, 2)
+	})
+
+	t.Run("equal legacy value collapses to official", func(t *testing.T) {
+		official := pricingAuthorityTestCandidate(t, CutoverSourceOfficialFresh, "legacy-equal", "legacy-equal", 2)
+		legacy := official
+		legacy.Source = CutoverSourceModelsPricingConfig
+		authorities, err := buildPricingCutoverCanonicalAuthorities([]PricingCutoverCandidate{legacy, official})
+		require.NoError(t, err)
+		require.Len(t, authorities, 1)
+		assert.Equal(t, CutoverSourceOfficialFresh, authorities[0].WinnerSource)
+		assert.False(t, authorities[0].RequiresExplicitSourceWinner)
+	})
+
 	t.Run("same config collapses with all provenance", func(t *testing.T) {
 		sameTask := taskPatch
 		sameTask.CompleteConfig, sameTask.ConfigHash = local.CompleteConfig, local.ConfigHash
@@ -485,6 +642,43 @@ func TestPricingCutoverCanonicalAuthorityOverlap(t *testing.T) {
 		assert.Equal(t, CutoverSourceLocalOverride, authorities[0].WinnerSource)
 		assert.False(t, authorities[0].Conflict)
 		assert.Len(t, authorities[0].Provenance, 3)
+	})
+
+	t.Run("implicit runtime materialization follows explicit priority contract", func(t *testing.T) {
+		implicit := pricingAuthorityTestCandidate(t, CutoverSourceImplicit37_5, "priority-model", "priority-model", 1)
+		higherPrioritySources := []string{
+			CutoverSourceLocalOverride,
+			CutoverSourceAliasConflict,
+			CutoverSourceTaskPricePatch,
+			CutoverSourceChannelImport,
+			CutoverSourceModelsPricingConfig,
+			CutoverSourceLegacyOption,
+			CutoverSourceTaskPerCall,
+			CutoverSourceFallbackOnly,
+		}
+		for _, source := range higherPrioritySources {
+			t.Run(source, func(t *testing.T) {
+				higher := implicit
+				higher.Source = source
+				authorities, err := buildPricingCutoverCanonicalAuthorities([]PricingCutoverCandidate{implicit, higher})
+				require.NoError(t, err)
+				require.Len(t, authorities, 1)
+				assert.Equal(t, source, authorities[0].WinnerSource)
+				assert.False(t, authorities[0].RequiresExplicitSourceWinner)
+			})
+		}
+
+		for _, source := range []string{CutoverSourceOfficialFresh, CutoverSourceOfficialStale} {
+			t.Run(source, func(t *testing.T) {
+				official := implicit
+				official.Source = source
+				authorities, err := buildPricingCutoverCanonicalAuthorities([]PricingCutoverCandidate{official, implicit})
+				require.NoError(t, err)
+				require.Len(t, authorities, 1)
+				assert.Equal(t, CutoverSourceImplicit37_5, authorities[0].WinnerSource)
+				assert.False(t, authorities[0].RequiresExplicitSourceWinner)
+			})
+		}
 	})
 
 	t.Run("task patch conflict requires explicit source winner", func(t *testing.T) {
@@ -526,4 +720,136 @@ func TestPricingCutoverCanonicalAuthorityOverlap(t *testing.T) {
 		require.NotEmpty(t, first[0].WinnerCandidateID)
 		assert.Equal(t, first[0].WinnerCandidateID, first[0].Provenance[0].CandidateID)
 	})
+}
+
+func TestPricingCutoverCanonicalizerPreservesWildcardDeclarationsAndConflicts(t *testing.T) {
+	prepareCutoverManifestTest(t)
+	const snapshotID = "manifest-declaration-snapshot"
+	require.NoError(t, model.DB.Create(&model.OfficialPricingSnapshot{
+		SnapshotID: snapshotID, Status: model.OfficialPricingSnapshotStatusSucceeded,
+	}).Error)
+	require.NoError(t, model.DB.Create([]model.CatalogModelAlias{
+		{SnapshotID: snapshotID, NormalizedExpression: "gemini-2.5-pro", MatchKind: model.CatalogAliasMatchExact, CanonicalModelID: "gemini-2.5-pro", Precedence: 100},
+		{SnapshotID: snapshotID, NormalizedExpression: "gemini-2.5-pro-thinking-*", MatchKind: model.CatalogAliasMatchPattern, CanonicalModelID: "gemini-2.5-pro", Precedence: 20},
+		{SnapshotID: snapshotID, NormalizedExpression: "*", MatchKind: model.CatalogAliasMatchPattern, CanonicalModelID: "broad-family", Precedence: 1},
+	}).Error)
+	require.NoError(t, model.DB.Model(&model.PricingRuntimeState{}).
+		Where("id = ?", model.PricingRuntimeStateSingletonID).
+		Update("active_official_snapshot_id", snapshotID).Error)
+
+	resolver, err := loadPricingCutoverCanonicalizer(snapshotID)
+	require.NoError(t, err)
+	assert.Equal(t, "gemini-2.5-pro", resolver.Resolve("gemini-2.5-pro-thinking-*"), "pattern declaration identity must win before wildcard suppression")
+	assert.Equal(t, "unrelated-*", resolver.Resolve("unrelated-*"), "undeclared wildcard inventory keys stay self-canonical")
+	assert.Equal(t, "gemini-2.5-pro", resolver.Resolve("gemini-2.5-pro-thinking-8192"), "concrete inputs still use ordered patterns")
+
+	canonicalCfg := completePricingConfigForTest(t, model.ModelPricingConfig{Mode: model.ModelPricingModePerRequest, Price: pricingFloat(1)})
+	declarationCfg := completePricingConfigForTest(t, model.ModelPricingConfig{Mode: model.ModelPricingModePerRequest, Price: pricingFloat(5)})
+	canonicalJSON, err := common.Marshal(canonicalCfg)
+	require.NoError(t, err)
+	declarationJSON, err := common.Marshal(declarationCfg)
+	require.NoError(t, err)
+	require.NoError(t, model.DB.Create([]model.ModelPricingOverride{
+		{ModelName: "gemini-2.5-pro", PricingConfig: string(canonicalJSON), Origin: model.ModelPricingOverrideOriginAdmin},
+		{ModelName: "gemini-2.5-pro-thinking-*", PricingConfig: string(declarationJSON), Origin: model.ModelPricingOverrideOriginAdmin},
+	}).Error)
+
+	manifest, err := GeneratePricingCutoverManifest(PricingCutoverInventoryOptions{SkipLogDB: true})
+	require.NoError(t, err)
+	var aliasLocalConflict *PricingCutoverCandidate
+	var legacyOption *PricingCutoverCandidate
+	for i := range manifest.Candidates {
+		candidate := &manifest.Candidates[i]
+		if candidate.ModelName != "gemini-2.5-pro-thinking-*" {
+			continue
+		}
+		switch candidate.Source {
+		case CutoverSourceAliasConflict:
+			require.Nil(t, aliasLocalConflict, "expected one alias-local conflict candidate")
+			aliasLocalConflict = candidate
+		case CutoverSourceLegacyOption:
+			require.Nil(t, legacyOption, "expected one legacy-option candidate")
+			legacyOption = candidate
+		}
+	}
+	require.NotNil(t, aliasLocalConflict, "explicit wildcard declaration must expose its unequal local conflict")
+	assert.Equal(t, "gemini-2.5-pro", aliasLocalConflict.CanonicalTarget)
+	assert.True(t, aliasLocalConflict.Blocker)
+	assert.Equal(t, CutoverActionResolveConflict, aliasLocalConflict.ProposedAction)
+	assert.Equal(t, "alias_and_canonical_local_prices_differ", aliasLocalConflict.Reason)
+	require.NotNil(t, legacyOption, "same-name legacy-option evidence remains a separate candidate")
+
+	canonicalHash, err := model.ModelPricingConfigHash(canonicalCfg)
+	require.NoError(t, err)
+	var canonicalAuthority *PricingCutoverCanonicalAuthority
+	for i := range manifest.Authorities {
+		if manifest.Authorities[i].CanonicalTarget == "gemini-2.5-pro" {
+			canonicalAuthority = &manifest.Authorities[i]
+			break
+		}
+	}
+	require.NotNil(t, canonicalAuthority)
+	assert.Equal(t, CutoverSourceLocalOverride, canonicalAuthority.WinnerSource)
+	assert.Equal(t, canonicalHash, canonicalAuthority.WinnerConfigHash)
+	assert.False(t, canonicalAuthority.RequiresExplicitSourceWinner, "canonical local authority beats same-family projections")
+	assert.False(t, canonicalAuthority.Conflict, "alias-local conflict remains on its candidate and does not overwrite canonical authority")
+}
+
+func TestGeneratePricingCutoverManifestPointerChangeAfterCaptureUsesFrozenAliases(t *testing.T) {
+	prepareCutoverManifestTest(t)
+	for _, snapshotID := range []string{"manifest-frozen-old", "manifest-frozen-new"} {
+		require.NoError(t, model.DB.Create(&model.OfficialPricingSnapshot{
+			SnapshotID: snapshotID, Status: model.OfficialPricingSnapshotStatusSucceeded,
+		}).Error)
+	}
+	require.NoError(t, model.DB.Create([]model.CatalogModelAlias{
+		{SnapshotID: "manifest-frozen-old", NormalizedExpression: "frozen-alias", MatchKind: model.CatalogAliasMatchExact, CanonicalModelID: "frozen-old-family"},
+		{SnapshotID: "manifest-frozen-new", NormalizedExpression: "frozen-alias", MatchKind: model.CatalogAliasMatchExact, CanonicalModelID: "frozen-new-family"},
+	}).Error)
+	require.NoError(t, model.DB.Model(&model.PricingRuntimeState{}).
+		Where("id = ?", model.PricingRuntimeStateSingletonID).
+		Update("active_official_snapshot_id", "manifest-frozen-old").Error)
+	cfg := completePricingConfigForTest(t, model.ModelPricingConfig{Mode: model.ModelPricingModePerRequest, Price: pricingFloat(2)})
+	payload, err := common.Marshal(cfg)
+	require.NoError(t, err)
+	require.NoError(t, model.DB.Create(&model.ModelPricingOverride{
+		ModelName: "frozen-alias", PricingConfig: string(payload), Origin: model.ModelPricingOverrideOriginAdmin,
+	}).Error)
+
+	pricingCutoverAfterCanonicalizerCaptureTestHook = func() {
+		require.NoError(t, model.DB.Model(&model.PricingRuntimeState{}).
+			Where("id = ?", model.PricingRuntimeStateSingletonID).
+			Update("active_official_snapshot_id", "manifest-frozen-new").Error)
+	}
+	manifest, err := GeneratePricingCutoverManifest(PricingCutoverInventoryOptions{SkipLogDB: true})
+	require.NoError(t, err)
+	assert.Equal(t, "manifest-frozen-old", manifest.OfficialSnapshotID)
+	found := false
+	for _, candidate := range manifest.Candidates {
+		if candidate.ModelName == "frozen-alias" && (candidate.Source == CutoverSourceAliasConflict || candidate.Source == CutoverSourceLocalOverride) {
+			found = true
+			assert.Equal(t, "frozen-old-family", candidate.CanonicalTarget)
+		}
+	}
+	assert.True(t, found)
+}
+
+func TestAbilityFingerprintQueryUsesDialectAwareGroupOrdering(t *testing.T) {
+	postgresDB, err := gorm.Open(postgres.New(postgres.Config{Conn: model.DB.ConnPool}), &gorm.Config{
+		DryRun:               true,
+		DisableAutomaticPing: true,
+	})
+	require.NoError(t, err)
+
+	var rows []map[string]any
+	query := buildAbilityFingerprintQuery(postgresDB).Find(&rows)
+	require.NoError(t, query.Error)
+	sql := query.Statement.SQL.String()
+	require.NotEmpty(t, sql)
+
+	assert.NotContains(t, sql, "`", "PostgreSQL fingerprint SQL must not contain MySQL-only identifier quotes")
+	assert.Contains(t, sql, `"abilities"."group" AS "group"`)
+	assert.Contains(t, sql, `"channels"."status" AS "channel_status"`)
+	assert.Contains(t, sql, "LEFT JOIN channels ON channels.id = abilities.channel_id")
+	assert.Regexp(t, `ORDER BY\s+"abilities"\."model"(?:\s+ASC)?\s*,\s*"abilities"\."group"(?:\s+ASC)?\s*,\s*"abilities"\."channel_id"(?:\s+ASC)?`, sql)
 }
