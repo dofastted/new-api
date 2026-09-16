@@ -313,12 +313,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 
 	if exhaustedRetryableChannels {
-		newAPIError = types.NewErrorWithStatusCode(
-			fmt.Errorf("无可用渠道，请联系管理员"),
-			types.ErrorCodeGetChannelFailed,
-			http.StatusServiceUnavailable,
-			types.ErrOptionWithSkipRetry(),
-		)
+		newAPIError = service.NewServiceTemporarilyUnavailableError(types.ErrorCodeGetChannelFailed)
 	}
 
 	useChannel := c.GetStringSlice("use_channel")
@@ -432,10 +427,12 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 	info.PriceData.GroupRatioInfo = helper.HandleGroupRatio(c, info)
 
 	if err != nil {
-		return nil, types.NewError(fmt.Errorf("获取分组 %s 下模型 %s 的可用渠道失败（retry）: %w", selectGroup, info.OriginModelName, err), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+		logger.LogError(c, fmt.Sprintf("获取分组 %s 下模型 %s 的可用渠道失败（retry）: %s", selectGroup, info.OriginModelName, err.Error()))
+		return nil, service.NewServiceTemporarilyUnavailableError(types.ErrorCodeGetChannelFailed)
 	}
 	if channel == nil {
-		return nil, types.NewError(fmt.Errorf("分组 %s 下模型 %s 的可用渠道不存在（retry）", selectGroup, info.OriginModelName), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+		logger.LogError(c, fmt.Sprintf("分组 %s 下模型 %s 的可用渠道不存在（retry）", selectGroup, info.OriginModelName))
+		return nil, service.NewServiceTemporarilyUnavailableError(types.ErrorCodeGetChannelFailed)
 	}
 
 	newAPIError := middleware.SetupContextForSelectedChannel(c, channel, info.OriginModelName)

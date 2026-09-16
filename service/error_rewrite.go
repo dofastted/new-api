@@ -9,6 +9,22 @@ import (
 	"github.com/QuantumNous/new-api/types"
 )
 
+// UserFacingServiceTemporarilyUnavailable is the standard client-facing text for
+// local routing exhaustion and similar temporary service failures.
+const UserFacingServiceTemporarilyUnavailable = "当前服务暂不可用"
+
+func NewServiceTemporarilyUnavailableError(errorCode types.ErrorCode) *types.NewAPIError {
+	if errorCode == "" {
+		errorCode = types.ErrorCodeGetChannelFailed
+	}
+	return types.NewErrorWithStatusCode(
+		errors.New(UserFacingServiceTemporarilyUnavailable),
+		errorCode,
+		http.StatusServiceUnavailable,
+		types.ErrOptionWithSkipRetry(),
+	)
+}
+
 func RewriteUserFacingError(err *types.NewAPIError) *types.NewAPIError {
 	if err == nil || !operation_setting.ErrorRewriteEnabled {
 		return err

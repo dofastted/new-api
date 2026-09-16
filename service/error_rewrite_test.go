@@ -12,6 +12,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestNewServiceTemporarilyUnavailableError(t *testing.T) {
+	err := NewServiceTemporarilyUnavailableError(types.ErrorCodeGetChannelFailed)
+	require.NotNil(t, err)
+	assert.Equal(t, UserFacingServiceTemporarilyUnavailable, err.Error())
+	assert.Equal(t, http.StatusServiceUnavailable, err.StatusCode)
+	assert.Equal(t, types.ErrorCodeGetChannelFailed, err.GetErrorCode())
+	assert.True(t, types.IsSkipRetryError(err))
+}
+
 func TestRewriteUserFacingErrorRuleMatching(t *testing.T) {
 	restoreErrorRewriteSettings(t)
 	operation_setting.ErrorRewriteEnabled = true
@@ -131,10 +140,24 @@ func TestRewriteUserFacingErrorDefaultRules(t *testing.T) {
 			wantStatusCode: http.StatusTooManyRequests,
 		},
 		{
+			name:           "local no available channel retry",
+			message:        "status_code=500, 分组 codex测试 下模型 gpt-5.6-sol 的可用渠道不存在（retry）",
+			statusCode:     http.StatusInternalServerError,
+			wantMessage:    "当前服务暂不可用",
+			wantStatusCode: http.StatusServiceUnavailable,
+		},
+		{
+			name:           "distributor no available channel",
+			message:        "status_code=503, No available channel for model gpt-5.6-luna under group codex测试 (distributor)",
+			statusCode:     http.StatusServiceUnavailable,
+			wantMessage:    "当前服务暂不可用",
+			wantStatusCode: http.StatusServiceUnavailable,
+		},
+		{
 			name:           "no available accounts",
 			message:        "status_code=503, No available accounts: no available accounts",
 			statusCode:     http.StatusServiceUnavailable,
-			wantMessage:    "The service is temporarily unavailable. Please try again later.",
+			wantMessage:    "当前服务暂不可用",
 			wantStatusCode: http.StatusServiceUnavailable,
 		},
 		{

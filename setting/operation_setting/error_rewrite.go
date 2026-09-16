@@ -37,8 +37,8 @@ var DefaultErrorRewriteRules = []ErrorRewriteRule{
 	},
 	{
 		Name:       "account-or-auth-unavailable",
-		Keywords:   []string{"no available accounts", "auth_unavailable", "authentication token", "signing in again"},
-		Message:    "The service is temporarily unavailable. Please try again later.",
+		Keywords:   []string{"no available accounts", "auth_unavailable", "authentication token", "signing in again", "no available channel", "可用渠道不存在", "无可用渠道"},
+		Message:    "当前服务暂不可用",
 		StatusCode: http.StatusServiceUnavailable,
 		Enabled:    true,
 	},
