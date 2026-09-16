@@ -16,6 +16,8 @@ var (
 		"prefix:imagen-",
 		"flux-",
 		"flux.1-",
+		"grok-imagine-image",
+		"grok-2-image",
 	}
 	OpenAITextModels = []string{
 		"gpt-",
