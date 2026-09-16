@@ -204,6 +204,13 @@ func SetApiRouter(router *gin.Engine) {
 			modelPricingRoute.PUT("/", controller.SaveModelPricing)
 			modelPricingRoute.POST("/calibrate", controller.CalibrateModelPricing)
 		}
+		channelPricingRoute := apiRouter.Group("/channel-pricing")
+		channelPricingRoute.Use(middleware.RootAuth())
+		{
+			channelPricingRoute.GET("/status", controller.GetChannelPricingImportStatus)
+			channelPricingRoute.POST("/preview", controller.PreviewChannelPricingImport)
+			channelPricingRoute.POST("/apply", controller.ApplyChannelPricingImport)
+		}
 
 		catalogRoute := apiRouter.Group("/catalog")
 		{
