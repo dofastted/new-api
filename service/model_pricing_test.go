@@ -2,10 +2,13 @@ package service
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/pricingruntime"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -16,11 +19,45 @@ func pricingFloat(value float64) *float64 {
 	return &value
 }
 
+func completePricingConfigForTest(t *testing.T, cfg model.ModelPricingConfig) model.ModelPricingConfig {
+	t.Helper()
+	complete, err := model.NormalizeCompleteModelPricingConfig(cfg)
+	require.NoError(t, err)
+	return complete
+}
+
+func replacePublishedOfficialPricingForTest(
+	t *testing.T,
+	snapshotID string,
+	sources string,
+	rows []model.OfficialModelPrice,
+	aliases ...model.CatalogModelAlias,
+) error {
+	t.Helper()
+	if err := model.ReplaceActiveOfficialPricing(snapshotID, sources, rows); err != nil {
+		return err
+	}
+	for i := range aliases {
+		aliases[i].SnapshotID = snapshotID
+	}
+	if len(aliases) > 0 {
+		if err := model.DB.Create(&aliases).Error; err != nil {
+			return err
+		}
+	}
+	if err := model.DB.Model(&model.PricingRuntimeState{}).
+		Where("id = ?", model.PricingRuntimeStateSingletonID).
+		Update("active_official_snapshot_id", snapshotID).Error; err != nil {
+		return err
+	}
+	return model.RefreshPricingRuntime()
+}
+
 func TestSaveModelPricingBatchReplacesManualSnapshotAndRestoreResolvesAuthority(t *testing.T) {
 	setupOfficialMetadataServiceTestDB(t)
 
 	officialCacheRatio := 0.2
-	require.NoError(t, model.ReplaceActiveOfficialPricing("manual-snapshot-official", "test", []model.OfficialModelPrice{{
+	require.NoError(t, replacePublishedOfficialPricingForTest(t, "manual-snapshot-official", "test", []model.OfficialModelPrice{{
 		Provider:        OfficialPricingProviderOpenAI,
 		ModelName:       "gpt-manual-snapshot",
 		ModelRatio:      1.25,
@@ -87,7 +124,7 @@ func TestSaveModelPricingBatchReplacesManualSnapshotAndRestoreResolvesAuthority(
 	assert.Equal(t, officialCacheRatio, *views[0].OfficialConfig.CacheRatio)
 }
 
-func TestSaveModelPricingBatchRestoreWithoutOfficialReturnsFallbackOrUnconfigured(t *testing.T) {
+func TestSaveModelPricingBatchRestoreWithoutOfficialIsExplicitlyUnpriced(t *testing.T) {
 	setupOfficialMetadataServiceTestDB(t)
 	previousModelRatio := ratio_setting.ModelRatio2JSONString()
 	t.Cleanup(func() {
@@ -99,6 +136,10 @@ func TestSaveModelPricingBatchRestoreWithoutOfficialReturnsFallbackOrUnconfigure
 		Value: `{"fallback-after-restore":3}`,
 	}).Error)
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"fallback-after-restore":3}`))
+	require.NoError(t, model.DB.Create([]model.Model{
+		{ModelName: "fallback-after-restore", Status: 1},
+		{ModelName: "unconfigured-after-restore", Status: 1},
+	}).Error)
 	_, err := SaveModelPricingBatch(context.Background(), ModelPricingBatchRequest{Upserts: []ModelPricingMutation{
 		{
 			ModelName: "fallback-after-restore",
@@ -125,17 +166,17 @@ func TestSaveModelPricingBatchRestoreWithoutOfficialReturnsFallbackOrUnconfigure
 
 	views, err := ListModelPricingWithOptions(context.Background(), PricingResolveOptions{IncludeOrphans: true})
 	require.NoError(t, err)
-	require.Len(t, views, 1)
-	assert.Equal(t, "fallback-after-restore", views[0].ModelName)
-	assert.Equal(t, model.AuthorityLevelFallback, views[0].Authority)
-	require.NotNil(t, views[0].EffectiveConfig.Ratio)
-	assert.Equal(t, 3.0, *views[0].EffectiveConfig.Ratio)
+	require.Len(t, views, 2)
+	for _, view := range views {
+		assert.Equal(t, authorityLevelUnpriced, view.Authority)
+		assert.Nil(t, view.EffectiveConfig.Ratio, "legacy ratio maps must not become a pricing generation")
+	}
 }
 
 func TestManualPricingSurvivesStaleOfficialRuntimeRefresh(t *testing.T) {
 	setupOfficialMetadataServiceTestDB(t)
 
-	require.NoError(t, model.ReplaceActiveOfficialPricing("official-before-manual", "test", []model.OfficialModelPrice{{
+	require.NoError(t, replacePublishedOfficialPricingForTest(t, "official-before-manual", "test", []model.OfficialModelPrice{{
 		Provider:        OfficialPricingProviderOpenAI,
 		ModelName:       "gpt-refresh-manual",
 		ModelRatio:      1,
@@ -150,7 +191,7 @@ func TestManualPricingSurvivesStaleOfficialRuntimeRefresh(t *testing.T) {
 	}}})
 	require.NoError(t, err)
 
-	require.NoError(t, model.ReplaceActiveOfficialPricing("official-after-manual", "test", []model.OfficialModelPrice{{
+	require.NoError(t, replacePublishedOfficialPricingForTest(t, "official-after-manual", "test", []model.OfficialModelPrice{{
 		Provider:        OfficialPricingProviderOpenAI,
 		ModelName:       "gpt-refresh-manual",
 		ModelRatio:      9,
@@ -159,13 +200,12 @@ func TestManualPricingSurvivesStaleOfficialRuntimeRefresh(t *testing.T) {
 	}}))
 	require.NoError(t, RefreshModelPricingRuntime())
 
-	ratio, found, _ := ratio_setting.GetModelRatio("gpt-refresh-manual")
-	require.True(t, found)
-	assert.Equal(t, 7.0, ratio)
 	views, err := ListModelPricing(context.Background())
 	require.NoError(t, err)
 	require.Len(t, views, 1)
 	assert.Equal(t, model.AuthorityLevelManual, views[0].Authority)
+	require.NotNil(t, views[0].EffectiveConfig.Ratio)
+	assert.Equal(t, 7.0, *views[0].EffectiveConfig.Ratio)
 }
 
 func TestResetFallbackModelPricingPreservesManualOverride(t *testing.T) {
@@ -192,9 +232,6 @@ func TestResetFallbackModelPricingPreservesManualOverride(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, ResetFallbackModelPricing())
 
-	ratio, found, _ := ratio_setting.GetModelRatio("gpt-reset-manual")
-	require.True(t, found)
-	assert.Equal(t, 6.0, ratio)
 	views, err := ListModelPricingWithOptions(context.Background(), PricingResolveOptions{IncludeOrphans: true})
 	require.NoError(t, err)
 	var manualView *ModelPricingView
@@ -211,7 +248,7 @@ func TestResetFallbackModelPricingPreservesManualOverride(t *testing.T) {
 func TestReloadPricingRuntimeIfRevisionChangedLoadsManualOverride(t *testing.T) {
 	setupOfficialMetadataServiceTestDB(t)
 
-	require.NoError(t, model.ReplaceActiveOfficialPricing("revision-before", "test", []model.OfficialModelPrice{{
+	require.NoError(t, replacePublishedOfficialPricingForTest(t, "revision-before", "test", []model.OfficialModelPrice{{
 		Provider:        OfficialPricingProviderOpenAI,
 		ModelName:       "gpt-revision-reload",
 		ModelRatio:      1,
@@ -219,15 +256,18 @@ func TestReloadPricingRuntimeIfRevisionChangedLoadsManualOverride(t *testing.T) 
 	}}))
 	require.NoError(t, model.RefreshPricingRuntime())
 
-	ratio, found, _ := ratio_setting.GetModelRatio("gpt-revision-reload")
-	require.True(t, found)
-	assert.Equal(t, 1.0, ratio)
+	before, err := ListModelPricing(context.Background())
+	require.NoError(t, err)
+	require.Len(t, before, 1)
+	assert.Equal(t, model.AuthorityLevelOfficial, before[0].Authority)
+	require.NotNil(t, before[0].EffectiveConfig.Ratio)
+	assert.Equal(t, 1.0, *before[0].EffectiveConfig.Ratio)
 
 	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
-		if err := model.UpsertModelPricingOverrideTx(tx, "gpt-revision-reload", model.ModelPricingConfig{
+		if err := model.UpsertModelPricingOverrideTx(tx, "gpt-revision-reload", completePricingConfigForTest(t, model.ModelPricingConfig{
 			Mode:  model.ModelPricingModePerToken,
 			Ratio: pricingFloat(5),
-		}, model.ModelPricingOverrideOriginAdmin); err != nil {
+		}), model.ModelPricingOverrideOriginAdmin); err != nil {
 			return err
 		}
 		_, err := model.BumpPricingRuntimeRevisionTx(tx)
@@ -235,9 +275,13 @@ func TestReloadPricingRuntimeIfRevisionChangedLoadsManualOverride(t *testing.T) 
 	}))
 	require.NoError(t, model.ReloadPricingRuntimeIfRevisionChanged())
 
-	ratio, found, _ = ratio_setting.GetModelRatio("gpt-revision-reload")
-	require.True(t, found)
-	assert.Equal(t, 5.0, ratio)
+	after, err := ListModelPricing(context.Background())
+	require.NoError(t, err)
+	require.Len(t, after, 1)
+	assert.Equal(t, model.AuthorityLevelManual, after[0].Authority)
+	require.NotNil(t, after[0].EffectiveConfig.Ratio)
+	assert.Equal(t, 5.0, *after[0].EffectiveConfig.Ratio)
+	assert.Equal(t, "gpt-revision-reload", after[0].ModelName)
 }
 
 func TestResetFallbackModelPricingResetsCompletedLegacyFallbackWithoutPersistingOptions(t *testing.T) {
@@ -282,24 +326,16 @@ func TestResetFallbackModelPricingResetsCompletedLegacyFallbackWithoutPersisting
 	require.NoError(t, ratio_setting.UpdateAudioRatioByJSONString(legacyOptions[6].Value))
 	require.NoError(t, ratio_setting.UpdateAudioCompletionRatioByJSONString(legacyOptions[7].Value))
 
+	require.NoError(t, model.DB.Create(&model.Model{ModelName: "gpt-4", Status: 1}).Error)
 	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
-		return model.UpsertModelPricingOverrideTx(tx, "manual-reset-priority", model.ModelPricingConfig{
+		return model.UpsertModelPricingOverrideTx(tx, "manual-reset-priority", completePricingConfigForTest(t, model.ModelPricingConfig{
 			Mode:  model.ModelPricingModePerToken,
 			Ratio: pricingFloat(6),
-		}, model.ModelPricingOverrideOriginAdmin)
+		}), model.ModelPricingOverrideOriginAdmin)
 	}))
 	require.NoError(t, model.DB.Create(&model.Option{Key: "ModelPricingOverrideMigrationVersion", Value: "1"}).Error)
 
 	require.NoError(t, ResetFallbackModelPricing())
-
-	expectedFallback, exists := ratio_setting.GetDefaultModelRatioMap()["gpt-4"]
-	require.True(t, exists)
-	fallbackRatio, found, _ := ratio_setting.GetModelRatio("gpt-4")
-	require.True(t, found)
-	assert.Equal(t, expectedFallback, fallbackRatio)
-	manualRatio, found, _ := ratio_setting.GetModelRatio("manual-reset-priority")
-	require.True(t, found)
-	assert.Equal(t, 6.0, manualRatio)
 
 	views, err := ListModelPricingWithOptions(context.Background(), PricingResolveOptions{IncludeOrphans: true})
 	require.NoError(t, err)
@@ -309,31 +345,13 @@ func TestResetFallbackModelPricingResetsCompletedLegacyFallbackWithoutPersisting
 	}
 	fallbackView, exists := viewsByName["gpt-4"]
 	require.True(t, exists)
-	assert.Equal(t, model.AuthorityLevelFallback, fallbackView.Authority)
-	require.NotNil(t, fallbackView.EffectiveConfig.Ratio)
-	assert.Equal(t, expectedFallback, *fallbackView.EffectiveConfig.Ratio)
+	assert.Equal(t, authorityLevelUnpriced, fallbackView.Authority)
+	assert.Nil(t, fallbackView.EffectiveConfig.Ratio, "legacy defaults are not part of the published generation")
 	manualView, exists := viewsByName["manual-reset-priority"]
 	require.True(t, exists)
 	assert.Equal(t, model.AuthorityLevelManual, manualView.Authority)
 	require.NotNil(t, manualView.EffectiveConfig.Ratio)
 	assert.Equal(t, 6.0, *manualView.EffectiveConfig.Ratio)
-
-	for _, fallback := range []struct {
-		values map[string]float64
-		key    string
-	}{
-		{ratio_setting.GetModelPriceCopy(), "legacy-reset-price"},
-		{ratio_setting.GetModelRatioCopy(), "legacy-reset-ratio"},
-		{ratio_setting.GetCompletionRatioCopy(), "legacy-reset-completion"},
-		{ratio_setting.GetCacheRatioCopy(), "legacy-reset-cache"},
-		{ratio_setting.GetCreateCacheRatioCopy(), "legacy-reset-create-cache"},
-		{ratio_setting.GetImageRatioCopy(), "legacy-reset-image"},
-		{ratio_setting.GetAudioRatioCopy(), "legacy-reset-audio"},
-		{ratio_setting.GetAudioCompletionRatioCopy(), "legacy-reset-audio-completion"},
-	} {
-		_, found := fallback.values[fallback.key]
-		assert.False(t, found, "reset must remove the custom legacy fallback %s", fallback.key)
-	}
 
 	for _, expected := range legacyOptions {
 		var persisted model.Option
@@ -364,37 +382,39 @@ func TestListModelPricingAliasesMatchRuntimeAuthorityAndEffectiveConfig(t *testi
 		name              string
 		setup             func(*testing.T)
 		viewModelName     string
-		runtimeModelName  string
-		runtimeMatchName  string
 		wantAuthority     model.AuthorityLevel
 		wantEffectiveRate float64
 	}{
 		{
 			name: "official Gemini base covers thinking alias",
 			setup: func(t *testing.T) {
-				require.NoError(t, model.ReplaceActiveOfficialPricing("gemini-thinking-official", "test", []model.OfficialModelPrice{{
+				require.NoError(t, replacePublishedOfficialPricingForTest(t, "gemini-thinking-official", "test", []model.OfficialModelPrice{{
 					Provider:        OfficialPricingProviderGemini,
 					ModelName:       "gemini-2.5-flash",
 					ModelRatio:      1.25,
 					CompletionRatio: 2,
-				}}))
+				}}, model.CatalogModelAlias{
+					NormalizedExpression: "gemini-2.5-flash-thinking-*", MatchKind: model.CatalogAliasMatchPattern,
+					CanonicalModelID: "gemini-2.5-flash", Precedence: 10,
+				}))
 				require.NoError(t, RefreshModelPricingRuntime())
 			},
 			viewModelName:     "gemini-2.5-flash-thinking-*",
-			runtimeModelName:  "gemini-2.5-flash-thinking-8192",
-			runtimeMatchName:  "gemini-2.5-flash-thinking-*",
 			wantAuthority:     model.AuthorityLevelOfficial,
 			wantEffectiveRate: 1.25,
 		},
 		{
 			name: "base manual Gemini override covers thinking alias",
 			setup: func(t *testing.T) {
-				require.NoError(t, model.ReplaceActiveOfficialPricing("gemini-thinking-manual", "test", []model.OfficialModelPrice{{
+				require.NoError(t, replacePublishedOfficialPricingForTest(t, "gemini-thinking-manual", "test", []model.OfficialModelPrice{{
 					Provider:        OfficialPricingProviderGemini,
 					ModelName:       "gemini-2.5-flash",
 					ModelRatio:      1.25,
 					CompletionRatio: 2,
-				}}))
+				}}, model.CatalogModelAlias{
+					NormalizedExpression: "gemini-2.5-flash-thinking-*", MatchKind: model.CatalogAliasMatchPattern,
+					CanonicalModelID: "gemini-2.5-flash", Precedence: 10,
+				}))
 				_, err := SaveModelPricingBatch(context.Background(), ModelPricingBatchRequest{Upserts: []ModelPricingMutation{{
 					ModelName: "gemini-2.5-flash",
 					Config: model.ModelPricingConfig{
@@ -405,20 +425,21 @@ func TestListModelPricingAliasesMatchRuntimeAuthorityAndEffectiveConfig(t *testi
 				require.NoError(t, err)
 			},
 			viewModelName:     "gemini-2.5-flash-thinking-*",
-			runtimeModelName:  "gemini-2.5-flash-thinking-8192",
-			runtimeMatchName:  "gemini-2.5-flash-thinking-*",
 			wantAuthority:     model.AuthorityLevelManual,
 			wantEffectiveRate: 4,
 		},
 		{
-			name: "exact manual Gemini alias wins over base manual alias",
+			name: "pattern alias mutation updates the canonical manual price",
 			setup: func(t *testing.T) {
-				require.NoError(t, model.ReplaceActiveOfficialPricing("gemini-thinking-exact-manual", "test", []model.OfficialModelPrice{{
+				require.NoError(t, replacePublishedOfficialPricingForTest(t, "gemini-thinking-exact-manual", "test", []model.OfficialModelPrice{{
 					Provider:        OfficialPricingProviderGemini,
 					ModelName:       "gemini-2.5-flash",
 					ModelRatio:      1.25,
 					CompletionRatio: 2,
-				}}))
+				}}, model.CatalogModelAlias{
+					NormalizedExpression: "gemini-2.5-flash-thinking-*", MatchKind: model.CatalogAliasMatchPattern,
+					CanonicalModelID: "gemini-2.5-flash", Precedence: 10,
+				}))
 				_, err := SaveModelPricingBatch(context.Background(), ModelPricingBatchRequest{Upserts: []ModelPricingMutation{
 					{
 						ModelName: "gemini-2.5-flash",
@@ -438,51 +459,39 @@ func TestListModelPricingAliasesMatchRuntimeAuthorityAndEffectiveConfig(t *testi
 				require.NoError(t, err)
 			},
 			viewModelName:     "gemini-2.5-flash-thinking-*",
-			runtimeModelName:  "gemini-2.5-flash-thinking-8192",
-			runtimeMatchName:  "gemini-2.5-flash-thinking-*",
 			wantAuthority:     model.AuthorityLevelManual,
 			wantEffectiveRate: 5,
 		},
 		{
-			name: "base official config resolves compact model",
+			name: "explicit exact alias resolves compact model",
 			setup: func(t *testing.T) {
-				compactModelName := ratio_setting.WithCompactModelSuffix("compact-official-base")
-				previousModelRatio := ratio_setting.ModelRatio2JSONString()
-				t.Cleanup(func() {
-					require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(previousModelRatio))
-				})
-				require.NoError(t, model.DB.Create(&model.Option{Key: "ModelRatio", Value: `{"` + compactModelName + `":99}`}).Error)
-				require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"`+compactModelName+`":99}`))
-				require.NoError(t, model.ReplaceActiveOfficialPricing("compact-official", "test", []model.OfficialModelPrice{{
+				require.NoError(t, replacePublishedOfficialPricingForTest(t, "compact-official", "test", []model.OfficialModelPrice{{
 					Provider:        OfficialPricingProviderOpenAI,
 					ModelName:       "compact-official-base",
 					ModelRatio:      1.5,
 					CompletionRatio: 2,
-				}}))
+				}}, model.CatalogModelAlias{
+					NormalizedExpression: "compact-official-base-openai-compact", MatchKind: model.CatalogAliasMatchExact,
+					CanonicalModelID: "compact-official-base", Precedence: 10,
+				}))
 				require.NoError(t, RefreshModelPricingRuntime())
 			},
 			viewModelName:     "compact-official-base-openai-compact",
-			runtimeModelName:  "compact-official-base-openai-compact",
-			runtimeMatchName:  "compact-official-base-openai-compact",
 			wantAuthority:     model.AuthorityLevelOfficial,
 			wantEffectiveRate: 1.5,
 		},
 		{
-			name: "base manual config resolves compact model",
+			name: "explicit exact alias resolves compact manual model",
 			setup: func(t *testing.T) {
-				compactModelName := ratio_setting.WithCompactModelSuffix("compact-manual-base")
-				previousModelRatio := ratio_setting.ModelRatio2JSONString()
-				t.Cleanup(func() {
-					require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(previousModelRatio))
-				})
-				require.NoError(t, model.DB.Create(&model.Option{Key: "ModelRatio", Value: `{"` + compactModelName + `":99}`}).Error)
-				require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"`+compactModelName+`":99}`))
-				require.NoError(t, model.ReplaceActiveOfficialPricing("compact-manual", "test", []model.OfficialModelPrice{{
+				require.NoError(t, replacePublishedOfficialPricingForTest(t, "compact-manual", "test", []model.OfficialModelPrice{{
 					Provider:        OfficialPricingProviderOpenAI,
 					ModelName:       "compact-manual-base",
 					ModelRatio:      1.5,
 					CompletionRatio: 2,
-				}}))
+				}}, model.CatalogModelAlias{
+					NormalizedExpression: "compact-manual-base-openai-compact", MatchKind: model.CatalogAliasMatchExact,
+					CanonicalModelID: "compact-manual-base", Precedence: 10,
+				}))
 				_, err := SaveModelPricingBatch(context.Background(), ModelPricingBatchRequest{Upserts: []ModelPricingMutation{{
 					ModelName: "compact-manual-base",
 					Config: model.ModelPricingConfig{
@@ -493,8 +502,6 @@ func TestListModelPricingAliasesMatchRuntimeAuthorityAndEffectiveConfig(t *testi
 				require.NoError(t, err)
 			},
 			viewModelName:     "compact-manual-base-openai-compact",
-			runtimeModelName:  "compact-manual-base-openai-compact",
-			runtimeMatchName:  "compact-manual-base-openai-compact",
 			wantAuthority:     model.AuthorityLevelManual,
 			wantEffectiveRate: 6,
 		},
@@ -522,10 +529,6 @@ func TestListModelPricingAliasesMatchRuntimeAuthorityAndEffectiveConfig(t *testi
 			require.NotNil(t, view.EffectiveConfig.Ratio)
 			assert.Equal(t, tc.wantEffectiveRate, *view.EffectiveConfig.Ratio)
 
-			runtimeRatio, found, matchedName := ratio_setting.GetModelRatio(tc.runtimeModelName)
-			require.True(t, found)
-			assert.Equal(t, tc.runtimeMatchName, matchedName)
-			assert.Equal(t, tc.wantEffectiveRate, runtimeRatio)
 		})
 	}
 }
@@ -584,7 +587,7 @@ func TestModelPricingConflictAcknowledgementFlow(t *testing.T) {
 
 	replaceOfficial := func(snapshotID string, ratio float64) {
 		t.Helper()
-		require.NoError(t, model.ReplaceActiveOfficialPricing(snapshotID, "test", []model.OfficialModelPrice{{
+		require.NoError(t, replacePublishedOfficialPricingForTest(t, snapshotID, "test", []model.OfficialModelPrice{{
 			Provider:        OfficialPricingProviderOpenAI,
 			ModelName:       modelName,
 			ModelRatio:      ratio,
@@ -659,10 +662,261 @@ func TestModelPricingConflictAcknowledgementFlow(t *testing.T) {
 	assert.Equal(t, 5.0, *view.EffectiveConfig.Ratio)
 }
 
+func TestSaveModelPricingBatchLocksPointerAcrossCanonicalResolutionAndOfficialBase(t *testing.T) {
+	setupOfficialMetadataServiceTestDB(t)
+	require.NoError(t, replacePublishedOfficialPricingForTest(t, "batch-lock-old", "test", []model.OfficialModelPrice{{
+		Provider: OfficialPricingProviderOpenAI, ModelName: "batch-family-old",
+		ModelRatio: 1, CompletionRatio: 2,
+	}}, model.CatalogModelAlias{
+		NormalizedExpression: "batch-family-alias", MatchKind: model.CatalogAliasMatchExact,
+		CanonicalModelID: "batch-family-old",
+	}))
+	state, err := model.GetPricingRuntimeState()
+	require.NoError(t, err)
+	require.NoError(t, model.DB.Create(&model.OfficialPricingSnapshot{
+		SnapshotID: "batch-lock-new", Status: model.OfficialPricingSnapshotStatusSucceeded,
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.OfficialModelPrice{
+		SnapshotID: "batch-lock-new", Provider: OfficialPricingProviderOpenAI,
+		ModelName: "batch-family-new", ModelRatio: 9, CompletionRatio: 9,
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.CatalogModelAlias{
+		SnapshotID: "batch-lock-new", NormalizedExpression: "batch-family-alias",
+		MatchKind: model.CatalogAliasMatchExact, CanonicalModelID: "batch-family-new",
+	}).Error)
+
+	resolved := make(chan struct{})
+	releaseBatch := make(chan struct{})
+	saveModelPricingBatchAfterCanonicalResolutionTestHook = func() {
+		close(resolved)
+		<-releaseBatch
+	}
+	t.Cleanup(func() { saveModelPricingBatchAfterCanonicalResolutionTestHook = nil })
+
+	batchDone := make(chan error, 1)
+	go func() {
+		batchDone <- model.DB.Transaction(func(tx *gorm.DB) error {
+			_, err := SaveModelPricingBatchTx(tx, ModelPricingBatchRequest{Upserts: []ModelPricingMutation{{
+				ModelName: "batch-family-alias",
+				Config: model.ModelPricingConfig{
+					Mode: model.ModelPricingModePerToken, Ratio: pricingFloat(4),
+				},
+			}}})
+			return err
+		})
+	}()
+	<-resolved
+
+	activationDone := make(chan error, 1)
+	activationWon := false
+	go func() {
+		activationDone <- model.DB.Transaction(func(tx *gorm.DB) error {
+			_, ok, err := model.CompareAndSwapPricingRuntimeRevisionTx(tx, state.Revision, "batch-lock-new")
+			activationWon = ok
+			return err
+		})
+	}()
+	select {
+	case err := <-activationDone:
+		require.FailNow(t, "activation crossed batch authority fence", "%v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(releaseBatch)
+	require.NoError(t, <-batchDone)
+	require.NoError(t, <-activationDone)
+	assert.False(t, activationWon, "activation CAS captured before the batch must lose after the batch revision bump")
+
+	var override model.ModelPricingOverride
+	require.NoError(t, model.DB.Where("model_name = ?", "batch-family-old").First(&override).Error)
+	cfg, valid, err := model.ParseModelPricingConfig(override.PricingConfig)
+	require.NoError(t, err)
+	require.True(t, valid)
+	require.NotNil(t, cfg.CompletionRatio)
+	assert.Equal(t, 2.0, *cfg.CompletionRatio, "official edit base must come from the same pointer generation as canonical resolution")
+	var newFamilyCount int64
+	require.NoError(t, model.DB.Model(&model.ModelPricingOverride{}).Where("model_name = ?", "batch-family-new").Count(&newFamilyCount).Error)
+	assert.Zero(t, newFamilyCount)
+}
+
+func TestSaveModelPricingBatchCanonicalizesOfficialAliasVariantsAsEditBase(t *testing.T) {
+	tests := []struct {
+		name             string
+		includeCanonical bool
+	}{
+		{name: "alias-only official row"},
+		{name: "equal canonical and alias rows collapse", includeCanonical: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setupOfficialMetadataServiceTestDB(t)
+			const canonical = "batch-alias-base-family"
+			const variant = "batch-alias-base-variant"
+			snapshotID := "batch-alias-base-" + strings.ReplaceAll(tt.name, " ", "-")
+			rows := []model.OfficialModelPrice{{
+				Provider: OfficialPricingProviderOpenAI, ModelName: variant,
+				ModelRatio: 1, CompletionRatio: 7,
+			}}
+			if tt.includeCanonical {
+				rows = append(rows, model.OfficialModelPrice{
+					Provider: OfficialPricingProviderOpenAI, ModelName: canonical,
+					ModelRatio: 1, CompletionRatio: 7,
+				})
+			}
+			require.NoError(t, replacePublishedOfficialPricingForTest(t, snapshotID, "test", rows, model.CatalogModelAlias{
+				NormalizedExpression: variant, MatchKind: model.CatalogAliasMatchExact,
+				CanonicalModelID: canonical,
+			}))
+
+			_, err := SaveModelPricingBatch(context.Background(), ModelPricingBatchRequest{Upserts: []ModelPricingMutation{{
+				ModelName: canonical,
+				Config: model.ModelPricingConfig{
+					Mode: model.ModelPricingModePerToken, Ratio: pricingFloat(4),
+				},
+			}}})
+			require.NoError(t, err)
+
+			var override model.ModelPricingOverride
+			require.NoError(t, model.DB.Where("model_name = ?", canonical).First(&override).Error)
+			cfg, valid, err := model.ParseModelPricingConfig(override.PricingConfig)
+			require.NoError(t, err)
+			require.True(t, valid)
+			require.NotNil(t, cfg.CompletionRatio)
+			assert.Equal(t, 7.0, *cfg.CompletionRatio)
+		})
+	}
+}
+
+func TestSaveModelPricingBatchRejectsUnequalOfficialAliasVariants(t *testing.T) {
+	setupOfficialMetadataServiceTestDB(t)
+	const snapshotID = "batch-alias-unequal"
+	const canonical = "batch-alias-unequal-family"
+	const variant = "batch-alias-unequal-variant"
+	require.NoError(t, model.DB.Create(&model.OfficialPricingSnapshot{
+		SnapshotID: snapshotID, Status: model.OfficialPricingSnapshotStatusSucceeded,
+	}).Error)
+	require.NoError(t, model.DB.Create([]model.OfficialModelPrice{
+		{SnapshotID: snapshotID, Provider: OfficialPricingProviderOpenAI, ModelName: canonical, ModelRatio: 1, CompletionRatio: 2},
+		{SnapshotID: snapshotID, Provider: OfficialPricingProviderOpenAI, ModelName: variant, ModelRatio: 9, CompletionRatio: 2},
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.CatalogModelAlias{
+		SnapshotID: snapshotID, NormalizedExpression: variant,
+		MatchKind: model.CatalogAliasMatchExact, CanonicalModelID: canonical,
+	}).Error)
+	require.NoError(t, model.DB.Model(&model.PricingRuntimeState{}).
+		Where("id = ?", model.PricingRuntimeStateSingletonID).
+		Update("active_official_snapshot_id", snapshotID).Error)
+
+	_, err := SaveModelPricingBatch(context.Background(), ModelPricingBatchRequest{Upserts: []ModelPricingMutation{{
+		ModelName: canonical,
+		Config: model.ModelPricingConfig{
+			Mode: model.ModelPricingModePerToken, Ratio: pricingFloat(4),
+		},
+	}}})
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "unequal complete pricing")
+	var count int64
+	require.NoError(t, model.DB.Model(&model.ModelPricingOverride{}).Where("model_name = ?", canonical).Count(&count).Error)
+	assert.Zero(t, count)
+}
+
+func TestSaveModelPricingBatchAcknowledgementRevisionAndRefresh(t *testing.T) {
+	setupOfficialMetadataServiceTestDB(t)
+	const modelName = "gpt-ack-only-revision"
+
+	replaceOfficial := func(snapshotID string, ratio float64) {
+		t.Helper()
+		require.NoError(t, replacePublishedOfficialPricingForTest(t, snapshotID, "test", []model.OfficialModelPrice{{
+			Provider: OfficialPricingProviderOpenAI, ModelName: modelName,
+			ModelRatio: ratio, CompletionRatio: 2,
+		}}))
+	}
+	loadView := func() ModelPricingView {
+		t.Helper()
+		views, err := ListModelPricing(context.Background())
+		require.NoError(t, err)
+		for _, view := range views {
+			if view.ModelName == modelName {
+				return view
+			}
+		}
+		require.FailNow(t, "pricing view not found")
+		return ModelPricingView{}
+	}
+
+	replaceOfficial("ack-only-initial", 1)
+	_, err := SaveModelPricingBatch(context.Background(), ModelPricingBatchRequest{Upserts: []ModelPricingMutation{{
+		ModelName: modelName,
+		Config: model.ModelPricingConfig{
+			Mode: model.ModelPricingModePerToken, Ratio: pricingFloat(4), CompletionRatio: pricingFloat(8),
+		},
+	}}})
+	require.NoError(t, err)
+	replaceOfficial("ack-only-changed", 3)
+	changedHash := loadView().OfficialConfigHash
+	require.NotEmpty(t, changedHash)
+
+	revisionBefore, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	staleGeneration := pricingruntime.Global.Load()
+	_, err = SaveModelPricingBatch(context.Background(), ModelPricingBatchRequest{Acknowledge: []ModelPricingAcknowledgement{{
+		ModelName: modelName, OfficialConfigHash: "stale-hash",
+	}}})
+	require.Error(t, err)
+	revisionAfterStale, revErr := model.GetPricingRuntimeRevision()
+	require.NoError(t, revErr)
+	assert.Equal(t, revisionBefore, revisionAfterStale)
+	assert.Equal(t, staleGeneration, pricingruntime.Global.Load())
+
+	result, err := SaveModelPricingBatch(context.Background(), ModelPricingBatchRequest{Acknowledge: []ModelPricingAcknowledgement{{
+		ModelName: modelName, OfficialConfigHash: changedHash,
+	}}})
+	require.NoError(t, err)
+	assert.Equal(t, 1, result.Acknowledged)
+	assert.Equal(t, revisionBefore+1, result.Revision)
+	assert.Equal(t, result.Revision, pricingruntime.Global.LoadedRevision())
+	loaded := pricingruntime.Global.Load()
+	require.NotNil(t, loaded)
+	assert.Equal(t, changedHash, loaded.Prices[modelName].ReviewedOfficialHash)
+	assert.False(t, loadView().PricingConflict, "acknowledgement must be visible in the published generation")
+
+	replaceOfficial("ack-mixed-changed", 5)
+	mixedHash := loadView().OfficialConfigHash
+	revisionBeforeMixed, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	mixed, err := SaveModelPricingBatch(context.Background(), ModelPricingBatchRequest{
+		Acknowledge: []ModelPricingAcknowledgement{{ModelName: modelName, OfficialConfigHash: mixedHash}},
+		Upserts: []ModelPricingMutation{{
+			ModelName: "ack-mixed-local",
+			Config:    model.ModelPricingConfig{Mode: model.ModelPricingModePerToken, Ratio: pricingFloat(7)},
+		}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, mixed.Acknowledged)
+	assert.Equal(t, 1, mixed.Updated)
+	assert.Equal(t, revisionBeforeMixed+1, mixed.Revision, "acknowledgement must not add a second mixed-batch bump")
+
+	require.NoError(t, model.DB.Create(&model.ModelPricingOverride{
+		ModelName: "invalid-refresh-sentinel", PricingConfig: `{"mode":"per-token","ratio":`,
+		Origin: model.ModelPricingOverrideOriginAdmin,
+	}).Error)
+	revisionBeforeNoop, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	generationBeforeNoop := pricingruntime.Global.Load()
+	noop, err := SaveModelPricingBatch(context.Background(), ModelPricingBatchRequest{Acknowledge: []ModelPricingAcknowledgement{{
+		ModelName: modelName, OfficialConfigHash: mixedHash,
+	}}})
+	require.NoError(t, err, "no-op acknowledgement must not attempt a runtime refresh")
+	assert.Zero(t, noop.Acknowledged)
+	revisionAfterNoop, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	assert.Equal(t, revisionBeforeNoop, revisionAfterNoop)
+	assert.Equal(t, generationBeforeNoop, pricingruntime.Global.Load())
+}
+
 func TestModelPricingConflictDoesNotRepeatForExpandedAliases(t *testing.T) {
 	setupOfficialMetadataServiceTestDB(t)
 	modelName := "gemini-2.5-flash"
-	require.NoError(t, model.ReplaceActiveOfficialPricing("pricing-conflict-alias-initial", "test", []model.OfficialModelPrice{{
+	require.NoError(t, replacePublishedOfficialPricingForTest(t, "pricing-conflict-alias-initial", "test", []model.OfficialModelPrice{{
 		Provider:        OfficialPricingProviderGemini,
 		ModelName:       modelName,
 		ModelRatio:      1,
@@ -676,7 +930,7 @@ func TestModelPricingConflictDoesNotRepeatForExpandedAliases(t *testing.T) {
 		},
 	}}})
 	require.NoError(t, err)
-	require.NoError(t, model.ReplaceActiveOfficialPricing("pricing-conflict-alias-changed", "test", []model.OfficialModelPrice{{
+	require.NoError(t, replacePublishedOfficialPricingForTest(t, "pricing-conflict-alias-changed", "test", []model.OfficialModelPrice{{
 		Provider:        OfficialPricingProviderGemini,
 		ModelName:       modelName,
 		ModelRatio:      2,

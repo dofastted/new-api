@@ -7,7 +7,6 @@ import (
 
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/pricingruntime"
-	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -262,8 +261,8 @@ func TestActivateAndPublish_PostCommitPublishFailureKeepsPending(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, publishCommittedCatalogGeneration(oldAct.CommittedRevision, oldAct.SnapshotID, oldAct.RunID))
 	assert.Equal(t, oldAct.CommittedRevision, pricingruntime.Global.LoadedRevision())
-	_, oldLegacyOK := ratio_setting.GetOfficialModelRatio("gpt-old-keep")
-	require.True(t, oldLegacyOK)
+	_, oldPublished := pricingruntime.Global.Load().Prices["gpt-old-keep"]
+	require.True(t, oldPublished)
 
 	catalogPublishTestHook = func(gen *pricingruntime.PricingGeneration) error {
 		return fmt.Errorf("injected post-commit publish failure")
@@ -312,11 +311,11 @@ func TestActivateAndPublish_PostCommitPublishFailureKeepsPending(t *testing.T) {
 	_, newInShadow := loaded.Prices["gpt-new-pending"]
 	assert.False(t, newInShadow)
 
-	// Legacy maps also remain old (no LoadActive while pending).
-	_, oldStill := ratio_setting.GetOfficialModelRatio("gpt-old-keep")
+	// Memory remains on the complete old generation while publish is pending.
+	_, oldStill := pricingruntime.Global.Load().Prices["gpt-old-keep"]
 	assert.True(t, oldStill)
-	_, newLegacy := ratio_setting.GetOfficialModelRatio("gpt-new-pending")
-	assert.False(t, newLegacy)
+	_, newInMemory := pricingruntime.Global.Load().Prices["gpt-new-pending"]
+	assert.False(t, newInMemory)
 
 	var run model.CatalogSyncRun
 	require.NoError(t, model.DB.Where("run_id = ?", "cr_pending_pub").First(&run).Error)
@@ -373,9 +372,9 @@ func TestRunCatalogSync_PublishPendingIsTypedAndRecoverable(t *testing.T) {
 	require.NoError(t, model.DB.Where("run_id = ?", "cr_typed_pending").First(&run).Error)
 	assert.Equal(t, model.CatalogSyncRunStatusSucceeded, run.Status)
 
-	// Legacy maps advanced only after successful recovery publish.
-	officialCopy := ratio_setting.GetOfficialModelRatioCopy()
-	assert.NotEmpty(t, officialCopy)
+	loaded := pricingruntime.Global.Load()
+	require.NotNil(t, loaded)
+	assert.NotEmpty(t, loaded.Prices)
 }
 
 func TestActivateAndPublish_ProspectiveEqualsExactRebuild(t *testing.T) {
@@ -762,4 +761,34 @@ func TestRollbackCatalogGeneration_StillPublishesGreaterRevision(t *testing.T) {
 	assert.Greater(t, out.Activation.CommittedRevision, a2.CommittedRevision)
 	assert.Equal(t, out.Activation.CommittedRevision, pricingruntime.Global.LoadedRevision())
 	assert.Equal(t, out.Activation.SnapshotID, pricingruntime.Global.Load().OfficialSnapshotID)
+}
+
+func TestPublishPreparedCatalogGenerationPublishesOfficialPrices(t *testing.T) {
+	setupOfficialMetadataServiceTestDB(t)
+
+	revision, err := model.GetPricingRuntimeRevision()
+	require.NoError(t, err)
+	activation, err := model.ActivateCatalogGeneration(model.CatalogActivationInput{
+		SnapshotID: "op_compat_retry", RunID: "cr_compat_retry", ExpectedRevision: revision,
+		Prices: []model.OfficialModelPrice{{
+			Provider: OfficialPricingProviderOpenAI, ModelName: "gpt-compat-retry",
+			ModelRatio: 3, CompletionRatio: 4, Lifecycle: model.OfficialPriceLifecycleFresh,
+		}},
+		Aliases: []model.CatalogModelAlias{{
+			NormalizedExpression: "gpt-compat-retry", MatchKind: model.CatalogAliasMatchExact,
+			CanonicalModelID: "gpt-compat-retry", Provider: OfficialPricingProviderOpenAI,
+		}},
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, publishCommittedCatalogGeneration(activation.CommittedRevision, activation.SnapshotID, activation.RunID))
+	loaded := pricingruntime.Global.Load()
+	require.NotNil(t, loaded)
+	assert.Equal(t, activation.CommittedRevision, loaded.Revision)
+	price, found := loaded.Prices["gpt-compat-retry"]
+	require.True(t, found)
+	assert.Equal(t, pricingruntime.AuthorityOfficial, price.Authority)
+	var run model.CatalogSyncRun
+	require.NoError(t, model.DB.Where("run_id = ?", activation.RunID).First(&run).Error)
+	assert.Equal(t, model.CatalogSyncRunStatusSucceeded, run.Status)
 }

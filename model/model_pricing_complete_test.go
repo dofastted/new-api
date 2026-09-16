@@ -4,6 +4,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/QuantumNous/new-api/pkg/pricingruntime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -11,6 +12,9 @@ import (
 
 func prepareCompleteLocalPriceTest(t *testing.T) {
 	t.Helper()
+	previousStore := pricingruntime.Global.SnapshotForTest()
+	pricingruntime.Global.ClearForTest()
+	t.Cleanup(func() { pricingruntime.Global.RestoreForTest(previousStore) })
 	require.NoError(t, DB.AutoMigrate(
 		&Model{},
 		&Vendor{},
@@ -27,6 +31,9 @@ func prepareCompleteLocalPriceTest(t *testing.T) {
 	require.NoError(t, DB.Where("1 = 1").Delete(&OfficialModelPrice{}).Error)
 	require.NoError(t, DB.Where("1 = 1").Delete(&CatalogModelAlias{}).Error)
 	require.NoError(t, DB.Where("1 = 1").Delete(&OfficialPricingSnapshot{}).Error)
+	require.NoError(t, DB.Model(&PricingRuntimeState{}).
+		Where("id = ?", PricingRuntimeStateSingletonID).
+		Updates(map[string]any{"active_official_snapshot_id": "", "revision": int64(0)}).Error)
 }
 
 func TestCompleteModelPricingConfigRejectsSparsePerToken(t *testing.T) {
@@ -231,9 +238,9 @@ func TestSparseWriteRejectedWithoutAllowSparse(t *testing.T) {
 		_, err := WriteLocalCompletePriceTx(tx, LocalPriceWriteOptions{
 			CanonicalModelID: "bad-mode-mix",
 			Config: ModelPricingConfig{
-				Mode:        ModelPricingModePerRequest,
-				Price:       floatPtr(1),
-				Ratio:       floatPtr(2), // illegal for complete per-request after normalize strips? Normalize strips extras for per-request.
+				Mode:  ModelPricingModePerRequest,
+				Price: floatPtr(1),
+				Ratio: floatPtr(2), // illegal for complete per-request after normalize strips? Normalize strips extras for per-request.
 			},
 			AllowSparse: false,
 		})
@@ -299,6 +306,11 @@ func TestWriteLocalCompletePriceRejectsAliasAndNoOpsUnchanged(t *testing.T) {
 		CanonicalModelID:     "gpt-canonical-write",
 		Source:               CatalogAliasSourceOfficial,
 	}).Error)
+	require.NoError(t, DB.Create(&OfficialModelPrice{
+		SnapshotID: snapshotID, Provider: "openai", ModelName: "gpt-canonical-write",
+		ModelRatio: 1, CompletionRatio: 2,
+	}).Error)
+	require.NoError(t, RefreshPricingRuntime())
 
 	complete, err := NormalizeCompleteModelPricingConfig(ModelPricingConfig{
 		Mode:            ModelPricingModePerToken,

@@ -12,7 +12,6 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
@@ -33,6 +32,7 @@ type modelListErrorResponse struct {
 
 func setupModelListControllerTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
+	isolateModelListPricingRuntime(t)
 
 	initModelListColumnNames(t)
 
@@ -91,33 +91,6 @@ func initModelListColumnNames(t *testing.T) {
 	}
 }
 
-func withTieredBillingConfig(t *testing.T, modes map[string]string, exprs map[string]string) {
-	t.Helper()
-
-	saved := map[string]string{}
-	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
-		if strings.HasPrefix(key, "billing_setting.") {
-			saved[key] = value
-		}
-		return nil
-	}))
-	t.Cleanup(func() {
-		require.NoError(t, config.GlobalConfig.LoadFromDB(saved))
-		model.InvalidatePricingCache()
-	})
-
-	modeBytes, err := common.Marshal(modes)
-	require.NoError(t, err)
-	exprBytes, err := common.Marshal(exprs)
-	require.NoError(t, err)
-
-	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
-		"billing_setting.billing_mode": string(modeBytes),
-		"billing_setting.billing_expr": string(exprBytes),
-	}))
-	model.InvalidatePricingCache()
-}
-
 func withSelfUseModeDisabled(t *testing.T) {
 	t.Helper()
 
@@ -169,16 +142,13 @@ func pricingByModelName(pricings []model.Pricing) map[string]model.Pricing {
 
 func TestListModelsIncludesTieredBillingModel(t *testing.T) {
 	withSelfUseModeDisabled(t)
-	withTieredBillingConfig(t, map[string]string{
-		"zz-tiered-visible-model":      "tiered_expr",
-		"zz-tiered-empty-expr-model":   "tiered_expr",
-		"zz-tiered-missing-expr-model": "tiered_expr",
-	}, map[string]string{
-		"zz-tiered-visible-model":    `tier("base", p * 1 + c * 2)`,
-		"zz-tiered-empty-expr-model": "   ",
-	})
-
 	db := setupModelListControllerTestDB(t)
+	publishModelListPricingGeneration(t, map[string]string{
+		"zz-tiered-visible-model":      `{"schema_version":1,"mode":"tiered_expr","billing_expr":"tier(\"base\", p * 1 + c * 2)"}`,
+		"zz-tiered-empty-expr-model":   "",
+		"zz-tiered-missing-expr-model": "",
+		"zz-unpriced-model":            "",
+	})
 	require.NoError(t, db.Create(&model.User{
 		Id:       1001,
 		Username: "model-list-user",
@@ -212,28 +182,20 @@ func TestListModelsIncludesTieredBillingModel(t *testing.T) {
 	require.Equal(t, "tiered_expr", visiblePricing.BillingMode)
 	require.NotEmpty(t, visiblePricing.BillingExpr)
 
-	emptyExprPricing, ok := pricingByName["zz-tiered-empty-expr-model"]
-	require.True(t, ok)
-	require.Empty(t, emptyExprPricing.BillingMode)
-	require.Empty(t, emptyExprPricing.BillingExpr)
-
-	missingExprPricing, ok := pricingByName["zz-tiered-missing-expr-model"]
-	require.True(t, ok)
-	require.Empty(t, missingExprPricing.BillingMode)
-	require.Empty(t, missingExprPricing.BillingExpr)
+	require.NotContains(t, pricingByName, "zz-tiered-empty-expr-model")
+	require.NotContains(t, pricingByName, "zz-tiered-missing-expr-model")
+	require.NotContains(t, pricingByName, "zz-unpriced-model")
 }
 
 func TestListModelsTokenLimitIncludesTieredBillingModel(t *testing.T) {
 	withSelfUseModeDisabled(t)
-	withTieredBillingConfig(t, map[string]string{
-		"zz-token-tiered-visible-model":      "tiered_expr",
-		"zz-token-tiered-empty-expr-model":   "tiered_expr",
-		"zz-token-tiered-missing-expr-model": "tiered_expr",
-	}, map[string]string{
-		"zz-token-tiered-visible-model":    `tier("base", p * 1 + c * 2)`,
-		"zz-token-tiered-empty-expr-model": "",
-	})
 	setupModelListControllerTestDB(t)
+	publishModelListPricingGeneration(t, map[string]string{
+		"zz-token-tiered-visible-model":      `{"schema_version":1,"mode":"tiered_expr","billing_expr":"tier(\"base\", p * 1 + c * 2)"}`,
+		"zz-token-tiered-empty-expr-model":   "",
+		"zz-token-tiered-missing-expr-model": "",
+		"zz-token-unpriced-model":            "",
+	})
 
 	recorder := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(recorder)
@@ -259,6 +221,10 @@ func TestListModelsTokenLimitIncludesTieredBillingModel(t *testing.T) {
 func TestListModelsAutoIncludesAllProviderAutoRuleGroups(t *testing.T) {
 	withSelfUseModeEnabled(t)
 	db := setupModelListControllerTestDB(t)
+	publishModelListPricingGeneration(t, map[string]string{
+		"gpt-5.5":  modelListTestPerRequestConfig,
+		"grok-4.3": modelListTestPerRequestConfig,
+	})
 	require.NoError(t, db.Create(&[]model.ProviderGroup{
 		{Name: "codex-completions", DisplayName: "Codex Completions", Status: model.ProviderGroupStatusEnabled},
 		{Name: "grok", DisplayName: "Grok", Status: model.ProviderGroupStatusEnabled},
@@ -288,6 +254,10 @@ func TestListModelsAutoIncludesAllProviderAutoRuleGroups(t *testing.T) {
 func TestListModelsAutoAppliesProviderFamilyFilters(t *testing.T) {
 	withSelfUseModeEnabled(t)
 	db := setupModelListControllerTestDB(t)
+	publishModelListPricingGeneration(t, map[string]string{
+		"gpt-5.5":     modelListTestPerRequestConfig,
+		"gpt-5.5-pro": modelListTestPerRequestConfig,
+	})
 	require.NoError(t, db.Create(&[]model.ProviderGroup{
 		{Name: "codex-completions", DisplayName: "Codex Completions", Status: model.ProviderGroupStatusEnabled},
 		{Name: "codex-pro", DisplayName: "Codex Pro", Status: model.ProviderGroupStatusEnabled},
@@ -330,6 +300,9 @@ func TestListModelsAutoAppliesProviderFamilyFilters(t *testing.T) {
 func TestListModelsDirectProviderFamilyGroupRequiresMatchingClient(t *testing.T) {
 	withSelfUseModeEnabled(t)
 	db := setupModelListControllerTestDB(t)
+	publishModelListPricingGeneration(t, map[string]string{
+		"gpt-5.5-pro": modelListTestPerRequestConfig,
+	})
 	require.NoError(t, db.Create(&model.Ability{Group: "codex-pro", Model: "gpt-5.5-pro", ChannelId: 26, Enabled: true}).Error)
 
 	recorder := httptest.NewRecorder()
@@ -350,6 +323,10 @@ func TestListModelsDirectProviderFamilyGroupRequiresMatchingClient(t *testing.T)
 func TestListModelsDirectProviderGroupUsesOnlyThatGroup(t *testing.T) {
 	withSelfUseModeEnabled(t)
 	db := setupModelListControllerTestDB(t)
+	publishModelListPricingGeneration(t, map[string]string{
+		"gpt-5.5":  modelListTestPerRequestConfig,
+		"grok-4.3": modelListTestPerRequestConfig,
+	})
 	require.NoError(t, db.Create(&[]model.Ability{
 		{Group: "grok", Model: "grok-4.3", ChannelId: 37, Enabled: true},
 		{Group: "codex-completions", Model: "gpt-5.5", ChannelId: 25, Enabled: true},
@@ -371,6 +348,9 @@ func TestListModelsDirectProviderGroupUsesOnlyThatGroup(t *testing.T) {
 func TestListModelsAutoMergesDuplicateModelIDs(t *testing.T) {
 	withSelfUseModeEnabled(t)
 	db := setupModelListControllerTestDB(t)
+	publishModelListPricingGeneration(t, map[string]string{
+		"shared-model": modelListTestPerRequestConfig,
+	})
 	require.NoError(t, db.Create(&[]model.ProviderGroup{
 		{Name: "codex-completions", DisplayName: "Codex Completions", Status: model.ProviderGroupStatusEnabled},
 		{Name: "grok", DisplayName: "Grok", Status: model.ProviderGroupStatusEnabled},

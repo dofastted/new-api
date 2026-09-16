@@ -12,6 +12,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/pricingruntime"
 )
 
 // Provider candidate statuses for Catalog Sync validation.
@@ -29,21 +30,21 @@ const CatalogSuspectDropThreshold = 0.5
 
 // CatalogProviderCandidate is one immutable per-provider fetch/parse outcome.
 type CatalogProviderCandidate struct {
-	Provider               string                 `json:"provider"`
-	Status                 string                 `json:"status"`
-	SourceURL              string                 `json:"source_url,omitempty"`
-	RawCount               int                    `json:"raw_count"`
-	NormalizedCount        int                    `json:"normalized_count"`
-	ContentHash            string                 `json:"content_hash,omitempty"`
-	PreviousSuccessCount   int                    `json:"previous_success_count"`
-	PreviousSuccessHash    string                 `json:"previous_success_hash,omitempty"`
-	BaselineRevision       int64                  `json:"baseline_revision,omitempty"`
-	Error                  string                 `json:"error,omitempty"`
-	Suspect                bool                   `json:"suspect,omitempty"`
-	ApprovalMatched        bool                   `json:"approval_matched,omitempty"`
-	ApprovalActor          string                 `json:"approval_actor,omitempty"`
-	Entries                []OfficialTokenPricing `json:"-"`
-	Rows                   []model.OfficialModelPrice `json:"-"`
+	Provider             string                     `json:"provider"`
+	Status               string                     `json:"status"`
+	SourceURL            string                     `json:"source_url,omitempty"`
+	RawCount             int                        `json:"raw_count"`
+	NormalizedCount      int                        `json:"normalized_count"`
+	ContentHash          string                     `json:"content_hash,omitempty"`
+	PreviousSuccessCount int                        `json:"previous_success_count"`
+	PreviousSuccessHash  string                     `json:"previous_success_hash,omitempty"`
+	BaselineRevision     int64                      `json:"baseline_revision,omitempty"`
+	Error                string                     `json:"error,omitempty"`
+	Suspect              bool                       `json:"suspect,omitempty"`
+	ApprovalMatched      bool                       `json:"approval_matched,omitempty"`
+	ApprovalActor        string                     `json:"approval_actor,omitempty"`
+	Entries              []OfficialTokenPricing     `json:"-"`
+	Rows                 []model.OfficialModelPrice `json:"-"`
 }
 
 // CatalogCandidateManifest is the validated, immutable candidate set before activation.
@@ -71,12 +72,12 @@ type CatalogCandidateManifest struct {
 
 // CatalogSuspectApproval is the exact one-use approval binding for a suspect drop.
 type CatalogSuspectApproval struct {
-	Provider     string
-	CandidateHash string
-	OldCount     int
-	NewCount     int
+	Provider         string
+	CandidateHash    string
+	OldCount         int
+	NewCount         int
 	BaselineRevision int64
-	Actor        string
+	Actor            string
 }
 
 // BuildCatalogCandidateManifest fetches, normalizes, carries, and validates the
@@ -765,6 +766,7 @@ func validateAliasConflicts(aliases []model.CatalogModelAlias) error {
 		kind string
 	}
 	seen := map[key]string{}
+	patterns := make([]pricingruntime.AliasBinding, 0, len(aliases))
 	for _, alias := range aliases {
 		k := key{
 			expr: strings.ToLower(strings.TrimSpace(alias.NormalizedExpression)),
@@ -778,8 +780,16 @@ func validateAliasConflicts(aliases []model.CatalogModelAlias) error {
 			return fmt.Errorf("alias %q maps to multiple canonicals: %s and %s", k.expr, prev, canonical)
 		}
 		seen[k] = canonical
+		if k.kind == model.CatalogAliasMatchPattern {
+			patterns = append(patterns, pricingruntime.AliasBinding{
+				Expression:       k.expr,
+				MatchKind:        pricingruntime.MatchPattern,
+				CanonicalModelID: canonical,
+				Precedence:       alias.Precedence,
+			})
+		}
 	}
-	return nil
+	return pricingruntime.ValidatePatternAliasOverlaps(patterns)
 }
 
 func generateOfficialAliases(snapshotID string, row model.OfficialModelPrice) []model.CatalogModelAlias {
@@ -873,21 +883,21 @@ func collectSuspectProviders(providers []CatalogProviderCandidate) []string {
 
 func providerRowsContentHash(rows []model.OfficialModelPrice) string {
 	type rowHash struct {
-		Model                  string   `json:"model"`
-		Provider               string   `json:"provider"`
-		Input                  float64  `json:"input"`
-		Output                 float64  `json:"output"`
-		CacheRead              *float64 `json:"cache_read,omitempty"`
-		CacheWrite             *float64 `json:"cache_write,omitempty"`
-		CacheWrite5m           *float64 `json:"cache_write_5m,omitempty"`
-		CacheWrite1h           *float64 `json:"cache_write_1h,omitempty"`
-		ModelRatio             float64  `json:"model_ratio"`
-		CompletionRatio        float64  `json:"completion_ratio"`
-		CacheRatio             *float64 `json:"cache_ratio,omitempty"`
-		CreateCacheRatio       *float64 `json:"create_cache_ratio,omitempty"`
-		CreateCache5mRatio     *float64 `json:"create_cache_5m_ratio,omitempty"`
-		CreateCache1hRatio     *float64 `json:"create_cache_1h_ratio,omitempty"`
-		SourceURL              string   `json:"source_url,omitempty"`
+		Model              string   `json:"model"`
+		Provider           string   `json:"provider"`
+		Input              float64  `json:"input"`
+		Output             float64  `json:"output"`
+		CacheRead          *float64 `json:"cache_read,omitempty"`
+		CacheWrite         *float64 `json:"cache_write,omitempty"`
+		CacheWrite5m       *float64 `json:"cache_write_5m,omitempty"`
+		CacheWrite1h       *float64 `json:"cache_write_1h,omitempty"`
+		ModelRatio         float64  `json:"model_ratio"`
+		CompletionRatio    float64  `json:"completion_ratio"`
+		CacheRatio         *float64 `json:"cache_ratio,omitempty"`
+		CreateCacheRatio   *float64 `json:"create_cache_ratio,omitempty"`
+		CreateCache5mRatio *float64 `json:"create_cache_5m_ratio,omitempty"`
+		CreateCache1hRatio *float64 `json:"create_cache_1h_ratio,omitempty"`
+		SourceURL          string   `json:"source_url,omitempty"`
 	}
 	items := make([]rowHash, 0, len(rows))
 	for _, row := range rows {

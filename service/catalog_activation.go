@@ -12,7 +12,7 @@ import (
 )
 
 // ErrCatalogPublishPending is returned when the primary DB activation committed
-// successfully but shadow (and legacy map) publication has not finished.
+// successfully but shadow publication has not finished.
 // Callers MUST leave the catalog run at committed_publish_pending so recovery
 // can publish-only without refetch/recommit. Outer system tasks may surface a
 // retryable failure for the task row without rewriting the catalog run.
@@ -41,7 +41,7 @@ type CatalogActivationPublishResult struct {
 // pointer/prices/aliases/baselines/approval/drafts/revision/run. After commit it
 // binds the prevalidated payload to the new revision and atomically publishes.
 // Publish failure leaves DB at committed_publish_pending and keeps the previous
-// complete memory generation (shadow + legacy maps) intact.
+// complete memory generation intact.
 func ActivateAndPublishCatalogGeneration(manifest *CatalogCandidateManifest, req CatalogSyncRequest, sources []OfficialPricingSource) (*CatalogActivationPublishResult, error) {
 	if manifest == nil {
 		return nil, fmt.Errorf("candidate manifest is required")
@@ -87,7 +87,7 @@ func ActivateAndPublishCatalogGeneration(manifest *CatalogCandidateManifest, req
 	if err := publishPreparedCatalogGeneration(prospective, activation.RunID); err != nil {
 		out.PublishError = err.Error()
 		common.SysLog(fmt.Sprintf("catalog generation %s committed revision=%d but shadow publish failed: %v", activation.SnapshotID, activation.CommittedRevision, err))
-		// Old memory pointer + legacy maps remain; recovery will publish-only.
+		// Old memory pointer remains; recovery will publish-only.
 		return out, nil
 	}
 	out.Published = true
@@ -151,8 +151,8 @@ func catalogActivationInputFromManifest(manifest *CatalogCandidateManifest, req 
 }
 
 // publishPreparedCatalogGeneration publishes an already-validated generation,
-// advances loaded revision + legacy official maps only after shadow success, and
-// marks the run succeeded. Used by the post-commit hot path and recovery.
+// advances loaded revision only after shadow success, and marks the run
+// succeeded. Used by the post-commit hot path and recovery.
 // After a successful publish it rechecks the DB active pointer; if a concurrent
 // activation advanced active, it immediately publishes the current active so
 // memory never remains stuck on a just-superseded generation.
@@ -171,18 +171,7 @@ func publishPreparedCatalogGeneration(gen *pricingruntime.PricingGeneration, run
 	// Post-publish active recheck: concurrent activation may have advanced DB.
 	if err := alignShadowToActiveAfterPublish(gen); err != nil {
 		common.SysLog(fmt.Sprintf("post-publish active align after revision=%d: %v", gen.Revision, err))
-		// Memory may still hold gen; surface error so recovery retries active.
-		// Do not mark the run succeeded until maps/revision are consistent.
 		return fmt.Errorf("post-publish active align: %w", err)
-	}
-	loadedRev := pricingruntime.Global.LoadedRevision()
-	// Advance legacy loaded revision only after successful shadow publish/align.
-	if err := model.MarkPricingRuntimeLoadedRevision(loadedRev); err != nil {
-		common.SysLog(fmt.Sprintf("mark loaded revision %d after publish: %v", loadedRev, err))
-	}
-	// Compatibility maps (Phase F still required): only after complete new shadow.
-	if err := model.LoadActiveOfficialPricingIntoRuntime(); err != nil {
-		return fmt.Errorf("legacy official maps after shadow publish: %w", err)
 	}
 	if strings.TrimSpace(runID) != "" {
 		if err := model.MarkCatalogSyncRunSucceeded(runID, gen.Revision); err != nil {
@@ -245,14 +234,9 @@ func RecoverCommittedCatalogPublications(ctx context.Context) (int, error) {
 			continue
 		}
 
-		// Memory already holds this exact generation: finish run + legacy maps.
+		// Memory already holds this exact generation: finish the run.
 		if loaded := pricingruntime.Global.Load(); loaded != nil &&
-			loaded.Revision == run.CommittedPricingRevision &&
-			strings.TrimSpace(loaded.OfficialSnapshotID) == strings.TrimSpace(run.CommittedSnapshotID) {
-			if err := model.LoadActiveOfficialPricingIntoRuntime(); err != nil {
-				errs = append(errs, err)
-				continue
-			}
+			loaded.Revision == run.CommittedPricingRevision {
 			if err := model.MarkCatalogSyncRunSucceeded(run.RunID, run.CommittedPricingRevision); err != nil {
 				errs = append(errs, err)
 				continue
@@ -260,9 +244,6 @@ func RecoverCommittedCatalogPublications(ctx context.Context) (int, error) {
 			recovered++
 			continue
 		}
-
-		// Memory already newer than this still-active pending run: never
-		// downgrade. Leave pending for a later pass; store would also reject.
 		if pricingruntime.Global.LoadedRevision() > run.CommittedPricingRevision {
 			common.SysLog(fmt.Sprintf(
 				"catalog run %s refuse memory downgrade: loaded=%d committed=%d active_match=true",
@@ -370,6 +351,9 @@ func publishActiveGenerationBestEffort(active *model.PricingRuntimeState) error 
 	if loaded := pricingruntime.Global.Load(); loaded != nil &&
 		loaded.Revision == active.Revision &&
 		strings.TrimSpace(loaded.OfficialSnapshotID) == snapshotID {
+		if err := model.MarkPricingRuntimeLoadedRevision(active.Revision); err != nil {
+			common.SysLog(fmt.Sprintf("mark loaded revision %d after active align: %v", active.Revision, err))
+		}
 		return nil
 	}
 	gen, err := model.BuildShadowPricingGenerationExact(active.Revision, snapshotID)
@@ -385,9 +369,6 @@ func publishActiveGenerationBestEffort(active *model.PricingRuntimeState) error 
 	}
 	if err := model.MarkPricingRuntimeLoadedRevision(gen.Revision); err != nil {
 		common.SysLog(fmt.Sprintf("mark loaded revision %d after active align: %v", gen.Revision, err))
-	}
-	if err := model.LoadActiveOfficialPricingIntoRuntime(); err != nil {
-		return err
 	}
 	return nil
 }

@@ -12,7 +12,7 @@ func TestPlanOrphanOverrideCleanupKeepsCatalogAndRegistry(t *testing.T) {
 	setupOfficialMetadataServiceTestDB(t)
 
 	ratio := 2.0
-	cfg := model.ModelPricingConfig{Mode: model.ModelPricingModePerToken, Ratio: &ratio}
+	cfg := completePricingConfigForTest(t, model.ModelPricingConfig{Mode: model.ModelPricingModePerToken, Ratio: &ratio})
 	require.NoError(t, model.UpsertModelPricingOverrideTx(model.DB, "keep-registry-model", cfg, model.ModelPricingOverrideOriginLegacyOption))
 	require.NoError(t, model.UpsertModelPricingOverrideTx(model.DB, "orphan-legacy-model", cfg, model.ModelPricingOverrideOriginLegacyOption))
 	require.NoError(t, model.UpsertModelPricingOverrideTx(model.DB, "orphan-admin-model", cfg, model.ModelPricingOverrideOriginAdmin))
@@ -60,7 +60,7 @@ func TestApplyOrphanOverrideCleanupFailClosedNeverDeletes(t *testing.T) {
 	setupOfficialMetadataServiceTestDB(t)
 
 	ratio := 4.0
-	cfg := model.ModelPricingConfig{Mode: model.ModelPricingModePerToken, Ratio: &ratio}
+	cfg := completePricingConfigForTest(t, model.ModelPricingConfig{Mode: model.ModelPricingModePerToken, Ratio: &ratio})
 	require.NoError(t, model.UpsertModelPricingOverrideTx(model.DB, "pure-orphan-a", cfg, model.ModelPricingOverrideOriginLegacyOption))
 	require.NoError(t, model.UpsertModelPricingOverrideTx(model.DB, "pure-orphan-b", cfg, model.ModelPricingOverrideOriginAdmin))
 
@@ -111,9 +111,10 @@ func countDeletedOrphans(before, after []model.ModelPricingOverride) int {
 func TestBuildPricingResolverHidesOrphansWhenRequested(t *testing.T) {
 	setupOfficialMetadataServiceTestDB(t)
 	ratio := 3.0
-	cfg := model.ModelPricingConfig{Mode: model.ModelPricingModePerToken, Ratio: &ratio}
+	cfg := completePricingConfigForTest(t, model.ModelPricingConfig{Mode: model.ModelPricingModePerToken, Ratio: &ratio})
 	require.NoError(t, model.UpsertModelPricingOverrideTx(model.DB, "pure-orphan-override", cfg, model.ModelPricingOverrideOriginLegacyOption))
 	require.NoError(t, model.DB.Create(&model.OfficialModelPrice{
+		SnapshotID:     "op_orphan_resolver",
 		Provider:        OfficialPricingProviderOpenAI,
 		ModelName:       "catalog-model",
 		SourceURL:       OfficialPricingOpenAIURL,
@@ -121,6 +122,10 @@ func TestBuildPricingResolverHidesOrphansWhenRequested(t *testing.T) {
 		CompletionRatio: 2,
 		Active:          true,
 	}).Error)
+	require.NoError(t, model.DB.Model(&model.PricingRuntimeState{}).
+		Where("id = ?", model.PricingRuntimeStateSingletonID).
+		Update("active_official_snapshot_id", "op_orphan_resolver").Error)
+	require.NoError(t, model.RefreshPricingRuntime())
 
 	core, err := BuildPricingResolver(PricingResolveOptions{IncludeOrphans: false})
 	require.NoError(t, err)

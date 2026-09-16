@@ -9,32 +9,39 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/setting/billing_setting"
-	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/pkg/pricingruntime"
 	"github.com/QuantumNous/new-api/types"
 )
 
 type Pricing struct {
-	ModelName              string                  `json:"model_name"`
-	Description            string                  `json:"description,omitempty"`
-	Icon                   string                  `json:"icon,omitempty"`
-	Tags                   string                  `json:"tags,omitempty"`
-	VendorID               int                     `json:"vendor_id,omitempty"`
-	QuotaType              int                     `json:"quota_type"`
-	ModelRatio             float64                 `json:"model_ratio"`
-	ModelPrice             float64                 `json:"model_price"`
-	OwnerBy                string                  `json:"owner_by"`
-	CompletionRatio        float64                 `json:"completion_ratio"`
-	CacheRatio             *float64                `json:"cache_ratio,omitempty"`
-	CreateCacheRatio       *float64                `json:"create_cache_ratio,omitempty"`
-	ImageRatio             *float64                `json:"image_ratio,omitempty"`
-	AudioRatio             *float64                `json:"audio_ratio,omitempty"`
-	AudioCompletionRatio   *float64                `json:"audio_completion_ratio,omitempty"`
-	EnableGroup            []string                `json:"enable_groups"`
-	SupportedEndpointTypes []constant.EndpointType `json:"supported_endpoint_types"`
-	BillingMode            string                  `json:"billing_mode,omitempty"`
-	BillingExpr            string                  `json:"billing_expr,omitempty"`
-	PricingVersion         string                  `json:"pricing_version,omitempty"`
+	CanonicalModelID       string                   `json:"canonical_model_id"`
+	Authority              pricingruntime.Authority `json:"authority"`
+	ConfigHash             string                   `json:"config_hash"`
+	PolicyHash             string                   `json:"policy_hash,omitempty"`
+	PricingRevision        int64                    `json:"pricing_revision"`
+	OfficialSnapshotID     string                   `json:"official_snapshot_id,omitempty"`
+	ModelName              string                   `json:"model_name"`
+	Description            string                   `json:"description,omitempty"`
+	Icon                   string                   `json:"icon,omitempty"`
+	Tags                   string                   `json:"tags,omitempty"`
+	VendorID               int                      `json:"vendor_id,omitempty"`
+	QuotaType              int                      `json:"quota_type"`
+	ModelRatio             float64                  `json:"model_ratio"`
+	ModelPrice             float64                  `json:"model_price"`
+	OwnerBy                string                   `json:"owner_by"`
+	CompletionRatio        float64                  `json:"completion_ratio"`
+	CacheRatio             *float64                 `json:"cache_ratio,omitempty"`
+	CreateCacheRatio       *float64                 `json:"create_cache_ratio,omitempty"`
+	CreateCache5mRatio     *float64                 `json:"create_cache_5m_ratio,omitempty"`
+	CreateCache1hRatio     *float64                 `json:"create_cache_1h_ratio,omitempty"`
+	ImageRatio             *float64                 `json:"image_ratio,omitempty"`
+	AudioRatio             *float64                 `json:"audio_ratio,omitempty"`
+	AudioCompletionRatio   *float64                 `json:"audio_completion_ratio,omitempty"`
+	EnableGroup            []string                 `json:"enable_groups"`
+	SupportedEndpointTypes []constant.EndpointType  `json:"supported_endpoint_types"`
+	BillingMode            string                   `json:"billing_mode,omitempty"`
+	BillingExpr            string                   `json:"billing_expr,omitempty"`
+	PricingVersion         string                   `json:"pricing_version,omitempty"`
 }
 
 type PricingVendor struct {
@@ -285,11 +292,43 @@ func updatePricing() {
 	}
 
 	pricingMap = make([]Pricing, 0)
+	generation := pricingruntime.Global.Load()
+	if generation == nil {
+		modelEnableGroupsLock.Lock()
+		modelEnableGroups = make(map[string][]string)
+		modelQuotaTypeMap = make(map[string]int)
+		modelEnableGroupsLock.Unlock()
+		lastGetPricingTime = time.Now()
+		return
+	}
+	policyHash := ""
+	if policy, ok := generation.ModifierPolicies[BillingModifierPolicyKeyDefault]; ok {
+		policyHash = policy.PolicyHash
+	}
 	for model, groups := range modelGroupsMap {
+		resolved := generation.Resolve(model)
+		if resolved.Authority == pricingruntime.AuthorityUnpriced {
+			continue
+		}
+		config, ok, err := ParseModelPricingConfig(resolved.ConfigJSON)
+		if err == nil && ok {
+			err = ValidateCompleteModelPricingConfig(config)
+		}
+		if err != nil || !ok {
+			common.SysLog(fmt.Sprintf("skip invalid published pricing projection for %s: %v", model, err))
+			continue
+		}
 		pricing := Pricing{
 			ModelName:              model,
+			CanonicalModelID:       resolved.CanonicalModelID,
+			Authority:              resolved.Authority,
+			ConfigHash:             resolved.ConfigHash,
+			PolicyHash:             policyHash,
+			PricingRevision:        generation.Revision,
+			OfficialSnapshotID:     generation.OfficialSnapshotID,
 			EnableGroup:            groups.Items(),
 			SupportedEndpointTypes: modelSupportEndpointTypes[model],
+			PricingVersion:         generation.BuiltFromInputsHash,
 		}
 
 		// 补充模型元数据（描述、标签、供应商、状态）
@@ -303,53 +342,29 @@ func updatePricing() {
 			pricing.Tags = meta.Tags
 			pricing.VendorID = meta.VendorID
 		}
-		billingMode := ratio_setting.GetMetadataBillingMode(model)
-		billingExpr, billingExprOK := ratio_setting.GetMetadataBillingExpr(model)
-		if billingMode == "" {
-			billingMode = billing_setting.GetBillingMode(model)
-			billingExpr, billingExprOK = billing_setting.GetBillingExpr(model)
-		}
-		usesTieredBilling := billingMode == billing_setting.BillingModeTieredExpr && billingExprOK && strings.TrimSpace(billingExpr) != ""
-		modelPrice, findPrice := ratio_setting.GetModelPrice(model, false)
-		if findPrice {
-			pricing.ModelPrice = modelPrice
+		switch config.Mode {
+		case ModelPricingModePerRequest:
+			pricing.ModelPrice = *config.Price
 			pricing.QuotaType = 1
-		} else {
-			modelRatio, ratioFound, _ := ratio_setting.GetModelRatio(model)
-			if !ratioFound && ratio_setting.OfficialPricingAuthoritative() && !usesTieredBilling {
-				continue
-			}
-			pricing.ModelRatio = modelRatio
-			pricing.CompletionRatio = ratio_setting.GetCompletionRatio(model)
+		case ModelPricingModePerToken:
+			pricing.ModelRatio = *config.Ratio
+			pricing.CompletionRatio = *config.CompletionRatio
+			pricing.CacheRatio = cloneFloatPointer(config.CacheRatio)
+			pricing.CreateCacheRatio = cloneFloatPointer(config.CreateCache5mRatio)
+			pricing.CreateCache5mRatio = cloneFloatPointer(config.CreateCache5mRatio)
+			pricing.CreateCache1hRatio = cloneFloatPointer(config.CreateCache1hRatio)
+			pricing.ImageRatio = cloneFloatPointer(config.ImageRatio)
+			pricing.AudioRatio = cloneFloatPointer(config.AudioRatio)
+			pricing.AudioCompletionRatio = cloneFloatPointer(config.AudioCompletionRatio)
 			pricing.QuotaType = 0
-		}
-		if cacheRatio, ok := ratio_setting.GetCacheRatio(model); ok {
-			pricing.CacheRatio = &cacheRatio
-		}
-		if createCacheRatio, ok := ratio_setting.GetCreateCacheRatio(model); ok {
-			pricing.CreateCacheRatio = &createCacheRatio
-		}
-		if imageRatio, ok := ratio_setting.GetImageRatio(model); ok {
-			pricing.ImageRatio = &imageRatio
-		}
-		if ratio_setting.ContainsAudioRatio(model) {
-			audioRatio := ratio_setting.GetAudioRatio(model)
-			pricing.AudioRatio = &audioRatio
-		}
-		if ratio_setting.ContainsAudioCompletionRatio(model) {
-			audioCompletionRatio := ratio_setting.GetAudioCompletionRatio(model)
-			pricing.AudioCompletionRatio = &audioCompletionRatio
-		}
-		if usesTieredBilling {
-			pricing.BillingMode = billingMode
-			pricing.BillingExpr = billingExpr
+		case ModelPricingModeTieredExpr:
+			pricing.BillingMode = ModelPricingModeTieredExpr
+			pricing.BillingExpr = config.BillingExpr
+			pricing.QuotaType = 0
+		default:
+			continue
 		}
 		pricingMap = append(pricingMap, pricing)
-	}
-
-	// 防止大更新后数据不通用
-	if len(pricingMap) > 0 {
-		pricingMap[0].PricingVersion = "5a90f2b86c08bd983a9a2e6d66c255f4eaef9c4bc934386d2b6ae84ef0ff1f1f"
 	}
 
 	// 刷新缓存映射，供高并发快速查询

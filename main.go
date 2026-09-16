@@ -307,9 +307,8 @@ func InitResources() error {
 	if err := model.LoadActiveOfficialPricingIntoRuntime(); err != nil {
 		common.SysError("failed to load official pricing: " + err.Error())
 	}
-	if err := model.MigrateModelPricingOverridesFromLegacy(); err != nil {
-		common.SysError("failed to migrate manual model pricing overrides: " + err.Error())
-	}
+	// Legacy pricing reconciliation is an explicit manifest/dry-run/Apply
+	// maintenance operation. Startup must never migrate or rewrite pricing.
 	if err := model.RefreshPricingRuntime(); err != nil {
 		common.SysError("failed to refresh pricing runtime: " + err.Error())
 	}

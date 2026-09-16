@@ -6,12 +6,15 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"gorm.io/gorm"
 )
 
 const maxModelPricingMutations = 1000
+
+// saveModelPricingBatchAfterCanonicalResolutionTestHook pauses focused race
+// tests after alias resolution while the runtime authority lock is still held.
+var saveModelPricingBatchAfterCanonicalResolutionTestHook func()
 
 type ModelPricingView struct {
 	ModelName               string                    `json:"model_name"`
@@ -55,38 +58,6 @@ type ModelPricingBatchResult struct {
 	Revision     int64 `json:"revision"`
 }
 
-
-func expandPricingAliases[T any](values map[string]T, names map[string]struct{}) {
-	type namedValue struct {
-		name  string
-		value T
-	}
-	originals := make([]namedValue, 0, len(values))
-	for name, value := range values {
-		originals = append(originals, namedValue{name: name, value: value})
-	}
-	for _, item := range originals {
-		for _, alias := range ratio_setting.PricingAliases(item.name) {
-			if _, exists := values[alias]; exists {
-				continue
-			}
-			values[alias] = item.value
-			names[alias] = struct{}{}
-		}
-	}
-}
-
-func lookupPricingValue[T any](name string, values map[string]T) (T, bool) {
-	for _, candidate := range ratio_setting.PricingLookupNames(name) {
-		if value, ok := values[candidate]; ok {
-			return value, true
-		}
-	}
-	var zero T
-	return zero, false
-}
-
-
 func SaveModelPricingBatch(_ context.Context, request ModelPricingBatchRequest) (*ModelPricingBatchResult, error) {
 	var result *ModelPricingBatchResult
 	err := model.DB.Transaction(func(tx *gorm.DB) error {
@@ -97,7 +68,7 @@ func SaveModelPricingBatch(_ context.Context, request ModelPricingBatchRequest) 
 	if err != nil {
 		return nil, err
 	}
-	if result.Updated == 0 && result.Restored == 0 {
+	if result.Updated == 0 && result.Restored == 0 && result.Acknowledged == 0 {
 		return result, nil
 	}
 	if err := RefreshModelPricingRuntime(); err != nil {
@@ -107,8 +78,19 @@ func SaveModelPricingBatch(_ context.Context, request ModelPricingBatchRequest) 
 }
 
 func SaveModelPricingBatchTx(tx *gorm.DB, request ModelPricingBatchRequest) (*ModelPricingBatchResult, error) {
-	if len(request.Upserts)+len(request.Restore)+len(request.Acknowledge) > maxModelPricingMutations {
+	mutationCount := len(request.Upserts) + len(request.Restore) + len(request.Acknowledge)
+	if mutationCount > maxModelPricingMutations {
 		return nil, fmt.Errorf("too many model pricing mutations")
+	}
+	if mutationCount == 0 {
+		return &ModelPricingBatchResult{}, nil
+	}
+	if err := model.LockPricingRuntimeAuthorityTx(tx, "model_pricing_batch"); err != nil {
+		return nil, err
+	}
+	var runtimeState model.PricingRuntimeState
+	if err := tx.First(&runtimeState, model.PricingRuntimeStateSingletonID).Error; err != nil {
+		return nil, err
 	}
 
 	actor := strings.TrimSpace(request.Actor)
@@ -141,25 +123,60 @@ func SaveModelPricingBatchTx(tx *gorm.DB, request ModelPricingBatchRequest) (*Mo
 	// SQLite lock deadlocks against the open writer transaction.
 	canonicalByRequest := make(map[string]string, len(operationNames))
 	for name := range operationNames {
-		canonical, err := model.ResolveCanonicalModelIDTx(tx, name)
+		canonical, err := model.ResolveCanonicalModelIDForStateTx(tx, name, runtimeState)
 		if err != nil {
 			return nil, err
 		}
 		canonicalByRequest[name] = canonical
 	}
+	if saveModelPricingBatchAfterCanonicalResolutionTestHook != nil {
+		saveModelPricingBatchAfterCanonicalResolutionTestHook()
+	}
 
-	officialByName := make(map[string]model.ModelPricingConfig)
+	officialByCanonical := make(map[string]model.ModelPricingConfig)
 	if len(request.Upserts) > 0 || len(request.Acknowledge) > 0 {
-		var officialRows []model.OfficialModelPrice
-		if err := tx.Where("active = ?", true).Find(&officialRows).Error; err != nil {
-			return nil, err
+		snapshotID := strings.TrimSpace(runtimeState.ActiveOfficialSnapshotID)
+		if snapshotID != "" {
+			var officialRows []model.OfficialModelPrice
+			if err := tx.Where("snapshot_id = ?", snapshotID).Order("model_name ASC").Find(&officialRows).Error; err != nil {
+				return nil, err
+			}
+			officialHashByCanonical := make(map[string]string, len(officialRows))
+			officialSourceByCanonical := make(map[string]string, len(officialRows))
+			for _, row := range officialRows {
+				sourceModelName := strings.TrimSpace(row.ModelName)
+				if sourceModelName == "" {
+					return nil, fmt.Errorf("official price has empty model id")
+				}
+				canonical, err := model.ResolveCanonicalModelIDForStateTx(tx, sourceModelName, runtimeState)
+				if err != nil {
+					return nil, err
+				}
+				canonical = strings.TrimSpace(canonical)
+				if canonical == "" {
+					return nil, fmt.Errorf("official price %q resolves to an empty canonical model id", sourceModelName)
+				}
+				cfg, err := model.NormalizeCompleteModelPricingConfig(model.ModelPricingConfigFromOfficialPrice(row))
+				if err != nil {
+					return nil, fmt.Errorf("official price for %s is incomplete: %w", sourceModelName, err)
+				}
+				hash, err := model.ModelPricingConfigHash(cfg)
+				if err != nil {
+					return nil, err
+				}
+				if existingHash, exists := officialHashByCanonical[canonical]; exists {
+					if existingHash != hash {
+						return nil, fmt.Errorf("official alias variants %q and %q resolve to canonical %q with unequal complete pricing", officialSourceByCanonical[canonical], sourceModelName, canonical)
+					}
+					if sourceModelName != canonical || officialSourceByCanonical[canonical] == canonical {
+						continue
+					}
+				}
+				officialByCanonical[canonical] = cfg
+				officialHashByCanonical[canonical] = hash
+				officialSourceByCanonical[canonical] = sourceModelName
+			}
 		}
-		names := make(map[string]struct{}, len(officialRows))
-		for _, row := range officialRows {
-			officialByName[row.ModelName] = model.ModelPricingConfigFromOfficialPrice(row)
-			names[row.ModelName] = struct{}{}
-		}
-		expandPricingAliases(officialByName, names)
 	}
 
 	// Load current local rows in-tx for edit-base merge and CAS defaults.
@@ -198,9 +215,7 @@ func SaveModelPricingBatchTx(tx *gorm.DB, request ModelPricingBatchRequest) (*Mo
 			} else if valid {
 				base = cfg
 			}
-		} else if officialCfg, ok := lookupPricingValue(canonical, officialByName); ok {
-			base = officialCfg
-		} else if officialCfg, ok := lookupPricingValue(mutation.ModelName, officialByName); ok {
+		} else if officialCfg, ok := officialByCanonical[canonical]; ok {
 			base = officialCfg
 		}
 
@@ -215,12 +230,7 @@ func SaveModelPricingBatchTx(tx *gorm.DB, request ModelPricingBatchRequest) (*Mo
 		// local currently exists. Existing local with identical content no-ops
 		// inside WriteLocalCompletePriceTx (after CAS).
 		if !hasLocal {
-			if officialCfg, ok := lookupPricingValue(canonical, officialByName); ok {
-				officialComplete, oerr := model.NormalizeCompleteModelPricingConfig(officialCfg)
-				if oerr == nil && model.ModelPricingConfigsEqual(complete, officialComplete) {
-					continue
-				}
-			} else if officialCfg, ok := lookupPricingValue(mutation.ModelName, officialByName); ok {
+			if officialCfg, ok := officialByCanonical[canonical]; ok {
 				officialComplete, oerr := model.NormalizeCompleteModelPricingConfig(officialCfg)
 				if oerr == nil && model.ModelPricingConfigsEqual(complete, officialComplete) {
 					continue
@@ -251,7 +261,7 @@ func SaveModelPricingBatchTx(tx *gorm.DB, request ModelPricingBatchRequest) (*Mo
 		}
 		localByCanonical[canonical] = *written
 
-		if officialCfg, ok := lookupPricingValue(canonical, officialByName); ok {
+		if officialCfg, ok := officialByCanonical[canonical]; ok {
 			officialHash, err := model.ModelPricingConfigHash(officialCfg)
 			if err != nil {
 				return nil, err
@@ -272,10 +282,7 @@ func SaveModelPricingBatchTx(tx *gorm.DB, request ModelPricingBatchRequest) (*Mo
 			}
 			return nil, err
 		}
-		officialCfg, ok := lookupPricingValue(canonical, officialByName)
-		if !ok {
-			officialCfg, ok = lookupPricingValue(acknowledgement.ModelName, officialByName)
-		}
+		officialCfg, ok := officialByCanonical[canonical]
 		if !ok {
 			return nil, fmt.Errorf("official pricing not found for %s", acknowledgement.ModelName)
 		}
@@ -305,10 +312,22 @@ func SaveModelPricingBatchTx(tx *gorm.DB, request ModelPricingBatchRequest) (*Mo
 		delete(localByCanonical, canonical)
 	}
 
-	if result.Updated == 0 && result.Restored == 0 {
+	if result.Updated == 0 && result.Restored == 0 && result.Acknowledged == 0 {
 		return result, nil
 	}
-	// Write/delete paths already bumped the singleton revision. Expose the latest.
+	if result.Updated == 0 && result.Restored == 0 {
+		// Review metadata changes affect the immutable published generation but do
+		// not pass through a local write/delete helper. Bump once after every
+		// acknowledgement has succeeded; mixed batches already bumped elsewhere.
+		revision, err := model.BumpPricingRuntimeRevisionTx(tx)
+		if err != nil {
+			return nil, err
+		}
+		result.Revision = revision
+		return result, nil
+	}
+	// Write/delete paths already bumped the singleton revision. Expose the latest
+	// without adding a second acknowledgement-only bump for mixed batches.
 	var runtime model.PricingRuntimeState
 	if err := tx.First(&runtime, model.PricingRuntimeStateSingletonID).Error; err != nil {
 		return nil, err

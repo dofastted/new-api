@@ -17,30 +17,158 @@ import (
 	"gorm.io/gorm"
 )
 
+// ModelMetaMutationRequest is the allowlisted public create/update body for
+// registry metadata. Extra fields such as sync_official, authority_level, and
+// runtime projections are ignored by design.
+type ModelMetaMutationRequest struct {
+	Id          int    `json:"id"`
+	ModelName   string `json:"model_name"`
+	Description string `json:"description"`
+	Icon        string `json:"icon"`
+	Tags        string `json:"tags"`
+	VendorID    int    `json:"vendor_id"`
+	Endpoints   string `json:"endpoints"`
+	// PricingConfig is accepted only as a combined-editor pricing input and is
+	// never treated as metadata provenance or included in content_hash.
+	PricingConfig string `json:"pricing_config"`
+	Status        int    `json:"status"`
+	NameRule      int    `json:"name_rule"`
+}
+
+func (req ModelMetaMutationRequest) toModel() model.Model {
+	return model.Model{
+		Id:            req.Id,
+		ModelName:     req.ModelName,
+		Description:   req.Description,
+		Icon:          req.Icon,
+		Tags:          req.Tags,
+		VendorID:      req.VendorID,
+		Endpoints:     req.Endpoints,
+		PricingConfig: req.PricingConfig,
+		Status:        req.Status,
+		NameRule:      req.NameRule,
+	}
+}
+
+// ModelMetaResponse is the public metadata API contract. Pricing fields are a
+// separate projection for editor compatibility and are not metadata provenance.
+type ModelMetaResponse struct {
+	Id             int                  `json:"id"`
+	ModelName      string               `json:"model_name"`
+	Description    string               `json:"description,omitempty"`
+	Icon           string               `json:"icon,omitempty"`
+	Tags           string               `json:"tags,omitempty"`
+	VendorID       int                  `json:"vendor_id,omitempty"`
+	Endpoints      string               `json:"endpoints,omitempty"`
+	Status         int                  `json:"status"`
+	Source         string               `json:"source"`
+	AuthorityLevel model.AuthorityLevel `json:"authority_level"`
+	ContentHash    string               `json:"content_hash"`
+	CreatedTime    int64                `json:"created_time"`
+	UpdatedTime    int64                `json:"updated_time"`
+	NameRule       int                  `json:"name_rule"`
+
+	PricingConfig                  string               `json:"pricing_config,omitempty"`
+	PricingAuthority               model.AuthorityLevel `json:"pricing_authority,omitempty"`
+	PricingOfficialStale           bool                 `json:"pricing_official_stale,omitempty"`
+	PricingOfficialLastConfirmedAt int64                `json:"pricing_official_last_confirmed_at,omitempty"`
+
+	BoundChannels []model.BoundChannel `json:"bound_channels,omitempty"`
+	EnableGroups  []string             `json:"enable_groups,omitempty"`
+	QuotaTypes    []int                `json:"quota_types,omitempty"`
+	MatchedModels []string             `json:"matched_models,omitempty"`
+	MatchedCount  int                  `json:"matched_count,omitempty"`
+}
+
+func buildModelMetaResponse(m *model.Model, persistedEndpoints string) (ModelMetaResponse, error) {
+	if m == nil {
+		return ModelMetaResponse{}, fmt.Errorf("cannot build model metadata response from nil model")
+	}
+	hashSource := *m
+	hashSource.Endpoints = persistedEndpoints
+	hash, err := hashSource.MetadataContentHash()
+	if err != nil {
+		return ModelMetaResponse{}, err
+	}
+	return ModelMetaResponse{
+		Id:                             m.Id,
+		ModelName:                      m.ModelName,
+		Description:                    m.Description,
+		Icon:                           m.Icon,
+		Tags:                           m.Tags,
+		VendorID:                       m.VendorID,
+		Endpoints:                      m.Endpoints,
+		Status:                         m.Status,
+		Source:                         model.MetadataSourceLocal,
+		AuthorityLevel:                 model.AuthorityLevelLocal,
+		ContentHash:                    hash,
+		CreatedTime:                    m.CreatedTime,
+		UpdatedTime:                    m.UpdatedTime,
+		NameRule:                       m.NameRule,
+		PricingConfig:                  m.PricingConfig,
+		PricingAuthority:               m.PricingAuthority,
+		PricingOfficialStale:           m.PricingOfficialStale,
+		PricingOfficialLastConfirmedAt: m.PricingOfficialLastConfirmedAt,
+		BoundChannels:                  m.BoundChannels,
+		EnableGroups:                   m.EnableGroups,
+		QuotaTypes:                     m.QuotaTypes,
+		MatchedModels:                  m.MatchedModels,
+		MatchedCount:                   m.MatchedCount,
+	}, nil
+}
+
+func enrichAndBuildModelMetaResponses(models []*model.Model) ([]ModelMetaResponse, error) {
+	persistedEndpoints := make([]string, len(models))
+	for i, m := range models {
+		if m != nil {
+			persistedEndpoints[i] = m.Endpoints
+		}
+	}
+	if err := enrichModels(models); err != nil {
+		return nil, err
+	}
+	out := make([]ModelMetaResponse, 0, len(models))
+	for i, m := range models {
+		item, err := buildModelMetaResponse(m, persistedEndpoints[i])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+func respondModelMeta(c *gin.Context, m *model.Model) {
+	items, err := enrichAndBuildModelMetaResponses([]*model.Model{m})
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, items[0])
+}
+
 // GetAllModelsMeta 获取模型列表（分页）
 func GetAllModelsMeta(c *gin.Context) {
-
 	pageInfo := common.GetPageQuery(c)
 	modelsMeta, err := model.GetAllModels(pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	// 批量填充附加字段，提升列表接口性能
-	if err := enrichModels(modelsMeta); err != nil {
+	items, err := enrichAndBuildModelMetaResponses(modelsMeta)
+	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	var total int64
 	model.DB.Model(&model.Model{}).Count(&total)
 
-	// 统计供应商计数（全部数据，不受分页影响）
 	vendorCounts, _ := model.GetVendorModelCounts()
 
 	pageInfo.SetTotal(int(total))
-	pageInfo.SetItems(modelsMeta)
+	pageInfo.SetItems(items)
 	common.ApiSuccess(c, gin.H{
-		"items":         modelsMeta,
+		"items":         items,
 		"total":         total,
 		"page":          pageInfo.GetPage(),
 		"page_size":     pageInfo.GetPageSize(),
@@ -50,7 +178,6 @@ func GetAllModelsMeta(c *gin.Context) {
 
 // SearchModelsMeta 搜索模型列表
 func SearchModelsMeta(c *gin.Context) {
-
 	keyword := c.Query("keyword")
 	vendor := c.Query("vendor")
 	pageInfo := common.GetPageQuery(c)
@@ -60,13 +187,13 @@ func SearchModelsMeta(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	// 批量填充附加字段，提升列表接口性能
-	if err := enrichModels(modelsMeta); err != nil {
+	items, err := enrichAndBuildModelMetaResponses(modelsMeta)
+	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	pageInfo.SetTotal(int(total))
-	pageInfo.SetItems(modelsMeta)
+	pageInfo.SetItems(items)
 	common.ApiSuccess(c, pageInfo)
 }
 
@@ -83,11 +210,7 @@ func GetModelMeta(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if err := enrichModels([]*model.Model{&m}); err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	common.ApiSuccess(c, &m)
+	respondModelMeta(c, &m)
 }
 
 func refreshModelMetadataPricing() error {
@@ -134,11 +257,12 @@ func loadModelPricingViews(ctx context.Context) (map[string]service.ModelPricing
 
 // CreateModelMeta 新建模型
 func CreateModelMeta(c *gin.Context) {
-	var m model.Model
-	if err := c.ShouldBindJSON(&m); err != nil {
+	var req ModelMetaMutationRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
 		common.ApiError(c, err)
 		return
 	}
+	m := req.toModel()
 	if m.ModelName == "" {
 		common.ApiErrorMsg(c, "模型名称不能为空")
 		return
@@ -176,26 +300,30 @@ func CreateModelMeta(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	common.ApiSuccess(c, &m)
+	respondModelMeta(c, &m)
 }
 
 // UpdateModelMeta 更新模型
 func UpdateModelMeta(c *gin.Context) {
 	statusOnly := c.Query("status_only") == "true"
 
-	var m model.Model
-	if err := c.ShouldBindJSON(&m); err != nil {
+	var req ModelMetaMutationRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	if m.Id == 0 {
+	if req.Id == 0 {
 		common.ApiErrorMsg(c, "缺少模型 ID")
 		return
 	}
 
 	if statusOnly {
-		// 只更新状态，防止误清空其他字段
-		if err := model.DB.Model(&model.Model{}).Where("id = ?", m.Id).Update("status", m.Status).Error; err != nil {
+		// 只更新状态，防止误清空其他字段；状态与 provenance 时间戳原子写入。
+		updatedTime := common.GetTimestamp()
+		if err := model.DB.Model(&model.Model{}).Where("id = ?", req.Id).Updates(map[string]interface{}{
+			"status":       req.Status,
+			"updated_time": updatedTime,
+		}).Error; err != nil {
 			common.ApiError(c, err)
 			return
 		}
@@ -203,10 +331,16 @@ func UpdateModelMeta(c *gin.Context) {
 			common.ApiError(c, err)
 			return
 		}
-		common.ApiSuccess(c, &m)
+		var updated model.Model
+		if err := model.DB.First(&updated, req.Id).Error; err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		respondModelMeta(c, &updated)
 		return
 	}
 
+	m := req.toModel()
 	if dup, err := model.IsModelNameDuplicated(m.Id, m.ModelName); err != nil {
 		common.ApiError(c, err)
 		return
@@ -251,6 +385,7 @@ func UpdateModelMeta(c *gin.Context) {
 			pricingRequest.Upserts = []service.ModelPricingMutation{{ModelName: m.ModelName, Config: cfg}}
 		}
 	}
+	// Keep legacy models.pricing_config column untouched by pricing projection edits.
 	m.PricingConfig = existing.PricingConfig
 
 	if err := model.DB.Transaction(func(tx *gorm.DB) error {
@@ -267,7 +402,13 @@ func UpdateModelMeta(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	common.ApiSuccess(c, &m)
+	// Reload so response timestamps/hash match persisted local metadata.
+	var updated model.Model
+	if err := model.DB.First(&updated, m.Id).Error; err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	respondModelMeta(c, &updated)
 }
 
 // DeleteModelMeta 删除模型。

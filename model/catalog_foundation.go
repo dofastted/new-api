@@ -70,22 +70,22 @@ var DefaultCatalogSourceProviders = []string{
 
 // CatalogSourceState is mutable operator/health state for one official provider.
 type CatalogSourceState struct {
-	Provider                 string `json:"provider" gorm:"type:varchar(32);primaryKey"`
-	Enabled                  bool   `json:"enabled" gorm:"index"`
-	Version                  int64  `json:"version" gorm:"not null;default:1"`
-	LastAttemptedAt          int64  `json:"last_attempted_at" gorm:"bigint;index"`
-	LastSucceededAt          int64  `json:"last_succeeded_at" gorm:"bigint;index"`
-	LastResult               string `json:"last_result" gorm:"type:varchar(64);index"`
-	LastError                string `json:"last_error" gorm:"type:text"`
-	LastSuccessCount         int    `json:"last_success_count"`
-	LastSuccessContentHash   string `json:"last_success_content_hash" gorm:"type:varchar(128)"`
-	ApprovedSuspectHash      string `json:"approved_suspect_hash" gorm:"type:varchar(128)"`
-	ApprovedSuspectOldCount  int    `json:"approved_suspect_old_count"`
-	ApprovedSuspectNewCount  int    `json:"approved_suspect_new_count"`
-	ApprovedSuspectBy        string `json:"approved_suspect_by" gorm:"type:varchar(128)"`
-	ApprovedSuspectAt        int64  `json:"approved_suspect_at" gorm:"bigint"`
-	UpdatedAt                int64  `json:"updated_at" gorm:"bigint;index"`
-	UpdatedBy                string `json:"updated_by" gorm:"type:varchar(128)"`
+	Provider                string `json:"provider" gorm:"type:varchar(32);primaryKey"`
+	Enabled                 bool   `json:"enabled" gorm:"index"`
+	Version                 int64  `json:"version" gorm:"not null;default:1"`
+	LastAttemptedAt         int64  `json:"last_attempted_at" gorm:"bigint;index"`
+	LastSucceededAt         int64  `json:"last_succeeded_at" gorm:"bigint;index"`
+	LastResult              string `json:"last_result" gorm:"type:varchar(64);index"`
+	LastError               string `json:"last_error" gorm:"type:text"`
+	LastSuccessCount        int    `json:"last_success_count"`
+	LastSuccessContentHash  string `json:"last_success_content_hash" gorm:"type:varchar(128)"`
+	ApprovedSuspectHash     string `json:"approved_suspect_hash" gorm:"type:varchar(128)"`
+	ApprovedSuspectOldCount int    `json:"approved_suspect_old_count"`
+	ApprovedSuspectNewCount int    `json:"approved_suspect_new_count"`
+	ApprovedSuspectBy       string `json:"approved_suspect_by" gorm:"type:varchar(128)"`
+	ApprovedSuspectAt       int64  `json:"approved_suspect_at" gorm:"bigint"`
+	UpdatedAt               int64  `json:"updated_at" gorm:"bigint;index"`
+	UpdatedBy               string `json:"updated_by" gorm:"type:varchar(128)"`
 }
 
 func (CatalogSourceState) TableName() string { return "catalog_source_states" }
@@ -106,24 +106,24 @@ func (item *CatalogSourceState) BeforeCreate(_ *gorm.DB) error {
 
 // CatalogSyncRun persists one idempotent catalog sync execution.
 type CatalogSyncRun struct {
-	ID                     int64  `json:"id" gorm:"primary_key"`
-	RunID                  string `json:"run_id" gorm:"type:varchar(64);uniqueIndex"`
-	RequestHash            string `json:"request_hash" gorm:"type:varchar(128);index"`
-	Mode                   string `json:"mode" gorm:"type:varchar(32);index"`
-	Trigger                string `json:"trigger" gorm:"type:varchar(64);index"`
-	RequestedBy            string `json:"requested_by" gorm:"type:varchar(128);index"`
-	Status                 string `json:"status" gorm:"type:varchar(64);index"`
-	CandidateHash          string `json:"candidate_hash" gorm:"type:varchar(128);index"`
-	SourceManifest         string `json:"source_manifest" gorm:"type:text"`
-	DiffJSON               string `json:"diff_json" gorm:"type:text"`
-	ErrorDetails           string `json:"error_details" gorm:"type:text"`
-	EntriesCount           int    `json:"entries_count"`
-	PreviousSnapshotID     string `json:"previous_snapshot_id" gorm:"type:varchar(64);index"`
-	CommittedSnapshotID    string `json:"committed_snapshot_id" gorm:"type:varchar(64);index"`
-	CommittedPricingRevision int64 `json:"committed_pricing_revision" gorm:"bigint;index"`
-	CreatedAt              int64  `json:"created_at" gorm:"bigint;index"`
-	UpdatedAt              int64  `json:"updated_at" gorm:"bigint;index"`
-	CompletedAt            int64  `json:"completed_at" gorm:"bigint;index"`
+	ID                       int64  `json:"id" gorm:"primary_key"`
+	RunID                    string `json:"run_id" gorm:"type:varchar(64);uniqueIndex"`
+	RequestHash              string `json:"request_hash" gorm:"type:varchar(128);index"`
+	Mode                     string `json:"mode" gorm:"type:varchar(32);index"`
+	Trigger                  string `json:"trigger" gorm:"type:varchar(64);index"`
+	RequestedBy              string `json:"requested_by" gorm:"type:varchar(128);index"`
+	Status                   string `json:"status" gorm:"type:varchar(64);index"`
+	CandidateHash            string `json:"candidate_hash" gorm:"type:varchar(128);index"`
+	SourceManifest           string `json:"source_manifest" gorm:"type:text"`
+	DiffJSON                 string `json:"diff_json" gorm:"type:text"`
+	ErrorDetails             string `json:"error_details" gorm:"type:text"`
+	EntriesCount             int    `json:"entries_count"`
+	PreviousSnapshotID       string `json:"previous_snapshot_id" gorm:"type:varchar(64);index"`
+	CommittedSnapshotID      string `json:"committed_snapshot_id" gorm:"type:varchar(64);index"`
+	CommittedPricingRevision int64  `json:"committed_pricing_revision" gorm:"bigint;index"`
+	CreatedAt                int64  `json:"created_at" gorm:"bigint;index"`
+	UpdatedAt                int64  `json:"updated_at" gorm:"bigint;index"`
+	CompletedAt              int64  `json:"completed_at" gorm:"bigint;index"`
 }
 
 func (CatalogSyncRun) TableName() string { return "catalog_sync_runs" }
@@ -149,10 +149,10 @@ func (item *CatalogSyncRun) BeforeUpdate(_ *gorm.DB) error {
 
 // PricingRuntimeState is the singleton active official pointer + integer revision.
 type PricingRuntimeState struct {
-	ID                    int64  `json:"id" gorm:"primary_key"`
+	ID                       int64  `json:"id" gorm:"primary_key"`
 	ActiveOfficialSnapshotID string `json:"active_official_snapshot_id" gorm:"type:varchar(64);index"`
-	Revision              int64  `json:"revision" gorm:"bigint;not null;default:0;index"`
-	UpdatedAt             int64  `json:"updated_at" gorm:"bigint;index"`
+	Revision                 int64  `json:"revision" gorm:"bigint;not null;default:0;index"`
+	UpdatedAt                int64  `json:"updated_at" gorm:"bigint;index"`
 }
 
 func (PricingRuntimeState) TableName() string { return "pricing_runtime_state" }
@@ -261,15 +261,15 @@ func (item *ModelPricingRevision) BeforeCreate(_ *gorm.DB) error {
 
 // BillingModifierPolicy stores schema-versioned local tool/task/quality/size policy.
 type BillingModifierPolicy struct {
-	ID           int64  `json:"id" gorm:"primary_key"`
-	PolicyKey    string `json:"policy_key" gorm:"type:varchar(64);uniqueIndex"`
-	SchemaVersion int   `json:"schema_version"`
-	PolicyJSON   string `json:"policy_json" gorm:"type:text"`
-	PolicyHash   string `json:"policy_hash" gorm:"type:varchar(128);index"`
-	Version      int64  `json:"version" gorm:"not null;default:1"`
-	Actor        string `json:"actor" gorm:"type:varchar(128)"`
-	CreatedAt    int64  `json:"created_at" gorm:"bigint;index"`
-	UpdatedAt    int64  `json:"updated_at" gorm:"bigint;index"`
+	ID            int64  `json:"id" gorm:"primary_key"`
+	PolicyKey     string `json:"policy_key" gorm:"type:varchar(64);uniqueIndex"`
+	SchemaVersion int    `json:"schema_version"`
+	PolicyJSON    string `json:"policy_json" gorm:"type:text"`
+	PolicyHash    string `json:"policy_hash" gorm:"type:varchar(128);index"`
+	Version       int64  `json:"version" gorm:"not null;default:1"`
+	Actor         string `json:"actor" gorm:"type:varchar(128)"`
+	CreatedAt     int64  `json:"created_at" gorm:"bigint;index"`
+	UpdatedAt     int64  `json:"updated_at" gorm:"bigint;index"`
 }
 
 func (BillingModifierPolicy) TableName() string { return "billing_modifier_policies" }
@@ -293,17 +293,17 @@ func (item *BillingModifierPolicy) BeforeCreate(_ *gorm.DB) error {
 
 // BillingModifierPolicyRevision is an immutable policy audit row.
 type BillingModifierPolicyRevision struct {
-	ID            int64  `json:"id" gorm:"primary_key"`
-	PolicyKey     string `json:"policy_key" gorm:"type:varchar(64);index"`
-	SchemaVersion int    `json:"schema_version"`
-	OldPolicyJSON string `json:"old_policy_json" gorm:"type:text"`
-	NewPolicyJSON string `json:"new_policy_json" gorm:"type:text"`
-	OldPolicyHash string `json:"old_policy_hash" gorm:"type:varchar(128)"`
-	NewPolicyHash string `json:"new_policy_hash" gorm:"type:varchar(128)"`
-	PricingRevision int64 `json:"pricing_revision" gorm:"bigint;index"`
-	Actor         string `json:"actor" gorm:"type:varchar(128);index"`
-	Reason        string `json:"reason" gorm:"type:varchar(64)"`
-	CreatedAt     int64  `json:"created_at" gorm:"bigint;index"`
+	ID              int64  `json:"id" gorm:"primary_key"`
+	PolicyKey       string `json:"policy_key" gorm:"type:varchar(64);index"`
+	SchemaVersion   int    `json:"schema_version"`
+	OldPolicyJSON   string `json:"old_policy_json" gorm:"type:text"`
+	NewPolicyJSON   string `json:"new_policy_json" gorm:"type:text"`
+	OldPolicyHash   string `json:"old_policy_hash" gorm:"type:varchar(128)"`
+	NewPolicyHash   string `json:"new_policy_hash" gorm:"type:varchar(128)"`
+	PricingRevision int64  `json:"pricing_revision" gorm:"bigint;index"`
+	Actor           string `json:"actor" gorm:"type:varchar(128);index"`
+	Reason          string `json:"reason" gorm:"type:varchar(64)"`
+	CreatedAt       int64  `json:"created_at" gorm:"bigint;index"`
 }
 
 func (BillingModifierPolicyRevision) TableName() string { return "billing_modifier_policy_revisions" }
@@ -318,16 +318,22 @@ func (item *BillingModifierPolicyRevision) BeforeCreate(_ *gorm.DB) error {
 // ChannelPricingImportCandidate is a short-lived server-side channel import store.
 // Apply must never trust client-supplied prices.
 type ChannelPricingImportCandidate struct {
-	ID                 int64  `json:"id" gorm:"primary_key"`
-	CandidateID        string `json:"candidate_id" gorm:"type:varchar(64);uniqueIndex"`
-	ChannelID          int    `json:"channel_id" gorm:"index"`
-	Actor              string `json:"actor" gorm:"type:varchar(128);index"`
-	CandidateHash      string `json:"candidate_hash" gorm:"type:varchar(128);index"`
-	PayloadJSON        string `json:"payload_json" gorm:"type:text"`
+	ID                    int64  `json:"id" gorm:"primary_key"`
+	CandidateID           string `json:"candidate_id" gorm:"type:varchar(64);uniqueIndex"`
+	ChannelID             int    `json:"channel_id" gorm:"index"`
+	ChannelName           string `json:"channel_name" gorm:"type:varchar(191)"`
+	ChannelIdentityHash   string `json:"channel_identity_hash" gorm:"type:varchar(128);index"`
+	Actor                 string `json:"actor" gorm:"type:varchar(128);index"`
+	CandidateHash         string `json:"candidate_hash" gorm:"type:varchar(128);index"`
+	PayloadJSON           string `json:"payload_json" gorm:"type:text"`
 	ObservedAuthorityJSON string `json:"observed_authority_json" gorm:"type:text"`
-	FetchedAt          int64  `json:"fetched_at" gorm:"bigint;index"`
-	ExpiresAt          int64  `json:"expires_at" gorm:"bigint;index"`
-	CreatedAt          int64  `json:"created_at" gorm:"bigint;index"`
+	PricingRevision       int64  `json:"pricing_revision" gorm:"bigint;index"`
+	FetchedAt             int64  `json:"fetched_at" gorm:"bigint;index"`
+	ExpiresAt             int64  `json:"expires_at" gorm:"bigint;index"`
+	AppliedSelectionHash  string `json:"applied_selection_hash" gorm:"type:varchar(128);index"`
+	AppliedRevision       int64  `json:"applied_revision" gorm:"bigint;index"`
+	AppliedAt             int64  `json:"applied_at" gorm:"bigint;index"`
+	CreatedAt             int64  `json:"created_at" gorm:"bigint;index"`
 }
 
 func (ChannelPricingImportCandidate) TableName() string {

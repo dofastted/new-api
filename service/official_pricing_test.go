@@ -233,28 +233,26 @@ func TestOfficialModelMetadataSyncSkipsSuppressedNames(t *testing.T) {
 func TestPricingResolverHidesRetiredNonRoutableUnlessIncluded(t *testing.T) {
 	setupOfficialMetadataServiceTestDB(t)
 
-	// Retired non-routable official price.
-	require.NoError(t, model.DB.Create(&model.OfficialModelPrice{
-		Provider:        OfficialPricingProviderOpenAI,
-		ModelName:       "gpt-retired-hidden",
-		SourceURL:       OfficialPricingOpenAIURL,
-		ModelRatio:      9,
-		CompletionRatio: 2,
-		Active:          true,
-		Stale:           true,
-		Lifecycle:       model.OfficialPriceLifecycleRetired,
-		LastConfirmedAt: 55,
-	}).Error)
-	// Fresh official stays visible.
-	require.NoError(t, model.DB.Create(&model.OfficialModelPrice{
-		Provider:        OfficialPricingProviderOpenAI,
-		ModelName:       "gpt-fresh-visible",
-		SourceURL:       OfficialPricingOpenAIURL,
-		ModelRatio:      1,
-		CompletionRatio: 2,
-		Active:          true,
-		Lifecycle:       model.OfficialPriceLifecycleFresh,
-	}).Error)
+	require.NoError(t, replacePublishedOfficialPricingForTest(t, "retired-visibility", "test", []model.OfficialModelPrice{
+		{
+			Provider:        OfficialPricingProviderOpenAI,
+			ModelName:       "gpt-retired-hidden",
+			SourceURL:       OfficialPricingOpenAIURL,
+			ModelRatio:      9,
+			CompletionRatio: 2,
+			Stale:           true,
+			Lifecycle:       model.OfficialPriceLifecycleRetired,
+			LastConfirmedAt: 55,
+		},
+		{
+			Provider:        OfficialPricingProviderOpenAI,
+			ModelName:       "gpt-fresh-visible",
+			SourceURL:       OfficialPricingOpenAIURL,
+			ModelRatio:      1,
+			CompletionRatio: 2,
+			Lifecycle:       model.OfficialPriceLifecycleFresh,
+		},
+	}))
 	// Local registry draft for the retired model must not force default visibility.
 	require.NoError(t, model.DB.Create(&model.Model{
 		ModelName: "gpt-retired-hidden",
@@ -550,6 +548,82 @@ func TestParseOpenAIOfficialTokenPricingSupportsFourPriceColumns(t *testing.T) {
 	assert.Equal(t, 120.0, byModel["gpt-5-pro"].OutputUSDPerMTok)
 	assert.Nil(t, byModel["gpt-5-pro"].CacheReadUSDPerMTok)
 }
+
+func TestParseOpenAIOfficialTokenPricingMarkdownStandardTable(t *testing.T) {
+	body := `
+# Pricing
+
+### Standard pricing data
+
+| Model | Short context input | Short context cached input | Short context cache writes | Short context output | Long context input | Long context cached input | Long context cache writes | Long context output |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| gpt-5.6-sol | $5.00 | $0.50 | $6.25 | $30.00 | $10.00 | $1.00 | $12.50 | $45.00 |
+| gpt-5.6-terra | $2.00 | $0.20 | $2.50 | $12.00 | $4.00 | $0.40 | $5.00 | $18.00 |
+| gpt-5.6-luna | $0.20 | $0.02 | $0.25 | $1.20 | $0.40 | $0.04 | $0.50 | $1.80 |
+| gpt-5.4-mini | $0.75 | $0.075 | - | $4.50 | - | - | - | - |
+
+### Batch pricing data
+
+| Model | Short context input | Short context cached input | Short context cache writes | Short context output |
+| --- | --- | --- | --- | --- |
+| gpt-5.6-sol | $2.50 | $0.25 | $3.125 | $15.00 |
+`
+
+	entries, err := ParseOpenAIOfficialTokenPricing(strings.NewReader(body), OfficialPricingOpenAIURL)
+	require.NoError(t, err)
+
+	byModel := make(map[string]OfficialTokenPricing, len(entries))
+	for _, entry := range entries {
+		byModel[entry.Model] = entry
+	}
+
+	require.Contains(t, byModel, "gpt-5.6-sol")
+	assert.Equal(t, 5.0, byModel["gpt-5.6-sol"].InputUSDPerMTok)
+	assert.Equal(t, 30.0, byModel["gpt-5.6-sol"].OutputUSDPerMTok)
+	require.NotNil(t, byModel["gpt-5.6-sol"].CacheReadUSDPerMTok)
+	assert.Equal(t, 0.5, *byModel["gpt-5.6-sol"].CacheReadUSDPerMTok)
+	require.NotNil(t, byModel["gpt-5.6-sol"].CacheWriteUSDPerMTok)
+	assert.Equal(t, 6.25, *byModel["gpt-5.6-sol"].CacheWriteUSDPerMTok)
+
+	require.Contains(t, byModel, "gpt-5.6-terra")
+	assert.Equal(t, 2.0, byModel["gpt-5.6-terra"].InputUSDPerMTok)
+	assert.Equal(t, 12.0, byModel["gpt-5.6-terra"].OutputUSDPerMTok)
+	require.NotNil(t, byModel["gpt-5.6-terra"].CacheReadUSDPerMTok)
+	assert.Equal(t, 0.2, *byModel["gpt-5.6-terra"].CacheReadUSDPerMTok)
+
+	require.Contains(t, byModel, "gpt-5.6-luna")
+	assert.Equal(t, 0.2, byModel["gpt-5.6-luna"].InputUSDPerMTok)
+	assert.Equal(t, 1.2, byModel["gpt-5.6-luna"].OutputUSDPerMTok)
+	require.NotNil(t, byModel["gpt-5.6-luna"].CacheReadUSDPerMTok)
+	assert.Equal(t, 0.02, *byModel["gpt-5.6-luna"].CacheReadUSDPerMTok)
+
+	// Batch rows must not override standard.
+	assert.Equal(t, 5.0, byModel["gpt-5.6-sol"].InputUSDPerMTok)
+
+	converted, err := ConvertOfficialTokenPricingToRatioData([]OfficialTokenPricing{
+		byModel["gpt-5.6-sol"],
+		byModel["gpt-5.6-terra"],
+		byModel["gpt-5.6-luna"],
+	})
+	require.NoError(t, err)
+	modelRatio := converted["model_ratio"].(map[string]any)
+	completionRatio := converted["completion_ratio"].(map[string]any)
+	cacheRatio := converted["cache_ratio"].(map[string]any)
+	createCacheRatio := converted["create_cache_ratio"].(map[string]any)
+	assert.Equal(t, 2.5, modelRatio["gpt-5.6-sol"])
+	assert.Equal(t, 1.0, modelRatio["gpt-5.6-terra"])
+	assert.Equal(t, 0.1, modelRatio["gpt-5.6-luna"])
+	assert.Equal(t, 6.0, completionRatio["gpt-5.6-sol"])
+	assert.Equal(t, 6.0, completionRatio["gpt-5.6-terra"])
+	assert.Equal(t, 6.0, completionRatio["gpt-5.6-luna"])
+	assert.Equal(t, 0.1, cacheRatio["gpt-5.6-sol"])
+	assert.Equal(t, 0.1, cacheRatio["gpt-5.6-terra"])
+	assert.Equal(t, 0.1, cacheRatio["gpt-5.6-luna"])
+	assert.Equal(t, 1.25, createCacheRatio["gpt-5.6-sol"])
+	assert.Equal(t, 1.25, createCacheRatio["gpt-5.6-terra"])
+	assert.Equal(t, 1.25, createCacheRatio["gpt-5.6-luna"])
+}
+
 
 func TestMergePreservedOfficialPricingRowsKeepsFailedProviderCatalog(t *testing.T) {
 	setupOfficialMetadataServiceTestDB(t)

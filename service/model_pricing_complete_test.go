@@ -13,6 +13,7 @@ import (
 
 func prepareServiceCompletePricingTest(t *testing.T) {
 	t.Helper()
+	isolateCatalogPricingTestGlobals(t)
 	require.NoError(t, model.DB.AutoMigrate(
 		&model.Model{},
 		&model.Vendor{},
@@ -29,6 +30,9 @@ func prepareServiceCompletePricingTest(t *testing.T) {
 	require.NoError(t, model.DB.Where("1 = 1").Delete(&model.OfficialModelPrice{}).Error)
 	require.NoError(t, model.DB.Where("1 = 1").Delete(&model.CatalogModelAlias{}).Error)
 	require.NoError(t, model.DB.Where("1 = 1").Delete(&model.OfficialPricingSnapshot{}).Error)
+	require.NoError(t, model.DB.Model(&model.PricingRuntimeState{}).
+		Where("id = ?", model.PricingRuntimeStateSingletonID).
+		Updates(map[string]any{"active_official_snapshot_id": "", "revision": int64(0)}).Error)
 }
 
 func TestSaveModelPricingBatchCanonicalAliasAndComplete(t *testing.T) {
@@ -58,6 +62,7 @@ func TestSaveModelPricingBatchCanonicalAliasAndComplete(t *testing.T) {
 		CanonicalModelID:     "gpt-family",
 		Source:               model.CatalogAliasSourceOfficial,
 	}).Error)
+	require.NoError(t, model.RefreshPricingRuntime())
 
 	result, err := SaveModelPricingBatch(context.Background(), ModelPricingBatchRequest{
 		Actor: "admin",
@@ -120,10 +125,10 @@ func TestListModelPricingHidesOrphansByDefault(t *testing.T) {
 
 	// Orphan override: no registry/official/ability.
 	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
-		return model.UpsertModelPricingOverrideTx(tx, "orphan-only-model", model.ModelPricingConfig{
+		return model.UpsertModelPricingOverrideTx(tx, "orphan-only-model", completePricingConfigForTest(t, model.ModelPricingConfig{
 			Mode:  model.ModelPricingModePerToken,
 			Ratio: pricingFloat(2),
-		}, model.ModelPricingOverrideOriginAdmin)
+		}), model.ModelPricingOverrideOriginAdmin)
 	}))
 
 	// Keep one non-orphan via official active row.
@@ -141,7 +146,11 @@ func TestListModelPricingHidesOrphansByDefault(t *testing.T) {
 		Active:          true,
 		Lifecycle:       model.OfficialPriceLifecycleFresh,
 	}).Error)
+	require.NoError(t, model.DB.Model(&model.PricingRuntimeState{}).
+		Where("id = ?", model.PricingRuntimeStateSingletonID).
+		Update("active_official_snapshot_id", snapshotID).Error)
 
+	require.NoError(t, model.RefreshPricingRuntime())
 	defaultList, err := ListModelPricing(context.Background())
 	require.NoError(t, err)
 	names := make(map[string]bool, len(defaultList))
@@ -180,6 +189,7 @@ func TestSaveModelPricingBatchUnchangedOfficialDoesNotFreeze(t *testing.T) {
 	require.NoError(t, model.DB.Model(&model.PricingRuntimeState{}).
 		Where("id = ?", model.PricingRuntimeStateSingletonID).
 		Update("active_official_snapshot_id", snapshotID).Error)
+	require.NoError(t, model.RefreshPricingRuntime())
 
 	prevRevision, err := model.GetPricingRuntimeRevision()
 	require.NoError(t, err)
@@ -275,6 +285,12 @@ func TestSaveModelPricingBatchRejectsDirectAliasWrite(t *testing.T) {
 		CanonicalModelID:     "svc-canonical",
 		Source:               model.CatalogAliasSourceOfficial,
 	}).Error)
+	require.NoError(t, model.DB.Create(&model.OfficialModelPrice{
+		SnapshotID: snapshotID, Provider: "official", ModelName: "svc-canonical",
+		ModelRatio: 1, CompletionRatio: 2, Lifecycle: model.OfficialPriceLifecycleFresh,
+		ContentHash: "svc-canonical-complete",
+	}).Error)
+	require.NoError(t, model.RefreshPricingRuntime())
 
 	// Service resolves alias → canonical before write, so mutation by alias is OK
 	// and lands on the family row.
@@ -310,4 +326,53 @@ func TestSaveModelPricingBatchRejectsDirectAliasWrite(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, model.ErrAliasSpecificLocalPrice))
+}
+
+func TestSaveModelPricingBatch_PointerSnapshotWinsOverActiveRows(t *testing.T) {
+	prepareServiceCompletePricingTest(t)
+	const pointerSnapshot = "op_pointer_authority"
+	const staleActiveSnapshot = "op_stale_active_selector"
+	require.NoError(t, model.DB.Create([]model.OfficialPricingSnapshot{
+		{SnapshotID: pointerSnapshot, Status: model.OfficialPricingSnapshotStatusSucceeded},
+		{SnapshotID: staleActiveSnapshot, Status: model.OfficialPricingSnapshotStatusSucceeded},
+	}).Error)
+	require.NoError(t, model.DB.Create([]model.OfficialModelPrice{
+		{
+			SnapshotID: pointerSnapshot, Provider: "pointer", ModelName: "pointer-family",
+			ModelRatio: 2, CompletionRatio: 3, Active: false,
+		},
+		{
+			SnapshotID: staleActiveSnapshot, Provider: "stale", ModelName: "pointer-family",
+			ModelRatio: 99, CompletionRatio: 88, Active: true,
+		},
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.CatalogModelAlias{
+		SnapshotID: pointerSnapshot, NormalizedExpression: "pointer-alias",
+		MatchKind: model.CatalogAliasMatchExact, CanonicalModelID: "pointer-family", Precedence: 10,
+	}).Error)
+	require.NoError(t, model.DB.Model(&model.PricingRuntimeState{}).
+		Where("id = ?", model.PricingRuntimeStateSingletonID).
+		Update("active_official_snapshot_id", pointerSnapshot).Error)
+	require.NoError(t, model.RefreshPricingRuntime())
+
+	result, err := SaveModelPricingBatch(context.Background(), ModelPricingBatchRequest{
+		Upserts: []ModelPricingMutation{{
+			ModelName: "pointer-alias",
+			Config: model.ModelPricingConfig{
+				CompletionRatio: pricingFloat(7),
+			},
+		}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, result.Updated)
+
+	var saved model.ModelPricingOverride
+	require.NoError(t, model.DB.Where("model_name = ?", "pointer-family").First(&saved).Error)
+	cfg, ok, err := model.ParseModelPricingConfig(saved.PricingConfig)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NotNil(t, cfg.Ratio)
+	assert.Equal(t, 2.0, *cfg.Ratio, "edit base must come from the singleton pointer snapshot")
+	require.NotNil(t, cfg.CompletionRatio)
+	assert.Equal(t, 7.0, *cfg.CompletionRatio)
 }

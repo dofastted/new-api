@@ -12,6 +12,7 @@ import (
 
 func prepareModelPricingConfigTest(t *testing.T) {
 	t.Helper()
+	isolateModelPricingConfigRuntime(t)
 	require.NoError(t, DB.AutoMigrate(
 		&Model{},
 		&Vendor{},
@@ -89,16 +90,12 @@ func TestLoadManualPricingOverridesIntoRuntime(t *testing.T) {
 	assert.Equal(t, "p * 1.25 + c * 10", billingExpr)
 }
 
-func TestTieredModelPricingConfigVisibleWhenOfficialPricingAuthoritative(t *testing.T) {
+func TestTieredModelPricingConfigVisibleFromPublishedGeneration(t *testing.T) {
 	prepareModelPricingConfigTest(t)
-	ratio_setting.ReplaceOfficialPricing(nil, true)
 
 	tieredConfig, valid, err := ParseModelPricingConfig(`{"mode":"tiered_expr","billing_expr":"p * 1.25 + c * 10"}`)
 	require.NoError(t, err)
 	require.True(t, valid)
-	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
-		return UpsertModelPricingOverrideTx(tx, "manual-authoritative-tiered-model", tieredConfig, ModelPricingOverrideOriginAdmin)
-	}))
 	require.NoError(t, DB.Create(&Channel{
 		Id:     1,
 		Key:    "manual-tiered-pricing-key",
@@ -111,7 +108,9 @@ func TestTieredModelPricingConfigVisibleWhenOfficialPricingAuthoritative(t *test
 		ChannelId: 1,
 		Enabled:   true,
 	}).Error)
-	require.NoError(t, LoadManualPricingOverridesIntoRuntime())
+	publishModelPricingConfigGeneration(t, map[string]ModelPricingConfig{
+		"manual-authoritative-tiered-model": tieredConfig,
+	})
 	RefreshPricing()
 
 	pricingByName := make(map[string]Pricing)
@@ -122,6 +121,43 @@ func TestTieredModelPricingConfigVisibleWhenOfficialPricingAuthoritative(t *test
 	require.True(t, ok)
 	assert.Equal(t, ModelPricingModeTieredExpr, pricing.BillingMode)
 	assert.Equal(t, "p * 1.25 + c * 10", pricing.BillingExpr)
+}
+
+func TestPerTokenPricingProjectionPreservesExplicitCacheWriteFields(t *testing.T) {
+	prepareModelPricingConfigTest(t)
+	zero := 0.0
+	one := 1.0
+	oneHour := 2.0
+	config, err := NormalizeCompleteModelPricingConfig(ModelPricingConfig{
+		Mode:                 ModelPricingModePerToken,
+		Ratio:                &zero,
+		CompletionRatio:      &one,
+		CacheRatio:           &zero,
+		CreateCache5mRatio:   &zero,
+		CreateCache1hRatio:   &oneHour,
+		ImageRatio:           &zero,
+		AudioRatio:           &zero,
+		AudioCompletionRatio: &zero,
+	})
+	require.NoError(t, err)
+	require.NoError(t, DB.Create(&Channel{Id: 2, Key: "cache-projection-key", Name: "cache-projection-channel", Status: common.ChannelStatusEnabled}).Error)
+	require.NoError(t, DB.Create(&Ability{Group: "default", Model: "cache-projection-model", ChannelId: 2, Enabled: true}).Error)
+	publishModelPricingConfigGeneration(t, map[string]ModelPricingConfig{"cache-projection-model": config})
+	RefreshPricing()
+
+	var projected Pricing
+	for _, item := range GetPricing() {
+		if item.ModelName == "cache-projection-model" {
+			projected = item
+			break
+		}
+	}
+	require.NotNil(t, projected.CreateCacheRatio)
+	require.NotNil(t, projected.CreateCache5mRatio)
+	require.NotNil(t, projected.CreateCache1hRatio)
+	assert.Zero(t, *projected.CreateCache5mRatio)
+	assert.Equal(t, *projected.CreateCache5mRatio, *projected.CreateCacheRatio)
+	assert.Equal(t, 2.0, *projected.CreateCache1hRatio)
 }
 
 func TestMigrateModelPricingConfigFromLegacyOptionsOnlyCustomModels(t *testing.T) {

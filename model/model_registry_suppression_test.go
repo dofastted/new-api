@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/pricingruntime"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -16,7 +17,7 @@ import (
 
 func setupRegistrySuppressionTestDB(t *testing.T) {
 	t.Helper()
-	dsn := fmt.Sprintf("file:registry_suppress_%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
+	dsn := fmt.Sprintf("file:registry_suppress_%s?mode=memory&cache=shared&_pragma=busy_timeout(5000)", strings.ReplaceAll(t.Name(), "/", "_"))
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
 	require.NoError(t, err)
 	require.NoError(t, db.Exec("PRAGMA busy_timeout = 5000").Error)
@@ -29,10 +30,13 @@ func setupRegistrySuppressionTestDB(t *testing.T) {
 	DB = db
 	LOG_DB = db
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	previousStore := pricingruntime.Global.SnapshotForTest()
+	pricingruntime.Global.ClearForTest()
 	t.Cleanup(func() {
 		DB = oldDB
 		LOG_DB = oldLogDB
 		registryAuthorityLockHook = nil
+		pricingruntime.Global.RestoreForTest(previousStore)
 		_ = sqlDB.Close()
 	})
 
@@ -163,7 +167,7 @@ func TestDeleteLocalOnlyRegistryDoesNotSuppress(t *testing.T) {
 
 func TestRestoreSuppressionCreatesFreshDraftOnly(t *testing.T) {
 	setupRegistrySuppressionTestDB(t)
-	seedOfficialPrice(t, "", "gpt-restore-me", "", 0)
+	seedOfficialPrice(t, "op_restore_me", "gpt-restore-me", "", 1)
 
 	old := &Model{
 		ModelName:     "gpt-restore-me",
@@ -373,9 +377,185 @@ func TestAliasDeleteSuppressesCanonicalFamily(t *testing.T) {
 	assert.Equal(t, int64(1), count)
 }
 
+func TestResolveCanonicalModelIDTx_UsesSingletonExactAndPatternAliases(t *testing.T) {
+	setupRegistrySuppressionTestDB(t)
+	seedOfficialPrice(t, "op_resolve_generation", "family-canonical", "content", 7)
+	require.NoError(t, DB.Create([]CatalogModelAlias{
+		{
+			SnapshotID: "op_resolve_generation", NormalizedExpression: "family-exact",
+			MatchKind: CatalogAliasMatchExact, CanonicalModelID: "family-canonical", Precedence: 20,
+		},
+		{
+			SnapshotID: "op_resolve_generation", NormalizedExpression: "family-*",
+			MatchKind: CatalogAliasMatchPattern, CanonicalModelID: "family-canonical", Precedence: 10,
+		},
+	}).Error)
+
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		exact, err := ResolveCanonicalModelIDTx(tx, "FAMILY-EXACT")
+		require.NoError(t, err)
+		assert.Equal(t, "family-canonical", exact)
+		pattern, err := ResolveCanonicalModelIDTx(tx, "family-versioned")
+		require.NoError(t, err)
+		assert.Equal(t, "family-canonical", pattern)
+		unknown, err := ResolveCanonicalModelIDTx(tx, "local-only-name")
+		require.NoError(t, err)
+		assert.Equal(t, "local-only-name", unknown)
+		return nil
+	}))
+}
+
+func TestOfficialSuppressionEvidenceUsesSingletonPointerSnapshot(t *testing.T) {
+	setupRegistrySuppressionTestDB(t)
+	const pointerSnapshot = "op_suppression_pointer"
+	const contradictoryActiveSnapshot = "op_suppression_stale_active"
+	require.NoError(t, DB.Create([]OfficialPricingSnapshot{
+		{SnapshotID: pointerSnapshot, Status: OfficialPricingSnapshotStatusSucceeded, CandidateHash: "pointer-candidate"},
+		{SnapshotID: contradictoryActiveSnapshot, Status: OfficialPricingSnapshotStatusSucceeded, CandidateHash: "stale-candidate"},
+	}).Error)
+	require.NoError(t, DB.Create([]OfficialModelPrice{
+		{
+			SnapshotID: pointerSnapshot, Provider: "pointer", ModelName: "pointer-official",
+			ModelRatio: 1, CompletionRatio: 2, Active: false, ContentHash: "pointer-row-hash",
+		},
+		{
+			SnapshotID: contradictoryActiveSnapshot, Provider: "stale", ModelName: "pointer-official",
+			ModelRatio: 99, CompletionRatio: 99, Active: true, ContentHash: "stale-row-hash",
+		},
+		{
+			SnapshotID: contradictoryActiveSnapshot, Provider: "stale", ModelName: "stale-active-only",
+			ModelRatio: 99, CompletionRatio: 99, Active: true, ContentHash: "stale-only-hash",
+		},
+	}).Error)
+	require.NoError(t, DB.Model(&PricingRuntimeState{}).Where("id = ?", PricingRuntimeStateSingletonID).
+		Updates(map[string]any{"active_official_snapshot_id": pointerSnapshot, "revision": int64(17)}).Error)
+
+	official, err := IsOfficialDiscoveredCanonical("pointer-official")
+	require.NoError(t, err)
+	assert.True(t, official, "pointer row remains authoritative even with active=false")
+	evidence, err := LoadOfficialSuppressionEvidence("pointer-official")
+	require.NoError(t, err)
+	assert.Equal(t, OfficialSuppressionEvidence{
+		SourceSnapshotID: pointerSnapshot, SourceCandidateHash: "pointer-row-hash", SourceRevision: 17,
+	}, evidence)
+
+	official, err = IsOfficialDiscoveredCanonical("stale-active-only")
+	require.NoError(t, err)
+	assert.False(t, official, "active=true outside the pointer snapshot must not confer authority")
+	evidence, err = LoadOfficialSuppressionEvidence("stale-active-only")
+	require.NoError(t, err)
+	assert.Equal(t, OfficialSuppressionEvidence{}, evidence)
+
+	staleOnly := &Model{ModelName: "stale-active-only", Status: 0}
+	require.NoError(t, staleOnly.Insert())
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		var item Model
+		require.NoError(t, tx.First(&item, staleOnly.Id).Error)
+		suppressed, err := DeleteModelRegistryWithOptionalSuppression(tx, &item, "root", "pointer-test")
+		assert.False(t, suppressed)
+		return err
+	}))
+
+	pointerModel := &Model{ModelName: "pointer-official", Status: 0}
+	require.NoError(t, pointerModel.Insert())
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		var item Model
+		require.NoError(t, tx.First(&item, pointerModel.Id).Error)
+		suppressed, err := DeleteModelRegistryWithOptionalSuppression(tx, &item, "root", "pointer-test")
+		assert.True(t, suppressed)
+		return err
+	}))
+	suppression, err := GetActiveModelRegistrySuppression("pointer-official")
+	require.NoError(t, err)
+	assert.Equal(t, pointerSnapshot, suppression.SourceSnapshotID)
+	assert.Equal(t, "pointer-row-hash", suppression.SourceCandidateHash)
+	assert.Equal(t, int64(17), suppression.SourceRevision)
+
+	require.NoError(t, DB.Model(&PricingRuntimeState{}).Where("id = ?", PricingRuntimeStateSingletonID).
+		Update("active_official_snapshot_id", "").Error)
+	official, err = IsOfficialDiscoveredCanonical("pointer-official")
+	require.NoError(t, err)
+	assert.False(t, official)
+	evidence, err = LoadOfficialSuppressionEvidence("pointer-official")
+	require.NoError(t, err)
+	assert.Equal(t, OfficialSuppressionEvidence{}, evidence, "empty pointer must have no official row evidence")
+}
+
+func TestDeleteSuppressionSerializesPointerChangeAcrossCanonicalAndEvidence(t *testing.T) {
+	setupRegistrySuppressionTestDB(t)
+	seedOfficialPrice(t, "op_delete_old", "family-old", "old-row-hash", 11)
+	require.NoError(t, DB.Create(&CatalogModelAlias{
+		SnapshotID: "op_delete_old", NormalizedExpression: "family-alias",
+		MatchKind: CatalogAliasMatchExact, CanonicalModelID: "family-old",
+	}).Error)
+	require.NoError(t, DB.Create(&OfficialPricingSnapshot{
+		SnapshotID: "op_delete_new", Status: OfficialPricingSnapshotStatusSucceeded,
+	}).Error)
+	require.NoError(t, DB.Create(&OfficialModelPrice{
+		SnapshotID: "op_delete_new", Provider: "openai", ModelName: "family-new",
+		ModelRatio: 9, CompletionRatio: 9, ContentHash: "new-row-hash",
+	}).Error)
+	require.NoError(t, DB.Create(&CatalogModelAlias{
+		SnapshotID: "op_delete_new", NormalizedExpression: "family-alias",
+		MatchKind: CatalogAliasMatchExact, CanonicalModelID: "family-new",
+	}).Error)
+	item := &Model{ModelName: "family-alias", Status: 0}
+	require.NoError(t, item.Insert())
+
+	deleteLocked := make(chan struct{})
+	releaseDelete := make(chan struct{})
+	var once sync.Once
+	registryAuthorityLockHook = func(phase, op string) {
+		if phase == "locked" && op == "delete" {
+			once.Do(func() { close(deleteLocked) })
+			<-releaseDelete
+		}
+	}
+	t.Cleanup(func() { registryAuthorityLockHook = nil })
+
+	deleteDone := make(chan error, 1)
+	go func() {
+		deleteDone <- DB.Transaction(func(tx *gorm.DB) error {
+			var current Model
+			if err := tx.First(&current, item.Id).Error; err != nil {
+				return err
+			}
+			_, err := DeleteModelRegistryWithOptionalSuppression(tx, &current, "root", "serialized")
+			return err
+		})
+	}()
+	<-deleteLocked
+
+	pointerDone := make(chan error, 1)
+	go func() {
+		pointerDone <- DB.Transaction(func(tx *gorm.DB) error {
+			if err := LockPricingRuntimeAuthorityTx(tx, "pointer_change_test"); err != nil {
+				return err
+			}
+			return tx.Model(&PricingRuntimeState{}).Where("id = ?", PricingRuntimeStateSingletonID).
+				Updates(map[string]any{"active_official_snapshot_id": "op_delete_new", "revision": int64(12)}).Error
+		})
+	}()
+	select {
+	case err := <-pointerDone:
+		require.FailNow(t, "pointer change crossed suppression authority fence", "%v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(releaseDelete)
+	require.NoError(t, <-deleteDone)
+	require.NoError(t, <-pointerDone)
+
+	suppression, err := GetActiveModelRegistrySuppression("family-old")
+	require.NoError(t, err)
+	assert.Equal(t, "family-old", suppression.CanonicalModelID)
+	assert.Equal(t, "op_delete_old", suppression.SourceSnapshotID)
+	assert.Equal(t, "old-row-hash", suppression.SourceCandidateHash)
+	assert.Equal(t, int64(11), suppression.SourceRevision)
+}
+
 func TestConcurrentDeleteAndDraftCreateNoGhost(t *testing.T) {
 	setupRegistrySuppressionTestDB(t)
-	seedOfficialPrice(t, "", "gpt-race", "", 0)
+	seedOfficialPrice(t, "op_race", "gpt-race", "", 1)
 
 	m := &Model{ModelName: "gpt-race", Status: 0}
 	require.NoError(t, m.Insert())
@@ -428,7 +608,7 @@ func TestRegistryAuthorityLockOrdersDeleteAndCreate(t *testing.T) {
 	// semantics exercised via hook on SQLite execution): after both ops,
 	// suppressed => no live row. Restore interleaving yields one fresh draft.
 	setupRegistrySuppressionTestDB(t)
-	seedOfficialPrice(t, "", "gpt-lock-order", "", 0)
+	seedOfficialPrice(t, "op_lock_order", "gpt-lock-order", "", 1)
 
 	t.Run("delete_then_create_no_ghost", func(t *testing.T) {
 		m := &Model{ModelName: "gpt-lock-order", Status: 0, Description: "x"}

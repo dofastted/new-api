@@ -4,43 +4,43 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/pkg/pricingruntime"
 )
+
+const authorityLevelUnpriced model.AuthorityLevel = "unpriced"
 
 // PricingResolveOptions controls list projection behavior.
 type PricingResolveOptions struct {
-	// IncludeOrphans includes manual overrides that are not in catalog/registry/ability.
+	// IncludeOrphans includes local prices that are not in catalog/registry/ability.
 	// Default false: management lists hide historical noise.
 	IncludeOrphans bool
 	// IncludeRetired includes retired official rows that are not currently routable.
 	// Default false: default projections hide retired non-routable models; audit
-	// callers set true. Ability/routing is read at build time, not frozen into
-	// the pricing generation.
+	// callers set true. Ability/routing is evaluated dynamically and is not frozen
+	// into the pricing generation.
 	IncludeRetired bool
 }
 
-// PricingResolver is an immutable in-memory authority merge for model pricing.
-// Build once from DB SSOT, then Resolve/List without further DB/HTTP.
+// PricingResolver is an immutable management projection of one published
+// pricing generation plus registry/ability visibility captured at build time.
 type PricingResolver struct {
-	viewsByName map[string]ModelPricingView
-	names       []string
+	generation       *pricingruntime.PricingGeneration
+	viewsByName      map[string]ModelPricingView
+	viewsByCanonical map[string]ModelPricingView
+	visibleCanonical map[string]struct{}
+	names            []string
 }
 
-// BuildPricingResolver loads SSOT tables and builds an immutable resolver snapshot.
+// BuildPricingResolver projects the published generation. Pricing authority,
+// aliases, configs, lifecycle, and hashes are never re-merged from DB here;
+// only registry and enabled-ability visibility are queried dynamically.
 func BuildPricingResolver(opts PricingResolveOptions) (*PricingResolver, error) {
-	overrides, err := model.GetAllModelPricingOverrides()
-	if err != nil {
-		return nil, err
-	}
-	officialRows, err := model.GetActiveOfficialPricingRows()
-	if err != nil {
-		return nil, err
-	}
-	fallbackConfigs, err := model.GetLegacyModelPricingConfigs()
-	if err != nil {
-		return nil, err
+	gen := pricingruntime.Global.Load()
+	if gen == nil {
+		return nil, fmt.Errorf("pricing generation is not published")
 	}
 	registryNames, err := model.ListModelNames()
 	if err != nil {
@@ -51,173 +51,256 @@ func BuildPricingResolver(opts PricingResolveOptions) (*PricingResolver, error) 
 		return nil, err
 	}
 
-	overrideByName := make(map[string]model.ModelPricingOverride, len(overrides))
-	for _, item := range overrides {
-		overrideByName[item.ModelName] = item
+	registryCanonical := make(map[string]struct{}, len(registryNames))
+	abilityCanonical := make(map[string]struct{}, len(abilityNames))
+	for _, name := range registryNames {
+		registryCanonical[gen.ResolveCanonicalModelID(name)] = struct{}{}
 	}
-	abilitySet := make(map[string]struct{}, len(abilityNames))
 	for _, name := range abilityNames {
-		abilitySet[name] = struct{}{}
-	}
-	officialByName := make(map[string]model.OfficialModelPrice, len(officialRows))
-	for _, row := range officialRows {
-		officialByName[row.ModelName] = row
+		abilityCanonical[gen.ResolveCanonicalModelID(name)] = struct{}{}
 	}
 
-	// Core name set: catalog ∪ registry ∪ enabled ability.
-	// Retired non-routable official rows stay in officialByName (for price
-	// generation / audit) but are excluded from default list projection unless
-	// IncludeRetired or currently routable via ability.
-	coreNames := make(map[string]struct{}, len(officialRows)+len(registryNames)+len(abilityNames))
-	for _, row := range officialRows {
-		if !opts.IncludeRetired && row.Lifecycle == model.OfficialPriceLifecycleRetired {
-			if _, routable := abilitySet[row.ModelName]; !routable {
+	visibleCanonical := make(map[string]struct{}, len(gen.Prices)+len(registryCanonical)+len(abilityCanonical))
+	for canonical, price := range gen.Prices {
+		_, inRegistry := registryCanonical[canonical]
+		_, routable := abilityCanonical[canonical]
+		if price.OfficialRetired && !opts.IncludeRetired && !routable {
+			if price.Authority != pricingruntime.AuthorityLocal || (!opts.IncludeOrphans && !inRegistry) {
 				continue
 			}
 		}
-		coreNames[row.ModelName] = struct{}{}
+		switch price.Authority {
+		case pricingruntime.AuthorityOfficial:
+			visibleCanonical[canonical] = struct{}{}
+		case pricingruntime.AuthorityLocal:
+			if price.OfficialConfigJSON != "" || opts.IncludeOrphans || inRegistry || routable {
+				visibleCanonical[canonical] = struct{}{}
+			}
+		}
+	}
+	for canonical := range registryCanonical {
+		price := gen.Resolve(canonical)
+		if price.OfficialRetired {
+			_, routable := abilityCanonical[canonical]
+			if !opts.IncludeRetired && !routable && price.Authority != pricingruntime.AuthorityLocal {
+				continue
+			}
+		}
+		visibleCanonical[canonical] = struct{}{}
+	}
+	for canonical := range abilityCanonical {
+		visibleCanonical[canonical] = struct{}{}
+	}
+
+	namesSet := make(map[string]struct{}, len(visibleCanonical)+len(registryNames)+len(abilityNames)+len(gen.ExactAliases)+len(gen.PatternAliases))
+	for canonical := range visibleCanonical {
+		namesSet[canonical] = struct{}{}
 	}
 	for _, name := range registryNames {
-		// Registry drafts of retired non-routable models remain hidden from the
-		// default pricing list; model-meta admin list still shows them.
-		if !opts.IncludeRetired {
-			if row, ok := officialByName[name]; ok && row.Lifecycle == model.OfficialPriceLifecycleRetired {
-				if _, routable := abilitySet[name]; !routable {
-					if _, hasManual := overrideByName[name]; !hasManual {
-						continue
-					}
-				}
-			}
+		if _, visible := visibleCanonical[gen.ResolveCanonicalModelID(name)]; visible {
+			namesSet[name] = struct{}{}
 		}
-		coreNames[name] = struct{}{}
 	}
 	for _, name := range abilityNames {
-		coreNames[name] = struct{}{}
-	}
-	// Expand aliases for core names using official/override maps.
-	expandPricingAliases(officialByName, coreNames)
-	expandPricingAliases(overrideByName, coreNames)
-
-	names := make(map[string]struct{}, len(coreNames)+len(fallbackConfigs)+len(overrides))
-	for name := range coreNames {
-		names[name] = struct{}{}
-	}
-	// Fallback defaults only for names already in core set (or when orphans enabled).
-	for modelName := range fallbackConfigs {
-		if _, ok := coreNames[modelName]; ok || opts.IncludeOrphans {
-			names[modelName] = struct{}{}
+		if _, visible := visibleCanonical[gen.ResolveCanonicalModelID(name)]; visible {
+			namesSet[name] = struct{}{}
 		}
 	}
-	if opts.IncludeOrphans {
-		for modelName := range overrideByName {
-			names[modelName] = struct{}{}
+	for expression, canonical := range gen.ExactAliases {
+		if _, visible := visibleCanonical[canonical]; visible {
+			namesSet[expression] = struct{}{}
 		}
-		for modelName := range fallbackConfigs {
-			names[modelName] = struct{}{}
+	}
+	for _, alias := range gen.PatternAliases {
+		if _, visible := visibleCanonical[alias.CanonicalModelID]; visible {
+			namesSet[alias.Expression] = struct{}{}
 		}
-		expandPricingAliases(overrideByName, names)
-		expandPricingAliases(officialByName, names)
-	} else {
-		// Keep only overrides that hit core/alias names.
-		// aliases already expanded into coreNames via expandPricingAliases above.
 	}
 
-	modelNames := make([]string, 0, len(names))
-	for modelName := range names {
-		modelNames = append(modelNames, modelName)
+	names := make([]string, 0, len(namesSet))
+	for name := range namesSet {
+		names = append(names, name)
 	}
-	sort.Strings(modelNames)
+	sort.Strings(names)
 
-	viewsByName := make(map[string]ModelPricingView, len(modelNames))
-	for _, modelName := range modelNames {
-		view := ModelPricingView{ModelName: modelName, Authority: model.AuthorityLevelFallback, AuthorityModelName: modelName}
-		if row, ok := lookupPricingValue(modelName, officialByName); ok {
-			cfg := model.ModelPricingConfigFromOfficialPrice(row)
-			officialHash, err := model.ModelPricingConfigHash(cfg)
-			if err != nil {
-				return nil, fmt.Errorf("hash official pricing for %s: %w", row.ModelName, err)
-			}
-			view.Authority = model.AuthorityLevelOfficial
-			view.AuthorityModelName = row.ModelName
-			view.EffectiveConfig = cfg
-			view.OfficialConfig = &cfg
-			view.OfficialConfigHash = officialHash
-			view.OfficialStale = row.Stale
-			view.OfficialLifecycle = row.Lifecycle
-			view.OfficialRetired = row.Lifecycle == model.OfficialPriceLifecycleRetired
-			view.OfficialLastConfirmedAt = row.LastConfirmedAt
-		} else if cfg, ok := lookupPricingValue(modelName, fallbackConfigs); ok {
-			view.EffectiveConfig = cfg
+	viewsByName := make(map[string]ModelPricingView, len(names))
+	for _, name := range names {
+		view, err := projectGenerationPrice(name, gen.Resolve(name))
+		if err != nil {
+			return nil, err
 		}
-		if item, ok := lookupPricingValue(modelName, overrideByName); ok {
-			cfg, valid, err := model.ParseModelPricingConfig(item.PricingConfig)
-			if err != nil {
-				return nil, fmt.Errorf("parse manual pricing override for %s: %w", modelName, err)
-			}
-			if valid {
-				view.Authority = model.AuthorityLevelManual
-				view.EffectiveConfig = cfg
-				view.AuthorityModelName = item.ModelName
-				view.ManualConfig = &cfg
-				view.ManualOrigin = item.Origin
-				view.PricingConflict = item.ModelName == modelName &&
-					view.OfficialConfig != nil &&
-					!model.ModelPricingConfigsEqual(cfg, *view.OfficialConfig) &&
-					item.ReviewedOfficialHash != view.OfficialConfigHash
-			}
+		viewsByName[name] = view
+	}
+	viewsByCanonical := make(map[string]ModelPricingView, len(visibleCanonical))
+	for canonical := range visibleCanonical {
+		view, err := projectGenerationPrice(canonical, gen.Resolve(canonical))
+		if err != nil {
+			return nil, err
 		}
-		// Drop pure-fallback rows that have empty effective config and no core membership when not orphan mode.
-		if !opts.IncludeOrphans {
-			if _, inCore := coreNames[modelName]; !inCore && view.ManualConfig == nil && view.OfficialConfig == nil {
-				continue
-			}
-		}
-		viewsByName[modelName] = view
+		viewsByCanonical[canonical] = view
 	}
 
-	ordered := make([]string, 0, len(viewsByName))
-	for name := range viewsByName {
-		ordered = append(ordered, name)
-	}
-	sort.Strings(ordered)
-	return &PricingResolver{viewsByName: viewsByName, names: ordered}, nil
+	return &PricingResolver{
+		generation:       gen,
+		viewsByName:      viewsByName,
+		viewsByCanonical: viewsByCanonical,
+		visibleCanonical: visibleCanonical,
+		names:            names,
+	}, nil
 }
 
-// Resolve returns pricing authority for one model name.
+func projectGenerationPrice(modelName string, price pricingruntime.ResolvedPrice) (ModelPricingView, error) {
+	view := ModelPricingView{
+		ModelName:               modelName,
+		Authority:               authorityLevelUnpriced,
+		AuthorityModelName:      price.CanonicalModelID,
+		OfficialStale:           price.OfficialStale,
+		OfficialRetired:         price.OfficialRetired,
+		OfficialLifecycle:       price.OfficialLifecycle,
+		OfficialLastConfirmedAt: price.OfficialLastConfirmedAt,
+		OfficialConfigHash:      price.OfficialConfigHash,
+	}
+	if price.OfficialConfigJSON != "" {
+		cfg, ok, err := model.ParseModelPricingConfig(price.OfficialConfigJSON)
+		if err != nil {
+			return ModelPricingView{}, fmt.Errorf("parse published official pricing for %s: %w", price.CanonicalModelID, err)
+		}
+		if !ok {
+			return ModelPricingView{}, fmt.Errorf("published official pricing for %s is empty", price.CanonicalModelID)
+		}
+		view.OfficialConfig = &cfg
+	}
+	switch price.Authority {
+	case pricingruntime.AuthorityLocal:
+		cfg, ok, err := model.ParseModelPricingConfig(price.ConfigJSON)
+		if err != nil {
+			return ModelPricingView{}, fmt.Errorf("parse published local pricing for %s: %w", price.CanonicalModelID, err)
+		}
+		if !ok {
+			return ModelPricingView{}, fmt.Errorf("published local pricing for %s is empty", price.CanonicalModelID)
+		}
+		view.Authority = model.AuthorityLevelManual
+		view.EffectiveConfig = cfg
+		view.ManualConfig = &cfg
+		view.ManualOrigin = price.LocalOrigin
+		view.PricingConflict = modelName == price.CanonicalModelID &&
+			price.OfficialConfigHash != "" &&
+			price.ConfigHash != price.OfficialConfigHash &&
+			price.ReviewedOfficialHash != price.OfficialConfigHash
+	case pricingruntime.AuthorityOfficial:
+		if view.OfficialConfig == nil {
+			return ModelPricingView{}, fmt.Errorf("published official pricing for %s is missing config evidence", price.CanonicalModelID)
+		}
+		view.Authority = model.AuthorityLevelOfficial
+		view.EffectiveConfig = *view.OfficialConfig
+	case pricingruntime.AuthorityUnpriced:
+		// Explicit zero-value config: absence is typed as unpriced, never fallback.
+	default:
+		return ModelPricingView{}, fmt.Errorf("published pricing for %s has unsupported authority %q", price.CanonicalModelID, price.Authority)
+	}
+	return view, nil
+}
+
+// Resolve returns the generation decision for a visible model or alias.
 func (r *PricingResolver) Resolve(modelName string) (ModelPricingView, bool) {
-	if r == nil {
+	if r == nil || r.generation == nil {
 		return ModelPricingView{}, false
 	}
-	for _, candidate := range ratio_setting.PricingLookupNames(modelName) {
-		if view, ok := r.viewsByName[candidate]; ok {
-			return view, true
-		}
+	modelName = strings.TrimSpace(modelName)
+	if view, ok := r.viewsByName[modelName]; ok {
+		return cloneModelPricingView(view), true
 	}
-	return ModelPricingView{}, false
+	canonical := r.generation.ResolveCanonicalModelID(modelName)
+	if _, visible := r.visibleCanonical[canonical]; !visible {
+		return ModelPricingView{}, false
+	}
+	view, ok := r.viewsByCanonical[canonical]
+	if !ok {
+		return ModelPricingView{}, false
+	}
+	view.ModelName = modelName
+	view.PricingConflict = false
+	return cloneModelPricingView(view), true
 }
 
-// List returns all projected views in stable order.
+// Revision identifies the exact published generation projected by the resolver.
+func (r *PricingResolver) Revision() int64 {
+	if r == nil || r.generation == nil {
+		return 0
+	}
+	return r.generation.Revision
+}
+
+// InputsHash identifies the exact published generation projected by the resolver.
+func (r *PricingResolver) InputsHash() string {
+	if r == nil || r.generation == nil {
+		return ""
+	}
+	return r.generation.BuiltFromInputsHash
+}
+
+// OfficialSnapshotID identifies the official snapshot bound to this resolver.
+func (r *PricingResolver) OfficialSnapshotID() string {
+	if r == nil || r.generation == nil {
+		return ""
+	}
+	return r.generation.OfficialSnapshotID
+}
+
+// List returns cloned projected views in stable order.
 func (r *PricingResolver) List() []ModelPricingView {
 	if r == nil {
 		return nil
 	}
 	out := make([]ModelPricingView, 0, len(r.names))
 	for _, name := range r.names {
-		out = append(out, r.viewsByName[name])
+		out = append(out, cloneModelPricingView(r.viewsByName[name]))
 	}
 	return out
 }
 
-// ListModelPricing builds the management pricing list via PricingResolver.
-// Ordinary list defaults to IncludeOrphans=false; audit callers must pass
-// IncludeOrphans=true explicitly.
+func cloneModelPricingView(view ModelPricingView) ModelPricingView {
+	view.EffectiveConfig = cloneModelPricingConfig(view.EffectiveConfig)
+	if view.ManualConfig != nil {
+		cfg := cloneModelPricingConfig(*view.ManualConfig)
+		view.ManualConfig = &cfg
+	}
+	if view.OfficialConfig != nil {
+		cfg := cloneModelPricingConfig(*view.OfficialConfig)
+		view.OfficialConfig = &cfg
+	}
+	return view
+}
+
+func cloneModelPricingConfig(cfg model.ModelPricingConfig) model.ModelPricingConfig {
+	cfg.Price = clonePricingFloat(cfg.Price)
+	cfg.Ratio = clonePricingFloat(cfg.Ratio)
+	cfg.CompletionRatio = clonePricingFloat(cfg.CompletionRatio)
+	cfg.CacheRatio = clonePricingFloat(cfg.CacheRatio)
+	cfg.CreateCacheRatio = clonePricingFloat(cfg.CreateCacheRatio)
+	cfg.CreateCache5mRatio = clonePricingFloat(cfg.CreateCache5mRatio)
+	cfg.CreateCache1hRatio = clonePricingFloat(cfg.CreateCache1hRatio)
+	cfg.ImageRatio = clonePricingFloat(cfg.ImageRatio)
+	cfg.AudioRatio = clonePricingFloat(cfg.AudioRatio)
+	cfg.AudioCompletionRatio = clonePricingFloat(cfg.AudioCompletionRatio)
+	return cfg
+}
+
+func clonePricingFloat(value *float64) *float64 {
+	if value == nil {
+		return nil
+	}
+	cloned := *value
+	return &cloned
+}
+
+// ListModelPricing builds the default management projection.
 func ListModelPricing(ctx context.Context) ([]ModelPricingView, error) {
 	return ListModelPricingWithOptions(ctx, PricingResolveOptions{IncludeOrphans: false})
 }
 
-// ListModelPricingWithOptions allows audit callers to include orphans and/or
-// retired non-routable official rows. Ability/routing visibility is evaluated
-// at read time and does not require a pricing revision bump.
+// ListModelPricingWithOptions projects one published generation with current
+// registry/ability visibility; visibility changes do not bump pricing revision.
 func ListModelPricingWithOptions(_ context.Context, opts PricingResolveOptions) ([]ModelPricingView, error) {
 	resolver, err := BuildPricingResolver(opts)
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/pricingruntime"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -34,8 +35,18 @@ func lockModelRegistryAuthorityTx(tx *gorm.DB, op string) error {
 		return err
 	}
 	var state PricingRuntimeState
-	// Prefer GORM clause.Locking (emits SELECT ... FOR UPDATE on MySQL/Postgres).
-	// SQLite accepts/ignores FOR UPDATE while still serializing writers.
+	// SQLite ignores FOR UPDATE. A no-op singleton update acquires its write
+	// reservation so another pointer writer cannot pass this authority fence.
+	// Repeating it in one transaction is safe for nested pricing helpers.
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		if err := tx.Exec(
+			"UPDATE pricing_runtime_state SET updated_at = updated_at WHERE id = ?",
+			PricingRuntimeStateSingletonID,
+		).Error; err != nil {
+			return err
+		}
+	}
+	// GORM emits SELECT ... FOR UPDATE on MySQL/Postgres.
 	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 		First(&state, PricingRuntimeStateSingletonID).Error; err != nil {
 		return err
@@ -46,7 +57,6 @@ func lockModelRegistryAuthorityTx(tx *gorm.DB, op string) error {
 	return nil
 }
 
-
 // ResolveCanonicalModelID maps a requested model/alias name to its canonical
 // family ID using the active catalog alias generation. Local-only names resolve
 // to themselves (self-canonical).
@@ -54,10 +64,27 @@ func ResolveCanonicalModelID(name string) (string, error) {
 	return ResolveCanonicalModelIDTx(DB, name)
 }
 
-// ResolveCanonicalModelIDTx is the transaction-safe form used by local price
-// writers that already hold a primary-DB transaction (SQLite would deadlock if
-// we opened a second connection via the global DB handle).
+// ResolveCanonicalModelIDTx resolves against the authoritative singleton pointer
+// and its generation-bound aliases within the caller's transaction. Exact aliases
+// win before canonically ordered patterns; local-only names remain self-canonical.
 func ResolveCanonicalModelIDTx(tx *gorm.DB, name string) (string, error) {
+	if tx == nil {
+		return "", fmt.Errorf("transaction is required")
+	}
+	var state PricingRuntimeState
+	if err := tx.First(&state, PricingRuntimeStateSingletonID).Error; err != nil {
+		return "", err
+	}
+	return resolveCanonicalModelIDForStateTx(tx, name, state)
+}
+
+// ResolveCanonicalModelIDForStateTx resolves using a runtime state already
+// captured under the caller's pricing authority lock.
+func ResolveCanonicalModelIDForStateTx(tx *gorm.DB, name string, state PricingRuntimeState) (string, error) {
+	return resolveCanonicalModelIDForStateTx(tx, name, state)
+}
+
+func resolveCanonicalModelIDForStateTx(tx *gorm.DB, name string, state PricingRuntimeState) (string, error) {
 	if tx == nil {
 		return "", fmt.Errorf("transaction is required")
 	}
@@ -65,43 +92,48 @@ func ResolveCanonicalModelIDTx(tx *gorm.DB, name string) (string, error) {
 	if name == "" {
 		return "", fmt.Errorf("model name is required")
 	}
-	snapshotID, err := getActiveOfficialPricingSnapshotIDTx(tx)
-	if err != nil {
-		return "", err
-	}
+	snapshotID := strings.TrimSpace(state.ActiveOfficialSnapshotID)
 	if snapshotID == "" {
 		return name, nil
 	}
-	var alias CatalogModelAlias
-	err = tx.Where(
-		"snapshot_id = ? AND normalized_expression = ? AND match_kind = ?",
-		snapshotID, strings.ToLower(name), CatalogAliasMatchExact,
-	).First(&alias).Error
-	if err == nil && strings.TrimSpace(alias.CanonicalModelID) != "" {
-		return strings.TrimSpace(alias.CanonicalModelID), nil
-	}
-	if err != nil && err != gorm.ErrRecordNotFound {
+	var aliases []CatalogModelAlias
+	if err := tx.Where("snapshot_id = ?", snapshotID).Find(&aliases).Error; err != nil {
 		return "", err
 	}
+	normalized := strings.ToLower(name)
+	patterns := make([]pricingruntime.AliasBinding, 0, len(aliases))
+	for _, alias := range aliases {
+		expression := strings.ToLower(strings.TrimSpace(alias.NormalizedExpression))
+		canonical := strings.TrimSpace(alias.CanonicalModelID)
+		if expression == "" || canonical == "" {
+			return "", fmt.Errorf("catalog alias has empty expression or canonical id")
+		}
+		switch strings.TrimSpace(alias.MatchKind) {
+		case CatalogAliasMatchExact:
+			if expression == normalized {
+				return canonical, nil
+			}
+		case CatalogAliasMatchPattern:
+			patterns = append(patterns, pricingruntime.AliasBinding{
+				Expression: expression, MatchKind: pricingruntime.MatchPattern,
+				CanonicalModelID: canonical, Provider: strings.TrimSpace(alias.Provider),
+				Source: strings.TrimSpace(alias.Source), Evidence: strings.TrimSpace(alias.Evidence),
+				Lifecycle: strings.TrimSpace(alias.Lifecycle), Precedence: alias.Precedence,
+			})
+		default:
+			return "", fmt.Errorf("catalog alias %q has unsupported match kind %q", expression, alias.MatchKind)
+		}
+	}
+	pricingruntime.SortPatternAliases(patterns)
+	if err := pricingruntime.ValidatePatternAliasOverlaps(patterns); err != nil {
+		return "", err
+	}
+	for _, alias := range patterns {
+		if pricingruntime.MatchPatternAlias(alias.Expression, normalized) {
+			return alias.CanonicalModelID, nil
+		}
+	}
 	return name, nil
-}
-
-// IsOfficialDiscoveredCanonical reports whether the canonical ID currently has
-// an official catalog price row (any lifecycle). Local-only self-canonical IDs
-// without official discovery return false and must not invent suppressions.
-func IsOfficialDiscoveredCanonical(canonical string) (bool, error) {
-	canonical = strings.TrimSpace(canonical)
-	if canonical == "" {
-		return false, nil
-	}
-	var count int64
-	err := DB.Model(&OfficialModelPrice{}).
-		Where("active = ? AND model_name = ?", true, canonical).
-		Count(&count).Error
-	if err != nil {
-		return false, err
-	}
-	return count > 0, nil
 }
 
 // OfficialSuppressionEvidence captures generation evidence written with a
@@ -112,36 +144,80 @@ type OfficialSuppressionEvidence struct {
 	SourceRevision      int64
 }
 
-// LoadOfficialSuppressionEvidence loads active generation metadata for a
-// canonical model at suppression time.
-func LoadOfficialSuppressionEvidence(canonical string) (OfficialSuppressionEvidence, error) {
-	var out OfficialSuppressionEvidence
-	snapshotID, err := GetActiveOfficialPricingSnapshotID()
-	if err != nil {
-		return out, err
+type officialSuppressionPointerEvidence struct {
+	Official bool
+	Evidence OfficialSuppressionEvidence
+}
+
+// loadOfficialSuppressionPointerEvidence binds classification and evidence to
+// one singleton pointer read and one row from that exact immutable snapshot.
+// It intentionally never consults active flags. An empty pointer or a canonical
+// absent from the selected snapshot is non-official and has no evidence.
+func loadOfficialSuppressionPointerEvidence(canonical string) (officialSuppressionPointerEvidence, error) {
+	var state PricingRuntimeState
+	if err := DB.First(&state, PricingRuntimeStateSingletonID).Error; err != nil {
+		return officialSuppressionPointerEvidence{}, err
 	}
-	out.SourceSnapshotID = snapshotID
-	if rev, revErr := GetPricingRuntimeRevision(); revErr == nil {
-		out.SourceRevision = rev
+	return loadOfficialSuppressionPointerEvidenceTx(DB, canonical, state)
+}
+
+func loadOfficialSuppressionPointerEvidenceTx(tx *gorm.DB, canonical string, state PricingRuntimeState) (officialSuppressionPointerEvidence, error) {
+	var out officialSuppressionPointerEvidence
+	if tx == nil {
+		return out, fmt.Errorf("transaction is required")
 	}
+	canonical = strings.TrimSpace(canonical)
+	if canonical == "" {
+		return out, nil
+	}
+	snapshotID := strings.TrimSpace(state.ActiveOfficialSnapshotID)
 	if snapshotID == "" {
 		return out, nil
 	}
-	var snap OfficialPricingSnapshot
-	if err := DB.Where("snapshot_id = ?", snapshotID).First(&snap).Error; err == nil {
-		out.SourceCandidateHash = snap.CandidateHash
-	}
-	// Prefer row-level content hash when present.
+
 	var row OfficialModelPrice
-	if err := DB.Where("active = ? AND model_name = ?", true, canonical).First(&row).Error; err == nil {
-		if row.ContentHash != "" {
-			out.SourceCandidateHash = row.ContentHash
+	err := tx.Where("snapshot_id = ? AND model_name = ?", snapshotID, canonical).
+		Order("id ASC").First(&row).Error
+	if err == gorm.ErrRecordNotFound {
+		return out, nil
+	}
+	if err != nil {
+		return out, err
+	}
+
+	out.Official = true
+	out.Evidence = OfficialSuppressionEvidence{
+		SourceSnapshotID:    snapshotID,
+		SourceCandidateHash: strings.TrimSpace(row.ContentHash),
+		SourceRevision:      state.Revision,
+	}
+	if out.Evidence.SourceCandidateHash == "" {
+		var snapshot OfficialPricingSnapshot
+		err = tx.Where("snapshot_id = ?", snapshotID).First(&snapshot).Error
+		if err != nil && err != gorm.ErrRecordNotFound {
+			return officialSuppressionPointerEvidence{}, err
 		}
-		if row.SnapshotID != "" {
-			out.SourceSnapshotID = row.SnapshotID
+		if err == nil {
+			out.Evidence.SourceCandidateHash = strings.TrimSpace(snapshot.CandidateHash)
 		}
 	}
 	return out, nil
+}
+
+// IsOfficialDiscoveredCanonical reports whether the canonical ID has an
+// official catalog price row in the singleton pointer-selected snapshot (any
+// lifecycle). Local-only self-canonical IDs must not invent suppressions.
+func IsOfficialDiscoveredCanonical(canonical string) (bool, error) {
+	decision, err := loadOfficialSuppressionPointerEvidence(canonical)
+	return decision.Official, err
+}
+
+// LoadOfficialSuppressionEvidence loads pointer-selected generation metadata
+// for a canonical model at suppression time. Missing pointer/row returns zero
+// evidence and never falls back to active-row selectors.
+func LoadOfficialSuppressionEvidence(canonical string) (OfficialSuppressionEvidence, error) {
+	decision, err := loadOfficialSuppressionPointerEvidence(canonical)
+	return decision.Evidence, err
 }
 
 // UpsertModelRegistrySuppressionTx writes/refreshes an active canonical
@@ -219,31 +295,25 @@ func DeleteModelRegistryWithOptionalSuppression(tx *gorm.DB, item *Model, actor,
 	if item == nil || item.Id == 0 {
 		return false, fmt.Errorf("model is required")
 	}
-	// Resolve + evidence reads use the global DB and must run BEFORE the
-	// authority lock. Taking the singleton FOR UPDATE on `tx` then touching
-	// pricing_runtime_state via another connection deadlocks SQLite and can
-	// stall MySQL/Postgres under connection pools.
-	canonical, err := ResolveCanonicalModelID(item.ModelName)
-	if err != nil {
-		return false, err
-	}
-	official, err := IsOfficialDiscoveredCanonical(canonical)
-	if err != nil {
-		return false, err
-	}
-	var evidence OfficialSuppressionEvidence
-	if official {
-		evidence, err = LoadOfficialSuppressionEvidence(canonical)
-		if err != nil {
-			return false, err
-		}
-		if reason == "" {
-			reason = "admin_delete"
-		}
-	}
-
 	if err := lockModelRegistryAuthorityTx(tx, "delete"); err != nil {
 		return false, err
+	}
+	var state PricingRuntimeState
+	if err := tx.First(&state, PricingRuntimeStateSingletonID).Error; err != nil {
+		return false, err
+	}
+	canonical, err := resolveCanonicalModelIDForStateTx(tx, item.ModelName, state)
+	if err != nil {
+		return false, err
+	}
+	decision, err := loadOfficialSuppressionPointerEvidenceTx(tx, canonical, state)
+	if err != nil {
+		return false, err
+	}
+	official := decision.Official
+	evidence := decision.Evidence
+	if official && reason == "" {
+		reason = "admin_delete"
 	}
 	if official {
 		suppression := &ModelRegistrySuppression{

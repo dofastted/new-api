@@ -102,10 +102,11 @@ func TestSyncService_NeverWritesManualOverride(t *testing.T) {
 	forceOfflineCatalogFetch(t)
 
 	manualRatio := 9.0
-	cfg := model.ModelPricingConfig{
+	cfg, err := model.NormalizeCompleteModelPricingConfig(model.ModelPricingConfig{
 		Mode:  model.ModelPricingModePerToken,
 		Ratio: &manualRatio,
-	}
+	})
+	require.NoError(t, err)
 	require.NoError(t, model.UpsertModelPricingOverrideTx(model.DB, "manual-keep-model", cfg, model.ModelPricingOverrideOriginAdmin))
 
 	require.NoError(t, model.DB.Create(&model.OfficialModelPrice{

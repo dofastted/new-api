@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/pricingruntime"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"gorm.io/gorm"
@@ -35,6 +36,7 @@ var ErrLocalPriceVersionConflict = fmt.Errorf("local price version conflict")
 var ErrAliasSpecificLocalPrice = fmt.Errorf("alias-specific local price rows are not allowed")
 
 var loadedPricingRuntimeRevision atomic.Int64
+var pricingRuntimeCompatibilityReady atomic.Bool
 
 // ModelPricingOverride is the single persisted source of manual model pricing.
 // The row's existence means official pricing must not change this model's price.
@@ -504,30 +506,20 @@ func LoadManualPricingOverridesIntoRuntime() error {
 }
 
 func RefreshPricingRuntime() error {
-	migrationCompleted, err := modelPricingOverrideMigrationCompleted()
+	pricingRuntimeCompatibilityReady.Store(false)
+	gen, err := BuildShadowPricingGeneration()
 	if err != nil {
 		return err
 	}
-	if migrationCompleted {
-		ratio_setting.ResetFallbackPricingToDefaults()
-	}
-	if err := LoadActiveOfficialPricingIntoRuntime(); err != nil {
+	if err := PublishShadowPricingGeneration(gen); err != nil {
 		return err
 	}
-	if err := LoadManualPricingOverridesIntoRuntime(); err != nil {
-		return err
-	}
-	RefreshPricing()
-	revision, err := GetPricingRuntimeRevision()
-	if err != nil {
-		return err
-	}
-	loadedPricingRuntimeRevision.Store(revision)
-	// Shadow generation is best-effort and non-authoritative. Failure must not
-	// roll back the legacy map load used by current billing readers.
-	if _, shadowErr := RebuildAndPublishShadowPricingGeneration(); shadowErr != nil {
-		common.SysLog(fmt.Sprintf("shadow pricing generation rebuild skipped: %v", shadowErr))
-	}
+
+	// The published generation is the sole runtime pricing authority. Legacy
+	// ratio_setting maps remain available only as migration/audit input and are
+	// never refreshed during startup or ordinary runtime reloads.
+	loadedPricingRuntimeRevision.Store(gen.Revision)
+	pricingRuntimeCompatibilityReady.Store(true)
 	return nil
 }
 
@@ -536,19 +528,21 @@ func ReloadPricingRuntimeIfRevisionChanged() error {
 	if err != nil {
 		return err
 	}
-	if revision == loadedPricingRuntimeRevision.Load() {
+	loaded := pricingruntime.Global.Load()
+	if pricingRuntimeCompatibilityReady.Load() && loaded != nil && loaded.Revision == revision && revision == loadedPricingRuntimeRevision.Load() {
 		return nil
 	}
 	return RefreshPricingRuntime()
 }
 
-// MarkPricingRuntimeLoadedRevision advances the process-local loaded revision
-// only after a successful generation publish/recovery.
+// MarkPricingRuntimeLoadedRevision advances the process-local marker only after
+// callers have completed authoritative publication for the supplied revision.
 func MarkPricingRuntimeLoadedRevision(revision int64) error {
 	if revision < 0 {
 		return fmt.Errorf("revision must be non-negative")
 	}
 	loadedPricingRuntimeRevision.Store(revision)
+	pricingRuntimeCompatibilityReady.Store(true)
 	return nil
 }
 

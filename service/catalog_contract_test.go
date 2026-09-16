@@ -264,10 +264,10 @@ func TestMergeOfficialPricingRowsCarriesDisabledProviderIncludingNonRoutable(t *
 	require.NoError(t, model.DB.Model(&model.CatalogSourceState{}).
 		Where("provider = ?", OfficialPricingProviderOpenAI).
 		Updates(map[string]any{
-			"last_result":                "succeeded",
-			"last_success_count":         12,
-			"last_success_content_hash":  "hash-before-disable",
-			"last_succeeded_at":          lastConfirmedAt,
+			"last_result":               "succeeded",
+			"last_success_count":        12,
+			"last_success_content_hash": "hash-before-disable",
+			"last_succeeded_at":         lastConfirmedAt,
 		}).Error)
 	updated, err := SetCatalogSourceEnabled(OfficialPricingProviderOpenAI, false, openaiView.Version, "tester")
 	require.NoError(t, err)
@@ -362,9 +362,8 @@ func TestMergeOfficialPricingRowsCarriesDisabledProviderIncludingNonRoutable(t *
 	assert.False(t, keptOrphan)
 }
 
-
 func TestCatalogAuthorityMatrix_MustStayGreen(t *testing.T) {
 	require.Len(t, DefaultOfficialPricingSources(), 7)
-	assert.Equal(t, model.AuthorityLevelManual, (&model.Model{SyncOfficial: 0}).ResolveAuthorityLevel())
-	assert.Equal(t, model.AuthorityLevelOfficial, (&model.Model{SyncOfficial: 1}).ResolveAuthorityLevel())
+	assert.Equal(t, model.AuthorityLevelLocal, (&model.Model{SyncOfficial: 0}).ResolveAuthorityLevel())
+	assert.Equal(t, model.AuthorityLevelLocal, (&model.Model{SyncOfficial: 1}).ResolveAuthorityLevel())
 }

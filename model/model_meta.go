@@ -1,6 +1,8 @@
 package model
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -14,12 +16,17 @@ const (
 	NameRulePrefix
 	NameRuleContains
 	NameRuleSuffix
+
+	// MetadataSourceLocal is the only metadata provenance. Official catalog never
+	// owns registry display/operational fields.
+	MetadataSourceLocal = "local"
 )
 
 type AuthorityLevel string
 
 const (
 	AuthorityLevelManual   AuthorityLevel = "manual"
+	AuthorityLevelLocal    AuthorityLevel = "local"
 	AuthorityLevelOfficial AuthorityLevel = "official"
 	AuthorityLevelFallback AuthorityLevel = "fallback"
 )
@@ -39,7 +46,7 @@ type Model struct {
 	Endpoints     string         `json:"endpoints,omitempty" gorm:"type:text"`
 	PricingConfig string         `json:"pricing_config,omitempty" gorm:"type:text"`
 	Status        int            `json:"status" gorm:"default:1"`
-	SyncOfficial  int            `json:"sync_official" gorm:"default:1"`
+	SyncOfficial  int            `json:"-" gorm:"default:1"` // Legacy inert column; metadata is always local-owned.
 	CreatedTime   int64          `json:"created_time" gorm:"bigint"`
 	UpdatedTime   int64          `json:"updated_time" gorm:"bigint"`
 	DeletedAt     gorm.DeletedAt `json:"-" gorm:"index;uniqueIndex:uk_model_name_delete_at,priority:2"`
@@ -64,10 +71,48 @@ func (mi *Model) ResolveAuthorityLevel() AuthorityLevel {
 	if mi.AuthorityLevel != "" {
 		return mi.AuthorityLevel
 	}
-	if mi.SyncOfficial == 0 {
-		return AuthorityLevelManual
+	return AuthorityLevelLocal
+}
+
+// MetadataSource returns the fixed local provenance for registry metadata.
+func (mi *Model) MetadataSource() string {
+	return MetadataSourceLocal
+}
+
+// metadataContentHashPayload is the canonical local-owned metadata contract.
+// Pricing projection, operational enrichments, timestamps, and sync_official
+// are intentionally excluded so the hash is stable across those changes.
+type metadataContentHashPayload struct {
+	ModelName   string `json:"model_name"`
+	Description string `json:"description"`
+	Icon        string `json:"icon"`
+	Tags        string `json:"tags"`
+	VendorID    int    `json:"vendor_id"`
+	Endpoints   string `json:"endpoints"`
+	Status      int    `json:"status"`
+	NameRule    int    `json:"name_rule"`
+}
+
+// MetadataContentHash returns a deterministic hash over local-owned metadata only.
+func (mi *Model) MetadataContentHash() (string, error) {
+	if mi == nil {
+		return "", fmt.Errorf("cannot hash nil model metadata")
 	}
-	return AuthorityLevelOfficial
+	payload, err := common.Marshal(metadataContentHashPayload{
+		ModelName:   mi.ModelName,
+		Description: mi.Description,
+		Icon:        mi.Icon,
+		Tags:        mi.Tags,
+		VendorID:    mi.VendorID,
+		Endpoints:   mi.Endpoints,
+		Status:      mi.Status,
+		NameRule:    mi.NameRule,
+	})
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(payload)
+	return fmt.Sprintf("%x", sum), nil
 }
 
 func (mi *Model) Insert() error {
@@ -79,19 +124,18 @@ func (mi *Model) InsertTx(tx *gorm.DB) error {
 	mi.CreatedTime = now
 	mi.UpdatedTime = now
 
-	// 保存原始值（因为 Create 后可能被 GORM 的 default 标签覆盖为 1）
+	// Preserve explicit draft/disabled status and force the legacy ownership
+	// column inert for every new local registry row.
 	originalStatus := mi.Status
-	originalSyncOfficial := mi.SyncOfficial
+	mi.SyncOfficial = 0
 
-	// 先创建记录（GORM 会对零值字段应用默认值）
 	if err := tx.Create(mi).Error; err != nil {
 		return err
 	}
 
-	// 使用保存的原始值进行更新，确保零值能正确保存
 	return tx.Model(&Model{}).Where("id = ?", mi.Id).Updates(map[string]interface{}{
 		"status":        originalStatus,
-		"sync_official": originalSyncOfficial,
+		"sync_official": 0,
 	}).Error
 }
 
@@ -110,9 +154,11 @@ func (mi *Model) Update() error {
 
 func (mi *Model) UpdateTx(tx *gorm.DB) error {
 	mi.UpdatedTime = common.GetTimestamp()
-	// 使用 Select 强制更新所有字段，包括零值
+	// sync_official is a legacy inert column and cannot be changed through the
+	// model metadata API. pricing_config remains a transient request/projection
+	// field until the dedicated pricing API fully replaces the combined editor.
 	return tx.Model(&Model{}).Where("id = ?", mi.Id).
-		Select("model_name", "description", "icon", "tags", "vendor_id", "endpoints", "pricing_config", "status", "sync_official", "name_rule", "updated_time").
+		Select("model_name", "description", "icon", "tags", "vendor_id", "endpoints", "pricing_config", "status", "name_rule", "updated_time").
 		Updates(mi).Error
 }
 
@@ -150,7 +196,6 @@ func ListModelNames() ([]string, error) {
 	err := DB.Model(&Model{}).Distinct("model_name").Pluck("model_name", &names).Error
 	return names, err
 }
-
 
 func GetBoundChannelsByModelsMap(modelNames []string) (map[string][]BoundChannel, error) {
 	result := make(map[string][]BoundChannel)

@@ -767,12 +767,16 @@ func ParseKimiOfficialTokenPricing(reader io.Reader, sourceURL string) ([]Offici
 	return entries, nil
 }
 
-// OpenAI pricing rows are JS arrays inside TextTokenPricingTables:
+// OpenAI pricing rows are either:
 //
-//	legacy 3-price: [model, input, cached_input, output]
-//	current 4-price: [model, input, cached_input, flex_or_dash, output]
+//  1. legacy JS arrays inside TextTokenPricingTables:
+//     legacy 3-price: [model, input, cached_input, output]
+//     current 4-price: [model, input, cached_input, flex_or_cache_write, output]
+//  2. markdown tables under "### Standard pricing data":
+//     | Model | Short context input | Short context cached input | Short context cache writes | Short context output | ... |
 //
-// The final numeric token is always output; the optional middle flex column is ignored.
+// The final numeric token is always output for JS rows; the optional middle flex/cache-write column is ignored for JS compatibility.
+// Markdown rows use the short-context columns only.
 var openAIPricingRowPattern = regexp.MustCompile(`\["([^"]+)",\s*([^\]]+)\]`)
 
 func ParseOpenAIOfficialTokenPricing(reader io.Reader, sourceURL string) ([]OfficialTokenPricing, error) {
@@ -780,10 +784,15 @@ func ParseOpenAIOfficialTokenPricing(reader io.Reader, sourceURL string) ([]Offi
 	if err != nil {
 		return nil, fmt.Errorf("failed to read OpenAI pricing response: %w", err)
 	}
-	section := openAIStandardPricingSection(string(bodyBytes))
+	content := string(bodyBytes)
+	section := openAIStandardPricingSection(content)
 	matches := openAIPricingRowPattern.FindAllStringSubmatch(section, -1)
 	if len(matches) == 0 {
-		return nil, fmt.Errorf("no OpenAI pricing rows found")
+		entries, mdErr := parseOpenAIMarkdownTokenPricing(content, sourceURL)
+		if mdErr != nil {
+			return nil, fmt.Errorf("no OpenAI pricing rows found")
+		}
+		return entries, nil
 	}
 	entries := make([]OfficialTokenPricing, 0, len(matches))
 	for _, match := range matches {
@@ -812,6 +821,72 @@ func ParseOpenAIOfficialTokenPricing(reader io.Reader, sourceURL string) ([]Offi
 		return nil, fmt.Errorf("no valid OpenAI pricing entries found")
 	}
 	return entries, nil
+}
+
+func parseOpenAIMarkdownTokenPricing(content, sourceURL string) ([]OfficialTokenPricing, error) {
+	section := openAIMarkdownStandardSection(content)
+	if section == "" {
+		return nil, fmt.Errorf("no OpenAI markdown standard pricing section found")
+	}
+	entries := make([]OfficialTokenPricing, 0, 64)
+	for _, line := range strings.Split(section, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "|") || !strings.Contains(trimmed, "$") {
+			continue
+		}
+		cells := splitMarkdownTableCells(trimmed)
+		if len(cells) < 5 {
+			continue
+		}
+		modelName := normalizeOpenAIModelName(cells[0])
+		if modelName == "" || strings.EqualFold(modelName, "Model") {
+			continue
+		}
+		input, inputOK := parseUSDPerMTok(cells[1])
+		output, outputOK := parseUSDPerMTok(cells[4])
+		if !inputOK || !outputOK || input == 0 {
+			continue
+		}
+		var cacheReadRatio *float64
+		var cacheReadPrice *float64
+		if cacheRead, cacheOK := parseUSDPerMTok(cells[2]); cacheOK && input > 0 {
+			ratio := cacheRead / input
+			cacheReadRatio = &ratio
+			cacheReadPrice = &cacheRead
+		}
+		var cacheWriteRatio *float64
+		var cacheWritePrice *float64
+		if cacheWrite, writeOK := parseUSDPerMTok(cells[3]); writeOK && input > 0 {
+			ratio := cacheWrite / input
+			cacheWriteRatio = &ratio
+			cacheWritePrice = &cacheWrite
+		}
+		entries = append(entries, OfficialTokenPricing{
+			Provider:            OfficialPricingProviderOpenAI,
+			Model:               modelName,
+			SourceURL:           sourceURL,
+			InputUSDPerMTok:     input,
+			OutputUSDPerMTok:    output,
+			CacheReadUSDPerMTok: cacheReadPrice,
+			CacheWriteUSDPerMTok: cacheWritePrice,
+			CacheReadRatio:      cacheReadRatio,
+			CacheWriteRatio:     cacheWriteRatio,
+		})
+	}
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("no valid OpenAI markdown pricing entries found")
+	}
+	return entries, nil
+}
+
+func splitMarkdownTableCells(line string) []string {
+	raw := strings.Trim(strings.TrimSpace(line), "|")
+	parts := strings.Split(raw, "|")
+	cells := make([]string, 0, len(parts))
+	for _, part := range parts {
+		cells = append(cells, strings.TrimSpace(part))
+	}
+	return cells
 }
 
 func resolveOpenAIOfficialPriceTokens(rawValues string) (input float64, cachedInput float64, hasCachedInput bool, output float64, ok bool) {
@@ -887,6 +962,44 @@ func openAIStandardPricingSection(content string) string {
 	section := content[start:]
 	if end := strings.Index(section, `data-value="batch"`); end >= 0 {
 		return section[:end]
+	}
+	return section
+}
+
+func openAIMarkdownStandardSection(content string) string {
+	markers := []string{
+		"### Standard pricing data",
+		"## Standard pricing data",
+		"### Standard",
+	}
+	start := -1
+	for _, marker := range markers {
+		if idx := strings.Index(content, marker); idx >= 0 {
+			start = idx
+			break
+		}
+	}
+	if start < 0 {
+		// Fallback: first markdown table that contains gpt model rows before Batch.
+		if idx := strings.Index(content, "| Model |"); idx >= 0 {
+			start = idx
+		} else {
+			return ""
+		}
+	}
+	section := content[start:]
+	for _, endMarker := range []string{
+		"### Batch pricing data",
+		"## Batch pricing data",
+		"\nBatch\n",
+		"### Batch",
+		"### Flex",
+		"### Priority",
+		"### Fast",
+	} {
+		if end := strings.Index(section[1:], endMarker); end >= 0 {
+			return section[:end+1]
+		}
 	}
 	return section
 }

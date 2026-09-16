@@ -369,22 +369,22 @@ func TestCatalogCandidate_CrossProviderPriceConflictFails(t *testing.T) {
 	// Build rows with same canonical name, different prices, both fresh.
 	rows := []model.OfficialModelPrice{
 		{
-			Provider:           OfficialPricingProviderOpenAI,
-			ModelName:          "shared-model",
-			InputUSDPerMTokens: 1,
+			Provider:            OfficialPricingProviderOpenAI,
+			ModelName:           "shared-model",
+			InputUSDPerMTokens:  1,
 			OutputUSDPerMTokens: 2,
-			ModelRatio:         0.5,
-			CompletionRatio:    2,
-			Lifecycle:          model.OfficialPriceLifecycleFresh,
+			ModelRatio:          0.5,
+			CompletionRatio:     2,
+			Lifecycle:           model.OfficialPriceLifecycleFresh,
 		},
 		{
-			Provider:           OfficialPricingProviderClaude,
-			ModelName:          "shared-model",
-			InputUSDPerMTokens: 9,
+			Provider:            OfficialPricingProviderClaude,
+			ModelName:           "shared-model",
+			InputUSDPerMTokens:  9,
 			OutputUSDPerMTokens: 18,
-			ModelRatio:         4.5,
-			CompletionRatio:    2,
-			Lifecycle:          model.OfficialPriceLifecycleFresh,
+			ModelRatio:          4.5,
+			CompletionRatio:     2,
+			Lifecycle:           model.OfficialPriceLifecycleFresh,
 		},
 	}
 	err := validateCanonicalPriceConflicts(rows)
@@ -517,6 +517,36 @@ func TestCollapseEqualCanonical_AliasSameGeneration(t *testing.T) {
 	assert.Equal(t, 1, selfCount)
 }
 
+func TestValidateAliasConflicts_PatternOverlapFailClosed(t *testing.T) {
+	alias := func(expression, canonical string, precedence int) model.CatalogModelAlias {
+		return model.CatalogModelAlias{
+			NormalizedExpression: expression,
+			MatchKind:            model.CatalogAliasMatchPattern,
+			CanonicalModelID:     canonical,
+			Precedence:           precedence,
+		}
+	}
+
+	err := validateAliasConflicts([]model.CatalogModelAlias{
+		alias("foo-*", "foo-family", 10),
+		alias("*-bar", "bar-family", 10),
+	})
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "overlap")
+
+	require.NoError(t, validateAliasConflicts([]model.CatalogModelAlias{
+		alias("foo-*", "shared-family", 10),
+		alias("*-bar", "shared-family", 10),
+	}))
+	require.NoError(t, validateAliasConflicts([]model.CatalogModelAlias{
+		alias("foo-*", "foo-family", 10),
+		alias("bar-*", "bar-family", 10),
+	}))
+	require.NoError(t, validateAliasConflicts([]model.CatalogModelAlias{
+		alias("foo-*", "foo-family", 20),
+		alias("*-bar", "bar-family", 10),
+	}))
+}
 
 func TestCatalogCandidate_CacheHashIncludes5m1hFields(t *testing.T) {
 	write5m := 6.25
