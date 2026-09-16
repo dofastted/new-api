@@ -178,7 +178,7 @@ func filterAbilitiesByRequestPath(abilities []Ability, requestPath string) []Abi
 			continue
 		}
 		channel, ok := channelsByID[ability.ChannelId]
-		if !ok || ChannelSupportsRequestPath(channel, requestPath) {
+		if !ok || ChannelSupportsRequest(channel, requestPath, ability.Model) {
 			filtered = append(filtered, ability)
 		}
 	}

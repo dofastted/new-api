@@ -1,3 +1,5 @@
+import { zodResolver } from '@hookform/resolvers/zod'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 /*
 Copyright (C) 2023-2026 QuantumNous
 
@@ -17,8 +19,6 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Link } from '@tanstack/react-router'
-import { zodResolver } from '@hookform/resolvers/zod'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowRight,
   HelpCircle,
@@ -118,6 +118,7 @@ import {
 } from '../../api'
 import {
   ADD_MODE_OPTIONS,
+  CHANNEL_INBOUND_ROUTE_OPTIONS,
   CHANNEL_TYPE_OPTIONS,
   CHANNEL_TYPE_WARNINGS,
   ERROR_MESSAGES,
@@ -131,6 +132,7 @@ import {
   CHANNEL_TYPE_ADVANCED_CUSTOM,
   channelFormSchema,
   channelsQueryKeys,
+  defaultInboundRoutesForType,
   getAdvancedCustomStats,
   transformChannelToFormDefaults,
   type ChannelFormValues,
@@ -532,9 +534,29 @@ export function ChannelMutateDrawer({
         return acc
       }, [])
 
-      const missingSourceModels = [...new Set(entries.filter((entry) => Boolean(entry.source) && !currentModelsArray.includes(entry.source)).map((entry) => entry.source))]
+      const missingSourceModels = [
+        ...new Set(
+          entries
+            .filter(
+              (entry) =>
+                Boolean(entry.source) &&
+                !currentModelsArray.includes(entry.source)
+            )
+            .map((entry) => entry.source)
+        ),
+      ]
 
-      const exposedTargetModels = [...new Set(entries.filter((entry) => Boolean(entry.target) && currentModelsArray.includes(entry.target)).map((entry) => entry.target))]
+      const exposedTargetModels = [
+        ...new Set(
+          entries
+            .filter(
+              (entry) =>
+                Boolean(entry.target) &&
+                currentModelsArray.includes(entry.target)
+            )
+            .map((entry) => entry.target)
+        ),
+      ]
 
       return {
         invalidJson: false,
@@ -1009,7 +1031,9 @@ export function ChannelMutateDrawer({
             return
           }
           if (confirmAction === 'add') {
-            const updatedModels = [...new Set([...normalizedModels, ...missingModels])]
+            const updatedModels = [
+              ...new Set([...normalizedModels, ...missingModels]),
+            ]
             data.models = formatModelsArray(updatedModels)
             form.setValue('models', data.models)
           }
@@ -1130,6 +1154,10 @@ export function ChannelMutateDrawer({
                                     nextType > 0
                                   ) {
                                     field.onChange(nextType)
+                                    form.setValue(
+                                      'supported_route_types',
+                                      defaultInboundRoutesForType(nextType)
+                                    )
                                   }
                                 }}
                                 placeholder={t('Select channel type')}
@@ -1143,6 +1171,42 @@ export function ChannelMutateDrawer({
                         )}
                       />
                     </div>
+
+                    {currentType !== CHANNEL_TYPE_ADVANCED_CUSTOM &&
+                      currentType !== 57 && (
+                        <FormField
+                          control={form.control}
+                          name='supported_route_types'
+                          render={({ field }) => (
+                            <FormItem className='space-y-3'>
+                              <div className='space-y-1'>
+                                <FormLabel>
+                                  {t('Inbound API protocols')}
+                                </FormLabel>
+                                <FormDescription>
+                                  {t(FIELD_DESCRIPTIONS.SUPPORTED_ROUTE_TYPES)}
+                                </FormDescription>
+                              </div>
+                              <FormControl>
+                                <MultiSelect
+                                  options={CHANNEL_INBOUND_ROUTE_OPTIONS.map(
+                                    (option) => ({
+                                      value: option.value,
+                                      label: t(option.label),
+                                    })
+                                  )}
+                                  selected={field.value || []}
+                                  onChange={field.onChange}
+                                  placeholder={t(
+                                    'Select inbound API protocols'
+                                  )}
+                                />
+                              </FormControl>
+                              <FormMessage />
+                            </FormItem>
+                          )}
+                        />
+                      )}
 
                     <FormField
                       control={form.control}
@@ -1578,9 +1642,7 @@ export function ChannelMutateDrawer({
                                 multiple={isBatchMode}
                                 onChange={async (e) => {
                                   const fileList = e.target.files
-                                  const files = fileList
-                                    ? [...fileList]
-                                    : []
+                                  const files = fileList ? [...fileList] : []
                                   // allow re-selecting the same file
                                   e.target.value = ''
 
@@ -1861,9 +1923,9 @@ export function ChannelMutateDrawer({
                               <FormLabel>{t('Add Mode')}</FormLabel>
                               <Select
                                 items={addModeOptions.map((option) => ({
-                                    value: option.value,
-                                    label: t(option.label),
-                                  }))}
+                                  value: option.value,
+                                  label: t(option.label),
+                                }))}
                                 onValueChange={field.onChange}
                                 value={field.value}
                               >
@@ -2508,7 +2570,9 @@ export function ChannelMutateDrawer({
                                     to='/providers/groups'
                                     className='text-primary underline-offset-4 hover:underline'
                                   >
-                                    {t('Manage enabled status and order in Provider groups')}
+                                    {t(
+                                      'Manage enabled status and order in Provider groups'
+                                    )}
                                   </Link>
                                 </div>
                               </div>
@@ -2548,7 +2612,6 @@ export function ChannelMutateDrawer({
                           icon={<Route className='h-3.5 w-3.5' />}
                         />
                         <div className='grid gap-4 sm:grid-cols-2'>
-
                           <FormField
                             control={form.control}
                             name='weight'

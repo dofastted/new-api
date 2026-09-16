@@ -261,43 +261,92 @@ func ProviderRouteTypesForChannel(channel Channel) string {
 }
 
 func ProviderRouteTypesForChannelValue(channel Channel) []string {
-	if channel.Type == constant.ChannelTypeCodex {
-		return []string{ProviderRouteTypeResponses}
+	if channel.Type == constant.ChannelTypeAdvancedCustom {
+		return advancedCustomProviderRouteTypes(channel)
 	}
-	if channel.Type != constant.ChannelTypeAdvancedCustom {
-		return []string{
-			ProviderRouteTypeCompletions,
-			ProviderRouteTypeResponses,
-			ProviderRouteTypeMessages,
-			ProviderRouteTypeOther,
-		}
+	native := nativeProviderRouteTypesForChannelType(channel.Type)
+	override := normalizeSupportedRouteTypes(channel.GetOtherSettings().SupportedRouteTypes)
+	if len(override) == 0 {
+		return native
 	}
+	intersected := intersectProviderRouteTypes(override, native)
+	if len(intersected) == 0 {
+		return native
+	}
+	return intersected
+}
+
+func advancedCustomProviderRouteTypes(channel Channel) []string {
 	settings := channel.GetOtherSettings()
 	if settings.AdvancedCustom == nil || len(settings.AdvancedCustom.Routes) == 0 {
-		return []string{
-			ProviderRouteTypeCompletions,
-			ProviderRouteTypeResponses,
-			ProviderRouteTypeMessages,
-			ProviderRouteTypeOther,
-		}
+		return defaultProviderRouteTypes()
 	}
 	seen := make(map[string]struct{}, 4)
 	for _, route := range settings.AdvancedCustom.Routes {
-		routeType := ProviderRouteTypeForPath(route.IncomingPath)
-		seen[routeType] = struct{}{}
+		seen[ProviderRouteTypeForPath(route.IncomingPath)] = struct{}{}
 		if route.SupportsOpenAIChatCompletionsInput() {
 			seen[ProviderRouteTypeCompletions] = struct{}{}
 		}
 	}
-	ordered := []string{ProviderRouteTypeCompletions, ProviderRouteTypeResponses, ProviderRouteTypeMessages, ProviderRouteTypeOther}
+	result := orderedProviderRouteTypes(seen)
+	if len(result) == 0 {
+		return defaultProviderRouteTypes()
+	}
+	return result
+}
+
+func nativeProviderRouteTypesForChannelType(channelType int) []string {
+	switch channelType {
+	case constant.ChannelTypeCodex:
+		return []string{ProviderRouteTypeResponses}
+	case constant.ChannelTypeAnthropic:
+		return []string{ProviderRouteTypeCompletions, ProviderRouteTypeMessages}
+	default:
+		return defaultProviderRouteTypes()
+	}
+}
+
+func defaultProviderRouteTypes() []string {
+	return []string{
+		ProviderRouteTypeCompletions,
+		ProviderRouteTypeResponses,
+		ProviderRouteTypeMessages,
+		ProviderRouteTypeOther,
+	}
+}
+
+func normalizeSupportedRouteTypes(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		switch strings.TrimSpace(value) {
+		case ProviderRouteTypeCompletions, ProviderRouteTypeResponses, ProviderRouteTypeMessages, ProviderRouteTypeOther:
+			seen[strings.TrimSpace(value)] = struct{}{}
+		}
+	}
+	return orderedProviderRouteTypes(seen)
+}
+
+func intersectProviderRouteTypes(left []string, right []string) []string {
+	allowed := make(map[string]struct{}, len(right))
+	for _, value := range right {
+		allowed[value] = struct{}{}
+	}
+	seen := make(map[string]struct{}, len(left))
+	for _, value := range left {
+		if _, ok := allowed[value]; ok {
+			seen[value] = struct{}{}
+		}
+	}
+	return orderedProviderRouteTypes(seen)
+}
+
+func orderedProviderRouteTypes(seen map[string]struct{}) []string {
+	ordered := defaultProviderRouteTypes()
 	result := make([]string, 0, len(seen))
 	for _, routeType := range ordered {
 		if _, ok := seen[routeType]; ok {
 			result = append(result, routeType)
 		}
-	}
-	if len(result) == 0 {
-		return ordered
 	}
 	return result
 }
@@ -311,14 +360,66 @@ func ChannelSupportsRequestPath(channel *Channel, requestPath string) bool {
 	if requestPath == "" {
 		return true
 	}
-	if channel.Type == constant.ChannelTypeCodex {
-		return ProviderRouteTypeForPath(requestPath) == ProviderRouteTypeResponses
+	if channel.Type == constant.ChannelTypeAdvancedCustom {
+		config := channel.GetOtherSettings().AdvancedCustom
+		return config != nil && config.SupportsPath(requestPath)
 	}
-	if channel.Type != constant.ChannelTypeAdvancedCustom {
+	return providerRouteTypesContain(ProviderRouteTypesForChannel(*channel), ProviderRouteTypeForPath(requestPath))
+}
+
+// ChannelSupportsRequest applies path capability and model-family protocol
+// compatibility so auto retry does not send GPT traffic to Anthropic or Claude
+// traffic to OpenAI Responses.
+func ChannelSupportsRequest(channel *Channel, requestPath string, modelName string) bool {
+	if !ChannelSupportsRequestPath(channel, requestPath) {
+		return false
+	}
+	return channelSupportsModelFamily(channel, requestPath, modelName)
+}
+
+const (
+	relayModelFamilyClaude = "claude"
+	relayModelFamilyGPT    = "gpt"
+	relayModelFamilyOther  = "other"
+)
+
+func channelSupportsModelFamily(channel *Channel, requestPath string, modelName string) bool {
+	if channel == nil || strings.TrimSpace(modelName) == "" {
 		return true
 	}
-	config := channel.GetOtherSettings().AdvancedCustom
-	return config != nil && config.SupportsPath(requestPath)
+	family := inferRelayModelFamily(modelName)
+	switch channel.Type {
+	case constant.ChannelTypeAnthropic:
+		return family != relayModelFamilyGPT
+	case constant.ChannelTypeCodex:
+		return family != relayModelFamilyClaude
+	case constant.ChannelTypeAdvancedCustom:
+		return true
+	default:
+		if ProviderRouteTypeForPath(requestPath) == ProviderRouteTypeResponses && family == relayModelFamilyClaude {
+			return false
+		}
+		return true
+	}
+}
+
+func inferRelayModelFamily(modelName string) string {
+	normalized := strings.ToLower(strings.TrimSpace(modelName))
+	switch {
+	case strings.Contains(normalized, "claude"):
+		return relayModelFamilyClaude
+	case strings.HasPrefix(normalized, "gpt-"),
+		strings.HasPrefix(normalized, "o1-"),
+		strings.HasPrefix(normalized, "o3-"),
+		strings.HasPrefix(normalized, "o4-"),
+		normalized == "o1",
+		normalized == "o3",
+		normalized == "o4",
+		strings.Contains(normalized, "codex"):
+		return relayModelFamilyGPT
+	default:
+		return relayModelFamilyOther
+	}
 }
 
 func ListOnlineProviderGroupOptions() ([]ProviderGroupOption, error) {
@@ -956,13 +1057,13 @@ func GetProviderAutoGroups(routeType string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	groups := make([]string, 0, len(rules))
+	groups := make([]string, 0, len(rules)+1)
 	for _, rule := range rules {
 		if strings.TrimSpace(rule.CandidateGroup) != "" {
 			groups = append(groups, rule.CandidateGroup)
 		}
 	}
-	return groups, nil
+	return appendAutoProviderGroupFallback(groups), nil
 }
 
 // GetProviderAutoModelGroups returns every enabled provider auto candidate that
@@ -979,8 +1080,8 @@ func GetProviderAutoModelGroups() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	groups := make([]string, 0, len(rules))
-	seen := make(map[string]struct{}, len(rules))
+	groups := make([]string, 0, len(rules)+1)
+	seen := make(map[string]struct{}, len(rules)+1)
 	for _, rule := range rules {
 		group := strings.TrimSpace(rule.CandidateGroup)
 		if group == "" {
@@ -992,7 +1093,23 @@ func GetProviderAutoModelGroups() ([]string, error) {
 		seen[group] = struct{}{}
 		groups = append(groups, group)
 	}
-	return groups, nil
+	return appendAutoProviderGroupFallback(groups), nil
+}
+
+func appendAutoProviderGroupFallback(groups []string) []string {
+	for _, group := range groups {
+		if group == "auto" {
+			return groups
+		}
+	}
+	if !providerGroupTableReady(&ProviderGroup{}) {
+		return groups
+	}
+	var group ProviderGroup
+	if err := DB.Select("id").Where("name = ? AND status = ?", "auto", ProviderGroupStatusEnabled).First(&group).Error; err != nil {
+		return groups
+	}
+	return append(groups, "auto")
 }
 
 func ProviderRouteTypeForPath(requestPath string) string {

@@ -301,7 +301,14 @@ func incomingRequestPath(c *gin.Context, info *relaycommon.RelayInfo) string {
 }
 
 func (a *Adaptor) routeURL(info *relaycommon.RelayInfo) (string, error) {
-	parsedURL, err := resolveUpstreamTargetURL(applyUpstreamPathTemplate(strings.TrimSpace(a.route.UpstreamPath), info), info)
+	parsedURL, err := resolveUpstreamTargetURL(
+		applyResponsesCompactUpstreamPath(
+			strings.TrimSpace(a.route.IncomingPath),
+			applyUpstreamPathTemplate(strings.TrimSpace(a.route.UpstreamPath), info),
+			info,
+		),
+		info,
+	)
 	if err != nil {
 		return "", err
 	}
@@ -376,6 +383,17 @@ func applyUpstreamPathTemplate(upstreamPath string, info *relaycommon.RelayInfo)
 		return upstreamPath
 	}
 	return strings.ReplaceAll(upstreamPath, advancedCustomModelPlaceholder, info.UpstreamModelName)
+}
+
+func applyResponsesCompactUpstreamPath(incomingPath string, upstreamPath string, info *relaycommon.RelayInfo) string {
+	if incomingPath != "/v1/responses" || info == nil || info.RelayMode != relayconstant.RelayModeResponsesCompact {
+		return upstreamPath
+	}
+	trimmed := strings.TrimRight(upstreamPath, "/")
+	if trimmed == "/v1/responses" || strings.HasSuffix(trimmed, "/v1/responses") {
+		return trimmed + "/compact"
+	}
+	return upstreamPath
 }
 
 func shouldUseGeminiStreamURL(converter string, info *relaycommon.RelayInfo) bool {

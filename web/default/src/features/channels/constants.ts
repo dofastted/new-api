@@ -358,7 +358,15 @@ export const FIELD_DESCRIPTIONS = {
   MULTI_KEY_MODE: 'How to select keys: random or sequential polling',
   BATCH_ADD: 'Create multiple channels from multiple keys',
   OPENAI_ORG: 'OpenAI Organization ID (optional)',
+  SUPPORTED_ROUTE_TYPES:
+    'Which client APIs this provider can serve. Auto keys pick a channel by the request path: /v1/chat/completions, /v1/responses, or /v1/messages.',
 } as const
+
+export const CHANNEL_INBOUND_ROUTE_OPTIONS = [
+  { value: 'completions', label: 'OpenAI Compatible' },
+  { value: 'responses', label: 'OpenAI Responses' },
+  { value: 'messages', label: 'Anthropic Messages' },
+] as const
 
 // ============================================================================
 // Channel Type Specific Configurations

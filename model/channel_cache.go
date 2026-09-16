@@ -116,10 +116,10 @@ func GetRandomSatisfiedChannel(group string, model string, retry int, requestPat
 	channelSyncLock.RLock()
 	defer channelSyncLock.RUnlock()
 
-	abilities := filterCachedAbilitiesByRequestPath(group, group2model2abilities[group][model], requestPath)
+	abilities := filterCachedAbilitiesByRequestPath(group, group2model2abilities[group][model], requestPath, model)
 	if len(abilities) == 0 {
 		normalizedModel := ratio_setting.FormatMatchingModelName(model)
-		abilities = filterCachedAbilitiesByRequestPath(group, group2model2abilities[group][normalizedModel], requestPath)
+		abilities = filterCachedAbilitiesByRequestPath(group, group2model2abilities[group][normalizedModel], requestPath, normalizedModel)
 	}
 	if len(abilities) == 0 {
 		return nil, nil
@@ -196,7 +196,7 @@ func GetRandomSatisfiedChannel(group string, model string, retry int, requestPat
 // filterCachedAbilitiesByRequestPath restricts candidates by membership policy
 // and hard channel endpoint capabilities. When requestPath is empty, filtering is skipped.
 // Caller must hold channelSyncLock (read lock). The cached slice is never mutated.
-func filterCachedAbilitiesByRequestPath(group string, abilities []cachedAbility, requestPath string) []cachedAbility {
+func filterCachedAbilitiesByRequestPath(group string, abilities []cachedAbility, requestPath string, modelName string) []cachedAbility {
 	if requestPath == "" || len(abilities) == 0 {
 		return abilities
 	}
@@ -210,7 +210,7 @@ func filterCachedAbilitiesByRequestPath(group string, abilities []cachedAbility,
 		if !ProviderGroupChannelSupportsPath(group, ability.channelID, requestPath) {
 			continue
 		}
-		if ChannelSupportsRequestPath(channel, requestPath) {
+		if ChannelSupportsRequest(channel, requestPath, modelName) {
 			filtered = append(filtered, ability)
 		}
 	}

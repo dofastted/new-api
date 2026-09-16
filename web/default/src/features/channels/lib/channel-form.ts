@@ -210,6 +210,7 @@ export const channelFormSchema = z
     upstream_model_update_check_enabled: z.boolean().optional(),
     upstream_model_update_auto_sync_enabled: z.boolean().optional(),
     upstream_model_update_ignored_models: z.string().optional(),
+    supported_route_types: z.array(z.string()).optional(),
   })
   .superRefine((data, ctx) => {
     if ([3, 8, 36, 45].includes(data.type) && !data.base_url?.trim()) {
@@ -351,6 +352,20 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   upstream_model_update_auto_sync_enabled: false,
   upstream_model_update_ignored_models: '',
   advanced_custom: '',
+  supported_route_types: ['completions', 'responses', 'messages'],
+}
+
+export function defaultInboundRoutesForType(type: number): string[] {
+  if (type === CHANNEL_TYPE_ADVANCED_CUSTOM) {
+    return []
+  }
+  if (type === 57) {
+    return ['responses']
+  }
+  if (type === 14) {
+    return ['messages', 'completions']
+  }
+  return ['completions', 'responses', 'messages']
 }
 
 // ============================================================================
@@ -381,7 +396,10 @@ export function transformChannelToFormDefaults(
         force_format: parsed.force_format || false,
         thinking_to_content: parsed.thinking_to_content || false,
         proxy: parsed.proxy || '',
-        rate_limit_rpm: Math.max(0, Math.round(Number(parsed.rate_limit_rpm) || 0)),
+        rate_limit_rpm: Math.max(
+          0,
+          Math.round(Number(parsed.rate_limit_rpm) || 0)
+        ),
         pass_through_body_enabled: parsed.pass_through_body_enabled || false,
         system_prompt: parsed.system_prompt || '',
         system_prompt_override: parsed.system_prompt_override || false,
@@ -392,7 +410,6 @@ export function transformChannelToFormDefaults(
     }
   }
 
-  // Parse type-specific settings from settings field
   let vertexKeyType: 'json' | 'api_key' = 'json'
   let azureResponsesVersion = ''
   let isEnterpriseAccount = false
@@ -409,6 +426,7 @@ export function transformChannelToFormDefaults(
   let upstreamModelUpdateAutoSyncEnabled = false
   let upstreamModelUpdateIgnoredModels = ''
   let advancedCustom = ''
+  let supportedRouteTypes = defaultInboundRoutesForType(channel.type)
 
   if (channel.settings) {
     try {
@@ -436,6 +454,15 @@ export function transformChannelToFormDefaults(
         : ''
       if (parsed.advanced_custom) {
         advancedCustom = stringifyAdvancedCustomConfig(parsed.advanced_custom)
+      }
+      if (
+        Array.isArray(parsed.supported_route_types) &&
+        parsed.supported_route_types.length > 0
+      ) {
+        supportedRouteTypes = parsed.supported_route_types.filter(
+          (value: unknown): value is string =>
+            typeof value === 'string' && value.trim() !== ''
+        )
       }
     } catch (error) {
       // eslint-disable-next-line no-console
@@ -488,6 +515,7 @@ export function transformChannelToFormDefaults(
     upstream_model_update_auto_sync_enabled: upstreamModelUpdateAutoSyncEnabled,
     upstream_model_update_ignored_models: upstreamModelUpdateIgnoredModels,
     advanced_custom: advancedCustom,
+    supported_route_types: supportedRouteTypes,
   }
 }
 
@@ -509,8 +537,12 @@ function buildSettingJSON(formData: ChannelFormValues): string {
   settingObj.force_format = formData.force_format || false
   settingObj.thinking_to_content = formData.thinking_to_content || false
   settingObj.proxy = formData.proxy || ''
-  settingObj.rate_limit_rpm = Math.max(0, Math.round(formData.rate_limit_rpm || 0))
-  settingObj.pass_through_body_enabled = formData.pass_through_body_enabled || false
+  settingObj.rate_limit_rpm = Math.max(
+    0,
+    Math.round(formData.rate_limit_rpm || 0)
+  )
+  settingObj.pass_through_body_enabled =
+    formData.pass_through_body_enabled || false
   settingObj.system_prompt = formData.system_prompt || ''
   settingObj.system_prompt_override = formData.system_prompt_override || false
 
@@ -579,12 +611,15 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
     settingsObj.allow_inference_geo = formData.allow_inference_geo === true
   } else {
     if ('disable_store' in settingsObj) delete settingsObj.disable_store
-    if ('allow_safety_identifier' in settingsObj)
-      {delete settingsObj.allow_safety_identifier}
-    if ('allow_include_obfuscation' in settingsObj)
-      {delete settingsObj.allow_include_obfuscation}
-    if (formData.type !== 14 && 'allow_inference_geo' in settingsObj)
-      {delete settingsObj.allow_inference_geo}
+    if ('allow_safety_identifier' in settingsObj) {
+      delete settingsObj.allow_safety_identifier
+    }
+    if ('allow_include_obfuscation' in settingsObj) {
+      delete settingsObj.allow_include_obfuscation
+    }
+    if (formData.type !== 14 && 'allow_inference_geo' in settingsObj) {
+      delete settingsObj.allow_inference_geo
+    }
   }
 
   // Anthropic (type 14): claude_beta_query, allow_inference_geo, allow_speed
@@ -607,7 +642,14 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
     settingsObj.upstream_model_update_auto_sync_enabled =
       settingsObj.upstream_model_update_check_enabled === true &&
       formData.upstream_model_update_auto_sync_enabled === true
-    settingsObj.upstream_model_update_ignored_models = [...new Set(String(formData.upstream_model_update_ignored_models || '').split(',').map((model) => model.trim()).filter(Boolean))]
+    settingsObj.upstream_model_update_ignored_models = [
+      ...new Set(
+        String(formData.upstream_model_update_ignored_models || '')
+          .split(',')
+          .map((model) => model.trim())
+          .filter(Boolean)
+      ),
+    ]
     if (
       !Array.isArray(settingsObj.upstream_model_update_last_detected_models) ||
       settingsObj.upstream_model_update_check_enabled !== true
@@ -628,6 +670,27 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
     }
   } else if ('advanced_custom' in settingsObj) {
     delete settingsObj.advanced_custom
+  }
+
+  if (formData.type === CHANNEL_TYPE_ADVANCED_CUSTOM || formData.type === 57) {
+    delete settingsObj.supported_route_types
+  } else {
+    const selected = [
+      ...new Set(
+        (formData.supported_route_types || [])
+          .map((value) => value.trim())
+          .filter(Boolean)
+      ),
+    ]
+    const defaults = defaultInboundRoutesForType(formData.type)
+    if (
+      selected.length === 0 ||
+      [...selected].sort().join(',') === [...defaults].sort().join(',')
+    ) {
+      delete settingsObj.supported_route_types
+    } else {
+      settingsObj.supported_route_types = selected
+    }
   }
 
   return JSON.stringify(settingsObj)

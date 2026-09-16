@@ -255,6 +255,79 @@ func TestProviderRouteTypesForCodexChannel(t *testing.T) {
 	assert.False(t, ChannelSupportsRequestPath(&channel, "/v1/messages"))
 }
 
+func TestProviderRouteTypesForAnthropicAndSupportedOverride(t *testing.T) {
+	anthropic := Channel{Type: constant.ChannelTypeAnthropic}
+	assert.Equal(t, []string{ProviderRouteTypeCompletions, ProviderRouteTypeMessages}, ProviderRouteTypesForChannelValue(anthropic))
+	assert.True(t, ChannelSupportsRequestPath(&anthropic, "/v1/messages"))
+	assert.True(t, ChannelSupportsRequestPath(&anthropic, "/v1/chat/completions"))
+	assert.False(t, ChannelSupportsRequestPath(&anthropic, "/v1/responses"))
+
+	anthropic.SetOtherSettings(dto.ChannelOtherSettings{
+		SupportedRouteTypes: []string{ProviderRouteTypeMessages},
+	})
+	assert.Equal(t, []string{ProviderRouteTypeMessages}, ProviderRouteTypesForChannelValue(anthropic))
+	assert.False(t, ChannelSupportsRequestPath(&anthropic, "/v1/chat/completions"))
+
+	openai := Channel{Type: constant.ChannelTypeOpenAI}
+	openai.SetOtherSettings(dto.ChannelOtherSettings{
+		SupportedRouteTypes: []string{ProviderRouteTypeCompletions, ProviderRouteTypeResponses},
+	})
+	assert.Equal(t, []string{ProviderRouteTypeCompletions, ProviderRouteTypeResponses}, ProviderRouteTypesForChannelValue(openai))
+	assert.True(t, ChannelSupportsRequestPath(&openai, "/v1/responses"))
+	assert.False(t, ChannelSupportsRequestPath(&openai, "/v1/messages"))
+}
+
+func TestChannelSupportsRequestFiltersModelFamilyByProtocol(t *testing.T) {
+	anthropic := Channel{Type: constant.ChannelTypeAnthropic}
+	assert.False(t, ChannelSupportsRequest(&anthropic, "/v1/chat/completions", "gpt-5.4"))
+	assert.False(t, ChannelSupportsRequest(&anthropic, "/v1/messages", "gpt-5.4"))
+	assert.True(t, ChannelSupportsRequest(&anthropic, "/v1/messages", "claude-sonnet-4-6"))
+	assert.True(t, ChannelSupportsRequest(&anthropic, "/v1/chat/completions", "claude-sonnet-4-6"))
+
+	openai := Channel{Type: constant.ChannelTypeOpenAI}
+	assert.True(t, ChannelSupportsRequest(&openai, "/v1/chat/completions", "claude-sonnet-4-6"))
+	assert.True(t, ChannelSupportsRequest(&openai, "/v1/responses", "gpt-5.4"))
+	assert.False(t, ChannelSupportsRequest(&openai, "/v1/responses", "claude-sonnet-4-6"))
+
+	advanced := Channel{Type: constant.ChannelTypeAdvancedCustom}
+	advanced.SetOtherSettings(dto.ChannelOtherSettings{
+		AdvancedCustom: &dto.AdvancedCustomConfig{
+			Routes: []dto.AdvancedCustomRoute{
+				{IncomingPath: "/v1/responses"},
+				{IncomingPath: "/v1/messages"},
+			},
+		},
+	})
+	assert.True(t, ChannelSupportsRequestPath(&advanced, "/v1/responses/compact"))
+	assert.True(t, ChannelSupportsRequest(&advanced, "/v1/responses", "gpt-5.4"))
+	assert.True(t, ChannelSupportsRequest(&advanced, "/v1/messages", "claude-sonnet-4-6"))
+}
+
+func TestGetProviderAutoGroupsAppendsAutoFallback(t *testing.T) {
+	clearProviderGroupTestTables(t)
+	require.NoError(t, DB.Create(&ProviderGroup{
+		Name:        "codex-pro",
+		DisplayName: "Codex Pro",
+		Status:      ProviderGroupStatusEnabled,
+	}).Error)
+	require.NoError(t, DB.Create(&ProviderGroup{
+		Name:        "auto",
+		DisplayName: "Auto",
+		Status:      ProviderGroupStatusEnabled,
+		IsAuto:      true,
+	}).Error)
+	require.NoError(t, DB.Create(&ProviderGroupAutoRule{
+		RouteType:      ProviderRouteTypeResponses,
+		CandidateGroup: "codex-pro",
+		Enabled:        true,
+		SortOrder:      0,
+	}).Error)
+
+	groups, err := GetProviderAutoGroups(ProviderRouteTypeResponses)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"codex-pro", "auto"}, groups)
+}
+
 func TestProviderRouteTypeForPath(t *testing.T) {
 	tests := []struct {
 		name        string

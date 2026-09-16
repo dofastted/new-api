@@ -66,6 +66,7 @@ type ChannelOtherSettings struct {
 	UpstreamModelUpdateLastDetectedModels []string              `json:"upstream_model_update_last_detected_models,omitempty"` // 上次检测到的可加入模型
 	UpstreamModelUpdateLastRemovedModels  []string              `json:"upstream_model_update_last_removed_models,omitempty"`  // 上次检测到的可删除模型
 	UpstreamModelUpdateIgnoredModels      []string              `json:"upstream_model_update_ignored_models,omitempty"`       // 手动忽略的模型
+	SupportedRouteTypes                   []string              `json:"supported_route_types,omitempty"`
 	AdvancedCustom                        *AdvancedCustomConfig `json:"advanced_custom,omitempty"`
 }
 
@@ -151,9 +152,11 @@ func (r AdvancedCustomRoute) SupportsOpenAIChatCompletionsInput() bool {
 func isOpenAIChatCompletionsPath(requestPath string) bool {
 	return requestPath == "/v1/chat/completions" || strings.HasPrefix(requestPath, "/v1/chat/completions/")
 }
-
 func matchAdvancedCustomIncomingPath(configuredPath string, requestPath string) bool {
 	if matchAdvancedCustomIncomingPathTemplate(configuredPath, requestPath) {
+		return true
+	}
+	if configuredPath == "/v1/responses" && isResponsesCompactPath(requestPath) {
 		return true
 	}
 	if strings.Contains(configuredPath, ":generateContent") {
@@ -161,6 +164,10 @@ func matchAdvancedCustomIncomingPath(configuredPath string, requestPath string) 
 		return matchAdvancedCustomIncomingPathTemplate(streamPath, requestPath)
 	}
 	return false
+}
+
+func isResponsesCompactPath(requestPath string) bool {
+	return requestPath == "/v1/responses/compact" || strings.HasPrefix(requestPath, "/v1/responses/compact/")
 }
 
 func matchAdvancedCustomIncomingPathTemplate(configuredPath string, requestPath string) bool {
