@@ -903,7 +903,6 @@ function ProviderGroupDetail({
   }
 
   const reorderByIds = (orderedIds: number[]) => {
-    if (!defaultListPriorities) return
     setMembership((current) => applyListOrderPriorities(orderedIds, current))
   }
 
@@ -1205,7 +1204,7 @@ function ProviderGroupDetail({
                     return (
                       <li
                         key={channel.id}
-                        draggable={defaultListPriorities}
+                        draggable
                         onDragStart={(event) =>
                           handleDragStart(event, channel.id)
                         }
@@ -1226,12 +1225,7 @@ function ProviderGroupDetail({
                       >
                         <div className='text-muted-foreground flex items-center gap-1'>
                           <GripVertical
-                            className={cn(
-                              'size-4',
-                              defaultListPriorities
-                                ? 'cursor-grab active:cursor-grabbing'
-                                : 'cursor-not-allowed opacity-40'
-                            )}
+                            className='size-4 cursor-grab active:cursor-grabbing'
                             aria-label={t('Drag to reorder')}
                           />
                           <StatusBadge
@@ -1283,7 +1277,7 @@ function ProviderGroupDetail({
                             variant='ghost'
                             size='icon-sm'
                             aria-label={t('Move up')}
-                            disabled={!defaultListPriorities || index === 0}
+                            disabled={index === 0}
                             onClick={() => moveMember(index, -1)}
                           >
                             <ArrowUp className='size-4' aria-hidden='true' />
@@ -1292,10 +1286,7 @@ function ProviderGroupDetail({
                             variant='ghost'
                             size='icon-sm'
                             aria-label={t('Move down')}
-                            disabled={
-                              !defaultListPriorities ||
-                              index === selectedChannels.length - 1
-                            }
+                            disabled={index === selectedChannels.length - 1}
                             onClick={() => moveMember(index, 1)}
                           >
                             <ArrowDown className='size-4' aria-hidden='true' />
@@ -1316,13 +1307,6 @@ function ProviderGroupDetail({
                 </ul>
               )}
 
-              {!defaultListPriorities && selectedChannels.length > 1 && (
-                <p className='text-muted-foreground text-xs'>
-                  {t(
-                    'Reordering is disabled while custom priority tiers are configured.'
-                  )}
-                </p>
-              )}
 
               <Collapsible
                 open={advancedTiersOpen}
