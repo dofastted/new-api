@@ -1,6 +1,10 @@
 package types
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/QuantumNous/new-api/pkg/pricingruntime"
+)
 
 type GroupRatioInfo struct {
 	GroupRatio        float64
@@ -9,6 +13,7 @@ type GroupRatioInfo struct {
 }
 
 type PriceData struct {
+	BillingDecision      pricingruntime.BillingDecision
 	FreeModel            bool
 	ModelPrice           float64
 	ModelRatio           float64

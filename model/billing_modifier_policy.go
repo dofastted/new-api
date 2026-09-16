@@ -24,14 +24,14 @@ const (
 
 // BillingModifierPolicyDocument is the schema-versioned complete local policy for
 // tool/task/quality/size modifiers that are not provider official base prices.
-// Runtime still reads legacy maps until Phase F; this document is the migration
-// template + shadow parity authority.
+// Runtime captures this document from the immutable pricing generation.
 type BillingModifierPolicyDocument struct {
 	SchemaVersion int                           `json:"schema_version"`
 	Origin        string                        `json:"origin,omitempty"`
 	ToolPrices    map[string]float64            `json:"tool_prices,omitempty"`
 	ImageQuality  map[string]map[string]float64 `json:"image_quality_size_prices,omitempty"`
 	GeminiAudio   map[string]float64            `json:"gemini_audio_prices,omitempty"`
+	TaskRatios    map[string]map[string]float64 `json:"task_ratios,omitempty"`
 	TaskFormulas  []BillingModifierTaskFormula  `json:"task_formulas,omitempty"`
 	Notes         []string                      `json:"notes,omitempty"`
 }
@@ -94,6 +94,46 @@ func BuildBillingModifierMigrationTemplate() BillingModifierPolicyDocument {
 			"gemini-2.0-flash*":                      operation_setting.Gemini20FlashInputAudioPrice,
 			"gemini-robotics-er-1.5*":                operation_setting.GeminiRoboticsER15InputAudioPrice,
 		},
+		TaskRatios: map[string]map[string]float64{
+			"sora": {
+				"default_seconds": 4,
+				"default_size":    1,
+				"landscape_size":  1.666667,
+			},
+			"veo": {
+				"default_seconds":          8,
+				"default_resolution":       1,
+				"4k:veo-3.1":               1.5,
+				"4k:veo-3.1-generate":      1.5,
+				"4k:veo-3.1-fast-generate": 2.333333,
+			},
+			"doubao": {
+				"video_input:doubao-seedance-2-0-260128":      28.0 / 46.0,
+				"video_input:doubao-seedance-2-0-fast-260128": 22.0 / 37.0,
+			},
+			"ali": {
+				"default_seconds":                     5,
+				"resolution:wan2.6-i2v:720P":          1,
+				"resolution:wan2.6-i2v:1080P":         1 / 0.6,
+				"resolution:wan2.5-t2v-preview:480P":  1,
+				"resolution:wan2.5-t2v-preview:720P":  2,
+				"resolution:wan2.5-t2v-preview:1080P": 1 / 0.3,
+				"resolution:wan2.2-t2v-plus:480P":     1,
+				"resolution:wan2.2-t2v-plus:1080P":    0.7 / 0.14,
+				"resolution:wan2.5-i2v-preview:480P":  1,
+				"resolution:wan2.5-i2v-preview:720P":  2,
+				"resolution:wan2.5-i2v-preview:1080P": 1 / 0.3,
+				"resolution:wan2.2-i2v-plus:480P":     1,
+				"resolution:wan2.2-i2v-plus:1080P":    0.7 / 0.14,
+				"resolution:wan2.2-kf2v-flash:480P":   1,
+				"resolution:wan2.2-kf2v-flash:720P":   2,
+				"resolution:wan2.2-kf2v-flash:1080P":  4.8,
+				"resolution:wan2.2-i2v-flash:480P":    1,
+				"resolution:wan2.2-i2v-flash:720P":    2,
+				"resolution:wan2.2-s2v:480P":          1,
+				"resolution:wan2.2-s2v:720P":          0.9 / 0.5,
+			},
+		},
 		TaskFormulas: []BillingModifierTaskFormula{
 			{
 				Adaptor:     "sora",
@@ -136,7 +176,7 @@ func BuildBillingModifierMigrationTemplate() BillingModifierPolicyDocument {
 		Notes: []string{
 			"Provider-documented model tiers belong in Official Catalog normalized price configs.",
 			"Group/provider-group UsageRatio remains a post-price access multiplier, not part of this policy.",
-			"Runtime readers remain on legacy maps until Phase F cutover; this document enables shadow parity.",
+			"Billing readers consume the captured policy from one immutable pricing generation.",
 		},
 	}
 }
@@ -164,6 +204,37 @@ func MarshalBillingModifierPolicyDocument(doc BillingModifierPolicyDocument) (st
 		return "", "", err
 	}
 	return string(payload), hash, nil
+}
+
+// UpgradeBillingModifierPolicyTaskRatios fills task-ratio keys introduced by
+// the migration template without replacing operator-managed policy values.
+// Existing keys, including explicit zero values, always win.
+func UpgradeBillingModifierPolicyTaskRatios(doc BillingModifierPolicyDocument) (BillingModifierPolicyDocument, bool, error) {
+	if doc.SchemaVersion != BillingModifierPolicySchemaV1 {
+		return BillingModifierPolicyDocument{}, false, fmt.Errorf("unsupported billing modifier policy schema version %d", doc.SchemaVersion)
+	}
+
+	upgraded := normalizeBillingModifierPolicyDocument(doc)
+	template := BuildBillingModifierMigrationTemplate()
+	if upgraded.TaskRatios == nil {
+		upgraded.TaskRatios = make(map[string]map[string]float64, len(template.TaskRatios))
+	}
+	changed := false
+	for scope, templateRatios := range template.TaskRatios {
+		ratios, ok := upgraded.TaskRatios[scope]
+		if !ok {
+			ratios = make(map[string]float64, len(templateRatios))
+			upgraded.TaskRatios[scope] = ratios
+		}
+		for key, value := range templateRatios {
+			if _, exists := ratios[key]; exists {
+				continue
+			}
+			ratios[key] = value
+			changed = true
+		}
+	}
+	return normalizeBillingModifierPolicyDocument(upgraded), changed, nil
 }
 
 // EnsureDefaultBillingModifierPolicyTemplate seeds the default policy row from the
@@ -271,6 +342,18 @@ func normalizeBillingModifierPolicyDocument(doc BillingModifierPolicyDocument) B
 		doc.ImageQuality = normalized
 	}
 	doc.GeminiAudio = sortedFloatMap(doc.GeminiAudio)
+	if doc.TaskRatios != nil {
+		adaptors := make([]string, 0, len(doc.TaskRatios))
+		for adaptor := range doc.TaskRatios {
+			adaptors = append(adaptors, adaptor)
+		}
+		sort.Strings(adaptors)
+		normalized := make(map[string]map[string]float64, len(adaptors))
+		for _, adaptor := range adaptors {
+			normalized[adaptor] = sortedFloatMap(doc.TaskRatios[adaptor])
+		}
+		doc.TaskRatios = normalized
+	}
 	if len(doc.TaskFormulas) > 1 {
 		sort.SliceStable(doc.TaskFormulas, func(i, j int) bool {
 			if doc.TaskFormulas[i].Adaptor == doc.TaskFormulas[j].Adaptor {
