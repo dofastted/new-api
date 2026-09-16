@@ -43,10 +43,15 @@ export interface Model {
   endpoints?: string
   pricing_config?: string
   status: number
-  sync_official: number
+  /** Metadata provenance is always local-owned. */
+  source: 'local'
+  authority_level: 'local'
+  /** Deterministic hash of local-owned metadata fields only. */
+  content_hash: string
   created_time: number
   updated_time: number
   name_rule: number
+  // Pricing projection (not metadata provenance)
   pricing_authority?: 'manual' | 'official' | 'fallback'
   pricing_official_stale?: boolean
   pricing_official_last_confirmed_at?: number
@@ -87,6 +92,22 @@ export interface PrefillGroup {
 // ============================================================================
 
 /**
+ * Allowlisted model metadata create/update payload.
+ */
+export interface ModelMetaMutationRequest {
+  id?: number
+  model_name: string
+  description: string
+  icon: string
+  tags: string
+  vendor_id?: number
+  endpoints: string
+  pricing_config: string
+  status: number
+  name_rule: number
+}
+
+/**
  * Get models list parameters
  */
 export interface GetModelsParams {
@@ -94,7 +115,6 @@ export interface GetModelsParams {
   page_size?: number
   vendor?: string // vendor ID to filter by
   status?: string // filter by status
-  sync_official?: string // filter by sync_official status
 }
 
 /**
@@ -104,7 +124,6 @@ export interface SearchModelsParams {
   keyword?: string
   vendor?: string // vendor ID to filter by
   status?: string // filter by status
-  sync_official?: string // filter by sync_official status
   p?: number
   page_size?: number
 }
@@ -242,7 +261,6 @@ export const modelFormSchema = z.object({
   pricing_config: z.string().default(''),
   name_rule: z.number().min(0).max(3).default(0),
   status: z.boolean().default(true),
-  sync_official: z.boolean().default(true),
 })
 
 export type ModelFormValues = z.infer<typeof modelFormSchema>

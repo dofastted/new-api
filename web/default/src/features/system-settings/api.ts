@@ -20,7 +20,11 @@ import { api } from '@/lib/api'
 
 import type {
   ConfirmPaymentComplianceResponse,
-  FetchUpstreamRatiosRequest,
+  ChannelPricingApplyRequest,
+  ChannelPricingApplyResponse,
+  ChannelPricingPreviewRequest,
+  ChannelPricingPreviewResponse,
+  ChannelPricingStatusResponse,
   LogCleanupTask,
   ModelPricingBatchRequest,
   ModelPricingBatchResponse,
@@ -30,8 +34,6 @@ import type {
   SystemTaskResponse,
   UpdateOptionRequest,
   UpdateOptionResponse,
-  UpstreamChannelsResponse,
-  UpstreamRatiosResponse,
 } from './types'
 
 export async function getSystemOptions() {
@@ -105,16 +107,26 @@ export async function listSystemTasks(limit = 20) {
   return res.data
 }
 
-export async function getUpstreamChannels() {
-  const res = await api.get<UpstreamChannelsResponse>(
-    '/api/ratio_sync/channels'
+export async function getChannelPricingStatus() {
+  const res = await api.get<ChannelPricingStatusResponse>(
+    '/api/channel-pricing/status'
   )
   return res.data
 }
 
-export async function fetchUpstreamRatios(request: FetchUpstreamRatiosRequest) {
-  const res = await api.post<UpstreamRatiosResponse>(
-    '/api/ratio_sync/fetch',
+export async function previewChannelPricing(
+  request: ChannelPricingPreviewRequest
+) {
+  const res = await api.post<ChannelPricingPreviewResponse>(
+    '/api/channel-pricing/preview',
+    request
+  )
+  return res.data
+}
+
+export async function applyChannelPricing(request: ChannelPricingApplyRequest) {
+  const res = await api.post<ChannelPricingApplyResponse>(
+    '/api/channel-pricing/apply',
     request
   )
   return res.data

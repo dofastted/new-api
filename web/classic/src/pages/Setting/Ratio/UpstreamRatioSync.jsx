@@ -17,1139 +17,633 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 
-import React, { useState, useCallback, useMemo, useEffect } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Banner,
   Button,
-  Table,
-  Tag,
-  Empty,
   Checkbox,
   Form,
   Input,
-  Tooltip,
-  Select,
   Modal,
+  Select,
+  Space,
   Spin,
-  Banner,
+  Switch,
+  Table,
+  Tag,
+  Typography,
 } from '@douyinfe/semi-ui';
-import { IconSearch } from '@douyinfe/semi-icons';
-import { RefreshCcw, CheckSquare, AlertTriangle } from 'lucide-react';
+import { RefreshCw, Search } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
 import {
-  API,
+  selectFilter,
   showError,
   showInfo,
   showSuccess,
-  showWarning,
-  stringToColor,
 } from '../../../helpers';
-import { useIsMobile } from '../../../hooks/common/useIsMobile';
-import { DEFAULT_ENDPOINT } from '../../../constants';
-import { useTranslation } from 'react-i18next';
 import {
-  IllustrationNoResult,
-  IllustrationNoResultDark,
-} from '@douyinfe/semi-illustrations';
-import ChannelSelectorModal from '../../../components/settings/ChannelSelectorModal';
+  CHANNEL_PRICING_IMPORT_OPTION,
+  CHANNEL_PRICING_IMPORT_STORAGE_KEY,
+} from '../../../constants/channel-pricing.constants';
 import {
-  buildCanonicalPricingOptions,
-  fetchModelPricing,
-  saveModelPricingBatch,
-} from './modelPricingApi';
+  applyChannelPricing,
+  fetchChannelPricingStatus,
+  fetchStoredChannels,
+  previewChannelPricing,
+  setChannelPricingImportEnabled,
+} from './channelPricingImportApi';
 
-const OFFICIAL_RATIO_PRESET_ID = -100;
-const OFFICIAL_RATIO_PRESET_NAME = '官方倍率预设';
-const OFFICIAL_RATIO_PRESET_BASE_URL = 'https://basellm.github.io';
-const OFFICIAL_RATIO_PRESET_ENDPOINT =
-  '/llm-metadata/api/newapi/ratio_config-v1-base.json';
-const MODELS_DEV_PRESET_ID = -101;
-const MODELS_DEV_PRESET_NAME = 'models.dev 价格预设';
-const MODELS_DEV_PRESET_BASE_URL = 'https://models.dev';
-const MODELS_DEV_PRESET_ENDPOINT = 'https://models.dev/api.json';
-const OPENAI_OFFICIAL_PRESET_ID = -102;
-const OPENAI_OFFICIAL_PRESET_NAME = 'OpenAI 官方价格';
-const OPENAI_OFFICIAL_PRESET_BASE_URL = 'https://developers.openai.com';
-const OPENAI_OFFICIAL_PRESET_ENDPOINT =
-  'https://developers.openai.com/api/docs/pricing.md';
-const CLAUDE_OFFICIAL_PRESET_ID = -103;
-const CLAUDE_OFFICIAL_PRESET_NAME = 'Claude 官方价格';
-const CLAUDE_OFFICIAL_PRESET_BASE_URL = 'https://platform.claude.com';
-const CLAUDE_OFFICIAL_PRESET_ENDPOINT =
-  'https://platform.claude.com/docs/en/about-claude/pricing.md';
+const { Text, Title } = Typography;
 
-function ConflictConfirmModal({ t, visible, items, loading, onOk, onCancel }) {
-  const isMobile = useIsMobile();
-  const columns = [
-    { title: t('渠道'), dataIndex: 'channel' },
-    { title: t('模型'), dataIndex: 'model' },
-    {
-      title: t('当前计费'),
-      dataIndex: 'current',
-      render: (text) => <div style={{ whiteSpace: 'pre-wrap' }}>{text}</div>,
-    },
-    {
-      title: t('修改为'),
-      dataIndex: 'newVal',
-      render: (text) => <div style={{ whiteSpace: 'pre-wrap' }}>{text}</div>,
-    },
-  ];
+const formatConfig = (config) =>
+  config == null ? '' : JSON.stringify(config, null, 2);
 
-  return (
-    <Modal
-      title={t('确认冲突项修改')}
-      visible={visible}
-      confirmLoading={loading}
-      cancelButtonProps={{ disabled: loading }}
-      maskClosable={!loading}
-      onCancel={loading ? undefined : onCancel}
-      onOk={onOk}
-      size={isMobile ? 'full-width' : 'large'}
-    >
-      <Table
-        columns={columns}
-        dataSource={items}
-        pagination={false}
-        size='small'
-      />
-    </Modal>
-  );
-}
+const timestampMilliseconds = (value) => {
+  if (typeof value === 'number') {
+    return value < 1000000000000 ? value * 1000 : value;
+  }
+  return Date.parse(value);
+};
+
+const formatTimestamp = (value) => {
+  if (!value) return '-';
+  const milliseconds = timestampMilliseconds(value);
+  return Number.isFinite(milliseconds)
+    ? new Date(milliseconds).toLocaleString()
+    : String(value);
+};
+
+const readStoredChannelId = () => {
+  const value = Number(localStorage.getItem(CHANNEL_PRICING_IMPORT_STORAGE_KEY));
+  return Number.isInteger(value) && value > 0 ? value : undefined;
+};
+
+const ConfigBlock = ({ label, config, emptyLabel }) => (
+  <div className='min-w-[260px]'>
+    <Text strong>{label}</Text>
+    {config == null ? (
+      <div className='mt-1'>
+        <Text type='tertiary'>{emptyLabel}</Text>
+      </div>
+    ) : (
+      <pre className='mt-1 max-h-[220px] overflow-auto rounded bg-semi-color-fill-0 p-3 text-xs'>
+        {formatConfig(config)}
+      </pre>
+    )}
+  </div>
+);
 
 export default function UpstreamRatioSync(props) {
   const { t } = useTranslation();
-  const [modalVisible, setModalVisible] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [syncLoading, setSyncLoading] = useState(false);
-  const [confirmLoading, setConfirmLoading] = useState(false);
-  const isMobile = useIsMobile();
-
-  // 渠道选择相关
-  const [allChannels, setAllChannels] = useState([]);
-  const [selectedChannelIds, setSelectedChannelIds] = useState([]);
-
-  // 渠道端点配置
-  const [channelEndpoints, setChannelEndpoints] = useState({}); // { channelId: endpoint }
-
-  // 差异数据和测试结果
-  const [differences, setDifferences] = useState({});
-  const [resolutions, setResolutions] = useState({});
-  const [pricingViews, setPricingViews] = useState(null);
-  const [pricingLoading, setPricingLoading] = useState(true);
-  const [pricingError, setPricingError] = useState('');
-
-  // 是否已经执行过同步
-  const [hasSynced, setHasSynced] = useState(false);
-
-  // 分页相关状态
-  const [currentPage, setCurrentPage] = useState(1);
-  const [pageSize, setPageSize] = useState(10);
-
-  // 搜索相关状态
+  const optionEnabled = props.options?.[CHANNEL_PRICING_IMPORT_OPTION] === true;
+  const [enabled, setEnabled] = useState(optionEnabled);
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [toggleLoading, setToggleLoading] = useState(false);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [applyLoading, setApplyLoading] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const [channels, setChannels] = useState([]);
+  const [selectedChannelId, setSelectedChannelId] = useState(
+    readStoredChannelId,
+  );
+  const [candidate, setCandidate] = useState(null);
+  const [selectedModels, setSelectedModels] = useState([]);
+  const [confirmedConflicts, setConfirmedConflicts] = useState([]);
+  const [applyResult, setApplyResult] = useState(null);
   const [searchKeyword, setSearchKeyword] = useState('');
+  const [now, setNow] = useState(Date.now());
 
-  // 倍率类型过滤
-  const [ratioTypeFilter, setRatioTypeFilter] = useState('');
+  const clearPreview = useCallback(() => {
+    setCandidate(null);
+    setSelectedModels([]);
+    setConfirmedConflicts([]);
+    setApplyResult(null);
+    setSearchKeyword('');
+  }, []);
 
-  // 冲突确认弹窗相关
-  const [confirmVisible, setConfirmVisible] = useState(false);
-  const [conflictItems, setConflictItems] = useState([]); // {channel, model, current, newVal, ratioType}
-
-  const channelSelectorRef = React.useRef(null);
-
-  useEffect(() => {
-    setCurrentPage(1);
-  }, [ratioTypeFilter, searchKeyword]);
-
-  const loadPricing = useCallback(async () => {
-    setPricingLoading(true);
-    setPricingError('');
+  const loadPageData = useCallback(async () => {
+    setInitialLoading(true);
+    setLoadError('');
     try {
-      setPricingViews(await fetchModelPricing());
+      const [status, storedChannels] = await Promise.all([
+        fetchChannelPricingStatus(),
+        fetchStoredChannels(),
+      ]);
+      setEnabled(Boolean(status?.enabled));
+      setChannels(storedChannels);
+      setSelectedChannelId((current) => {
+        if (storedChannels.some((channel) => channel.id === current)) {
+          return current;
+        }
+        localStorage.removeItem(CHANNEL_PRICING_IMPORT_STORAGE_KEY);
+        return undefined;
+      });
     } catch (error) {
-      setPricingViews(null);
-      setPricingError(error.message || t('加载模型价格失败'));
-      showError(error.message || t('加载模型价格失败'));
+      const message = error.message || t('加载渠道价格导入失败');
+      setLoadError(message);
+      showError(message);
     } finally {
-      setPricingLoading(false);
+      setInitialLoading(false);
     }
   }, [t]);
 
   useEffect(() => {
-    loadPricing();
-  }, [loadPricing]);
+    loadPageData();
+  }, [loadPageData]);
 
-  const canonicalOptions = useMemo(
-    () => buildCanonicalPricingOptions(pricingViews || [], props.options),
-    [pricingViews, props.options],
+  useEffect(() => {
+    if (!candidate) return undefined;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 15000);
+    return () => window.clearInterval(timer);
+  }, [candidate]);
+
+  const expiresAt = candidate
+    ? timestampMilliseconds(candidate.expires_at)
+    : NaN;
+  const candidateExpired =
+    Boolean(candidate) && Number.isFinite(expiresAt) && now >= expiresAt;
+
+  const channelOptions = useMemo(
+    () =>
+      channels.map((channel) => ({
+        value: channel.id,
+        label: `#${channel.id} ${channel.name}`,
+      })),
+    [channels],
   );
 
-  const fetchAllChannels = async () => {
-    setLoading(true);
+  const filteredRows = useMemo(() => {
+    const rows = candidate?.rows || [];
+    const keyword = searchKeyword.trim().toLowerCase();
+    if (!keyword) return rows;
+    return rows.filter((row) =>
+      [row.canonical_model_id, ...(row.aliases || [])].some((name) =>
+        String(name).toLowerCase().includes(keyword),
+      ),
+    );
+  }, [candidate, searchKeyword]);
+
+  const handleEnabledChange = async (nextEnabled) => {
+    setToggleLoading(true);
     try {
-      const res = await API.get('/api/ratio_sync/channels');
-
-      if (res.data.success) {
-        const channels = res.data.data || [];
-
-        const transferData = channels.map((channel) => ({
-          key: channel.id,
-          label: channel.name,
-          value: channel.id,
-          disabled: false,
-          _originalData: channel,
-        }));
-
-        setAllChannels(transferData);
-
-        // 合并已有 endpoints，避免每次打开弹窗都重置
-        setChannelEndpoints((prev) => {
-          const merged = { ...prev };
-          transferData.forEach((channel) => {
-            const id = channel.key;
-            const base = channel._originalData?.base_url || '';
-            const name = channel.label || '';
-            const channelType = channel._originalData?.type;
-            const serverEndpoint = channel._originalData?.endpoint || '';
-            const isOfficialRatioPreset =
-              id === OFFICIAL_RATIO_PRESET_ID ||
-              base === OFFICIAL_RATIO_PRESET_BASE_URL ||
-              name === OFFICIAL_RATIO_PRESET_NAME;
-            const isModelsDevPreset =
-              id === MODELS_DEV_PRESET_ID ||
-              base === MODELS_DEV_PRESET_BASE_URL ||
-              name === MODELS_DEV_PRESET_NAME;
-            const isOpenRouter = channelType === 20;
-            if (!merged[id]) {
-              // Registry-backed official sources publish endpoint/provider.
-              if (serverEndpoint) {
-                merged[id] = serverEndpoint;
-              } else if (isModelsDevPreset) {
-                merged[id] = MODELS_DEV_PRESET_ENDPOINT;
-              } else if (isOfficialRatioPreset) {
-                merged[id] = OFFICIAL_RATIO_PRESET_ENDPOINT;
-              } else if (isOpenRouter) {
-                merged[id] = 'openrouter';
-              } else {
-                merged[id] = DEFAULT_ENDPOINT;
-              }
-            }
-          });
-          return merged;
-        });
-      } else {
-        showError(res.data.message);
-      }
+      await setChannelPricingImportEnabled(nextEnabled);
+      const status = await fetchChannelPricingStatus();
+      const confirmedEnabled = Boolean(status?.enabled);
+      setEnabled(confirmedEnabled);
+      if (!confirmedEnabled) clearPreview();
+      if (props.refresh) await props.refresh();
+      showSuccess(
+        confirmedEnabled
+          ? t('渠道价格导入已启用')
+          : t('渠道价格导入已禁用'),
+      );
     } catch (error) {
-      showError(t('获取渠道失败：') + error.message);
+      showError(error.message || t('更新渠道价格导入设置失败'));
     } finally {
-      setLoading(false);
+      setToggleLoading(false);
     }
   };
 
-  const confirmChannelSelection = () => {
-    const selected = allChannels
-      .filter((ch) => selectedChannelIds.includes(ch.value))
-      .map((ch) => ch._originalData);
+  const handleChannelChange = (value) => {
+    const channelId = Number(value);
+    setSelectedChannelId(channelId);
+    localStorage.setItem(
+      CHANNEL_PRICING_IMPORT_STORAGE_KEY,
+      String(channelId),
+    );
+    clearPreview();
+  };
 
-    if (selected.length === 0) {
-      showWarning(t('请至少选择一个渠道'));
+  const handlePreview = async () => {
+    if (!selectedChannelId) {
+      showError(t('请选择一个已保存渠道'));
       return;
     }
 
-    setModalVisible(false);
-    fetchRatiosFromChannels(selected);
+    setPreviewLoading(true);
+    try {
+      const data = await previewChannelPricing(selectedChannelId);
+      const rows = Array.isArray(data?.rows) ? data.rows : [];
+      setCandidate({ ...data, rows });
+      setSelectedModels(
+        rows
+          .filter(
+            (row) =>
+              row.selectable &&
+              row.supported &&
+              row.selected_by_default &&
+              !row.conflict,
+          )
+          .map((row) => row.canonical_model_id),
+      );
+      setConfirmedConflicts([]);
+      setApplyResult(null);
+      setSearchKeyword('');
+      setNow(Date.now());
+    } catch (error) {
+      showError(error.message || t('预览渠道价格失败'));
+    } finally {
+      setPreviewLoading(false);
+    }
   };
 
-  const fetchRatiosFromChannels = async (channelList) => {
-    setSyncLoading(true);
+  const addSelectedModel = (modelId) => {
+    setSelectedModels((current) =>
+      current.includes(modelId) ? current : [...current, modelId],
+    );
+  };
 
-    const upstreams = channelList.map((ch) => ({
-      id: ch.id,
-      name: ch.name,
-      base_url: ch.base_url,
-      endpoint: channelEndpoints[ch.id] || DEFAULT_ENDPOINT,
-    }));
+  const removeSelectedModel = (modelId) => {
+    setSelectedModels((current) => current.filter((id) => id !== modelId));
+    setConfirmedConflicts((current) =>
+      current.filter((id) => id !== modelId),
+    );
+  };
 
-    const payload = {
-      upstreams: upstreams,
-      timeout: 10,
-    };
+  const handleRowSelection = (row, checked) => {
+    const modelId = row.canonical_model_id;
+    if (!checked) {
+      removeSelectedModel(modelId);
+      return;
+    }
 
+    if (!row.conflict) {
+      addSelectedModel(modelId);
+      return;
+    }
+
+    Modal.confirm({
+      title: t('确认替换本地价格'),
+      content: (
+        <Space vertical align='start'>
+          <Text>
+            {t('模型 {{model}} 已有本地价格，必须单独确认后才能替换。', {
+              model: modelId,
+            })}
+          </Text>
+          <Text>{t('并发校验使用当前本地配置哈希：')}</Text>
+          <Text code>{row.old_local_hash}</Text>
+        </Space>
+      ),
+      okText: t('确认替换'),
+      cancelText: t('取消'),
+      onOk: () => {
+        addSelectedModel(modelId);
+        setConfirmedConflicts((current) =>
+          current.includes(modelId) ? current : [...current, modelId],
+        );
+      },
+    });
+  };
+
+  const performApply = async () => {
+    if (!candidate || candidateExpired) {
+      showError(t('预览候选已过期，请重新预览'));
+      return;
+    }
+
+    const selectedRows = candidate.rows.filter((row) =>
+      selectedModels.includes(row.canonical_model_id),
+    );
+    if (selectedRows.length === 0) {
+      showError(t('请选择至少一个可导入模型'));
+      return;
+    }
+
+    const unconfirmedConflict = selectedRows.find(
+      (row) =>
+        row.conflict &&
+        !confirmedConflicts.includes(row.canonical_model_id),
+    );
+    if (unconfirmedConflict) {
+      showError(t('每个价格冲突都必须单独确认替换'));
+      return;
+    }
+
+    setApplyLoading(true);
     try {
-      const res = await API.post('/api/ratio_sync/fetch', payload);
-
-      if (!res.data.success) {
-        showError(res.data.message || t('后端请求失败'));
-        setSyncLoading(false);
-        return;
-      }
-
-      const { differences = {}, test_results = [] } = res.data.data;
-
-      const errorResults = test_results.filter((r) => r.status === 'error');
-      if (errorResults.length > 0) {
-        showWarning(
-          t('部分渠道测试失败：') +
-            errorResults.map((r) => `${r.name}: ${r.error}`).join(', '),
+      const result = await applyChannelPricing({
+        candidate_id: candidate.candidate_id,
+        candidate_hash: candidate.candidate_hash,
+        rows: selectedRows.map((row) => ({
+          canonical_model_id: row.canonical_model_id,
+          replace_existing: Boolean(row.conflict),
+          expected_old_hash: row.conflict ? row.old_local_hash : '',
+        })),
+      });
+      setApplyResult(result);
+      if (result?.already_applied) {
+        showInfo(t('该候选和所选模型已应用'));
+      } else {
+        showSuccess(
+          t('已导入 {{count}} 个模型，定价版本为 {{revision}}', {
+            count: result?.updated || 0,
+            revision: result?.revision,
+          }),
         );
       }
-
-      setDifferences(differences);
-      setResolutions({});
-      setHasSynced(true);
-
-      if (Object.keys(differences).length === 0) {
-        showSuccess(t('未找到差异化价格，无需同步'));
-      }
-    } catch (e) {
-      showError(t('请求后端接口失败：') + e.message);
+      if (props.refresh) await props.refresh();
+    } catch (error) {
+      showError(error.message || t('导入渠道价格失败'));
     } finally {
-      setSyncLoading(false);
+      setApplyLoading(false);
     }
   };
 
-  const ratioSyncFields = [
-    'model_ratio',
-    'completion_ratio',
-    'cache_ratio',
-    'create_cache_ratio',
-    'image_ratio',
-    'audio_ratio',
-    'audio_completion_ratio',
-  ];
-
-  const syncFieldOrder = [
-    ...ratioSyncFields,
-    'model_price',
-    'billing_mode',
-    'billing_expr',
-  ];
-
-  function getSyncFieldLabel(ratioType) {
-    const typeMap = {
-      model_ratio: t('模型倍率'),
-      completion_ratio: t('补全倍率'),
-      cache_ratio: t('缓存倍率'),
-      create_cache_ratio: t('缓存创建倍率'),
-      image_ratio: t('图片倍率'),
-      audio_ratio: t('音频倍率'),
-      audio_completion_ratio: t('音频补全倍率'),
-      model_price: t('固定价格'),
-      billing_mode: t('计费模式'),
-      billing_expr: t('表达式计费'),
-    };
-    return typeMap[ratioType] || ratioType;
-  }
-
-  function getOrderedRatioTypes(ratioTypes) {
-    const keys = Object.keys(ratioTypes || {});
-    const ordered = [
-      ...syncFieldOrder.filter((field) => keys.includes(field)),
-      ...keys.filter((field) => !syncFieldOrder.includes(field)),
-    ];
-    return ratioTypeFilter
-      ? ordered.filter((field) => field === ratioTypeFilter)
-      : ordered;
-  }
-
-  function deleteResolutionField(newRes, model, ratioType) {
-    if (!newRes[model]) return;
-    delete newRes[model][ratioType];
-    if (ratioType === 'billing_expr') {
-      delete newRes[model].billing_mode;
-    }
-    if (ratioType === 'billing_mode') {
-      delete newRes[model].billing_expr;
-    }
-    if (Object.keys(newRes[model]).length === 0) {
-      delete newRes[model];
-    }
-  }
-
-  function getBillingCategory(ratioType) {
-    if (ratioType === 'model_price') return 'price';
-    if (ratioType === 'billing_mode' || ratioType === 'billing_expr') {
-      return 'tiered';
-    }
-    return 'ratio';
-  }
-
-  function buildPricingConfig(currentRatios, model, ratios) {
-    if (ratios.model_price !== undefined) {
-      return { mode: 'per-request', price: Number(ratios.model_price) };
-    }
-    if (
-      ratios.billing_mode === 'tiered_expr' ||
-      ratios.billing_expr !== undefined
-    ) {
-      return {
-        mode: 'tiered_expr',
-        billing_expr: String(ratios.billing_expr || ''),
-      };
-    }
-
-    const currentMode =
-      currentRatios['billing_setting.billing_mode'][model] === 'tiered_expr'
-        ? 'tiered_expr'
-        : currentRatios.ModelPrice[model] !== undefined
-          ? 'per-request'
-          : 'per-token';
-    const config =
-      currentMode === 'per-token'
-        ? {
-            mode: 'per-token',
-            ratio: currentRatios.ModelRatio[model],
-            completion_ratio: currentRatios.CompletionRatio[model],
-            cache_ratio: currentRatios.CacheRatio[model],
-            create_cache_ratio: currentRatios.CreateCacheRatio[model],
-            image_ratio: currentRatios.ImageRatio[model],
-            audio_ratio: currentRatios.AudioRatio[model],
-            audio_completion_ratio: currentRatios.AudioCompletionRatio[model],
-          }
-        : { mode: 'per-token' };
-    const fieldMap = {
-      model_ratio: 'ratio',
-      completion_ratio: 'completion_ratio',
-      cache_ratio: 'cache_ratio',
-      create_cache_ratio: 'create_cache_ratio',
-      image_ratio: 'image_ratio',
-      audio_ratio: 'audio_ratio',
-      audio_completion_ratio: 'audio_completion_ratio',
-    };
-    for (const [ratioType, field] of Object.entries(fieldMap)) {
-      if (ratios[ratioType] !== undefined) {
-        config[field] = Number(ratios[ratioType]);
-      }
-    }
-    return config;
-  }
-
-  function getUpstreamValue(model, ratioType, sourceName) {
-    return differences[model]?.[ratioType]?.upstreams?.[sourceName];
-  }
-
-  function isSelectableUpstreamValue(value) {
-    return value !== null && value !== undefined && value !== 'same';
-  }
-
-  function getPreferredSyncField(model, ratioType, sourceName) {
-    const exprValue = getUpstreamValue(model, 'billing_expr', sourceName);
-    if (ratioType !== 'billing_expr' && isSelectableUpstreamValue(exprValue)) {
-      return 'billing_expr';
-    }
-    return ratioType;
-  }
-
-  function shouldShowSyncField(model, ratioType, sourceName) {
-    if (!sourceName) return true;
-    return getPreferredSyncField(model, ratioType, sourceName) === ratioType;
-  }
-
-  const selectValue = useCallback(
-    (model, ratioType, value, sourceName) => {
-      const preferredRatioType = sourceName
-        ? getPreferredSyncField(model, ratioType, sourceName)
-        : ratioType;
-      const preferredValue =
-        preferredRatioType === ratioType
-          ? value
-          : getUpstreamValue(model, preferredRatioType, sourceName);
-      ratioType = preferredRatioType;
-      value = preferredValue;
-
-      const category = getBillingCategory(ratioType);
-
-      setResolutions((prev) => {
-        const newModelRes = { ...(prev[model] || {}) };
-
-        Object.keys(newModelRes).forEach((rt) => {
-          if (
-            category !== 'tiered' &&
-            getBillingCategory(rt) !== 'tiered' &&
-            getBillingCategory(rt) !== category
-          ) {
-            delete newModelRes[rt];
-          }
-        });
-
-        newModelRes[ratioType] = value;
-
-        if (category === 'tiered' && sourceName) {
-          const modeValue =
-            differences[model]?.billing_mode?.upstreams?.[sourceName];
-          const exprValue =
-            differences[model]?.billing_expr?.upstreams?.[sourceName];
-          if (
-            modeValue !== undefined &&
-            modeValue !== null &&
-            modeValue !== 'same'
-          ) {
-            newModelRes.billing_mode = modeValue;
-          } else if (ratioType === 'billing_expr') {
-            newModelRes.billing_mode = 'tiered_expr';
-          }
-          if (
-            exprValue !== undefined &&
-            exprValue !== null &&
-            exprValue !== 'same'
-          ) {
-            newModelRes.billing_expr = exprValue;
-          }
-        }
-
-        return {
-          ...prev,
-          [model]: newModelRes,
-        };
-      });
-    },
-    [setResolutions, differences],
-  );
-
-  const applySync = async () => {
-    const currentRatios = {
-      ModelRatio: JSON.parse(canonicalOptions.ModelRatio || '{}'),
-      CompletionRatio: JSON.parse(canonicalOptions.CompletionRatio || '{}'),
-      CacheRatio: JSON.parse(canonicalOptions.CacheRatio || '{}'),
-      CreateCacheRatio: JSON.parse(canonicalOptions.CreateCacheRatio || '{}'),
-      ImageRatio: JSON.parse(canonicalOptions.ImageRatio || '{}'),
-      AudioRatio: JSON.parse(canonicalOptions.AudioRatio || '{}'),
-      AudioCompletionRatio: JSON.parse(
-        canonicalOptions.AudioCompletionRatio || '{}',
-      ),
-      ModelPrice: JSON.parse(canonicalOptions.ModelPrice || '{}'),
-      'billing_setting.billing_mode': JSON.parse(
-        canonicalOptions['billing_setting.billing_mode'] || '{}',
-      ),
-      'billing_setting.billing_expr': JSON.parse(
-        canonicalOptions['billing_setting.billing_expr'] || '{}',
-      ),
-    };
-
-    const conflicts = [];
-
-    const getLocalBillingCategory = (model) => {
-      if (currentRatios.ModelPrice[model] !== undefined) return 'price';
-      if (
-        currentRatios.ModelRatio[model] !== undefined ||
-        currentRatios.CompletionRatio[model] !== undefined ||
-        currentRatios.CacheRatio[model] !== undefined ||
-        currentRatios.CreateCacheRatio[model] !== undefined ||
-        currentRatios.ImageRatio[model] !== undefined ||
-        currentRatios.AudioRatio[model] !== undefined ||
-        currentRatios.AudioCompletionRatio[model] !== undefined
-      )
-        return 'ratio';
-      return null;
-    };
-
-    const findSourceChannel = (model, ratioType, value) => {
-      if (differences[model] && differences[model][ratioType]) {
-        const upMap = differences[model][ratioType].upstreams || {};
-        const entry = Object.entries(upMap).find(([_, v]) => v === value);
-        if (entry) return entry[0];
-      }
-      return t('未知');
-    };
-
-    Object.entries(resolutions).forEach(([model, ratios]) => {
-      const localCat = getLocalBillingCategory(model);
-      const newCat =
-        'model_price' in ratios
-          ? 'price'
-          : ratioSyncFields.some((rt) => rt in ratios)
-            ? 'ratio'
-            : 'tiered';
-
-      if (localCat && newCat !== 'tiered' && localCat !== newCat) {
-        const currentDesc =
-          localCat === 'price'
-            ? `${t('固定价格')} : ${currentRatios.ModelPrice[model]}`
-            : `${t('模型倍率')} : ${currentRatios.ModelRatio[model] ?? '-'}\n${t('补全倍率')} : ${currentRatios.CompletionRatio[model] ?? '-'}`;
-
-        let newDesc = '';
-        if (newCat === 'price') {
-          newDesc = `${t('固定价格')} : ${ratios['model_price']}`;
-        } else {
-          const newModelRatio = ratios['model_ratio'] ?? '-';
-          const newCompRatio = ratios['completion_ratio'] ?? '-';
-          newDesc = `${t('模型倍率')} : ${newModelRatio}\n${t('补全倍率')} : ${newCompRatio}`;
-        }
-
-        const channels = Object.entries(ratios)
-          .map(([rt, val]) => findSourceChannel(model, rt, val))
-          .filter((v, idx, arr) => arr.indexOf(v) === idx)
-          .join(', ');
-
-        conflicts.push({
-          channel: channels,
-          model,
-          current: currentDesc,
-          newVal: newDesc,
-        });
-      }
-    });
-
-    if (conflicts.length > 0) {
-      setConflictItems(conflicts);
-      setConfirmVisible(true);
+  const handleApply = () => {
+    const selectedCount = selectedModels.length;
+    if (selectedCount === 0) {
+      showError(t('请选择至少一个可导入模型'));
       return;
     }
-
-    await performSync(currentRatios);
+    Modal.confirm({
+      title: t('确认导入价格'),
+      content: t(
+        '将导入明确勾选的 {{count}} 个模型，未勾选的模型不会更改。',
+        { count: selectedCount },
+      ),
+      okText: t('导入选中项'),
+      cancelText: t('取消'),
+      onOk: performApply,
+    });
   };
 
-  const performSync = async (currentRatios) => {
-    setLoading(true);
-    showInfo(t('正在同步价格，请稍候'));
-    let success = false;
-    try {
-      const upserts = Object.entries(resolutions).map(([model, ratios]) => ({
-        model_name: model,
-        config: buildPricingConfig(currentRatios, model, ratios),
-      }));
-      await saveModelPricingBatch({ upserts, restore: [] });
-      showSuccess(t('同步成功'));
-      await Promise.all([props.refresh(), loadPricing()]);
+  const renderCurrentConfig = (row) => (
+    <Space vertical align='start' spacing='tight'>
+      <Text>
+        {t('权威来源')}: {row.old_effective_authority || '-'}
+      </Text>
+      <ConfigBlock
+        label={t('当前有效配置')}
+        config={row.old_effective_config}
+        emptyLabel={t('无值')}
+      />
+      <Text>
+        {t('本地配置哈希')}: {row.old_local_hash || '-'}
+      </Text>
+      <ConfigBlock
+        label={t('当前本地配置')}
+        config={row.old_local_config}
+        emptyLabel={t('无值')}
+      />
+    </Space>
+  );
 
-      setDifferences((prevDifferences) => {
-        const newDifferences = { ...prevDifferences };
-        Object.entries(resolutions).forEach(([model, ratios]) => {
-          Object.keys(ratios).forEach((ratioType) => {
-            if (newDifferences[model]?.[ratioType]) {
-              delete newDifferences[model][ratioType];
-              if (Object.keys(newDifferences[model]).length === 0) {
-                delete newDifferences[model];
+  const renderProposedConfig = (row) => (
+    <Space vertical align='start' spacing='tight'>
+      <Text>
+        {t('来源')}: {row.origin}
+      </Text>
+      <Text>
+        {t('建议配置哈希')}: {row.proposed_hash || '-'}
+      </Text>
+      <ConfigBlock
+        label={t('建议配置')}
+        config={row.proposed_config}
+        emptyLabel={t('无值')}
+      />
+    </Space>
+  );
+
+  const columns = [
+    {
+      title: t('选择'),
+      width: 120,
+      fixed: 'left',
+      render: (_, row) => {
+        const conflictWithoutHash = row.conflict && !row.old_local_hash;
+        const disabled =
+          !enabled ||
+          candidateExpired ||
+          applyLoading ||
+          !row.supported ||
+          !row.selectable ||
+          conflictWithoutHash;
+        return (
+          <Space vertical align='start' spacing='tight'>
+            <Checkbox
+              checked={selectedModels.includes(row.canonical_model_id)}
+              disabled={disabled}
+              onChange={(event) =>
+                handleRowSelection(row, event.target.checked)
               }
-            }
-          });
-        });
-        return newDifferences;
-      });
-      setResolutions({});
-      success = true;
-    } catch (error) {
-      showError(error.message || t('保存失败'));
-    } finally {
-      setLoading(false);
-    }
-    return success;
-  };
-
-  const getCurrentPageData = (dataSource) => {
-    const startIndex = (currentPage - 1) * pageSize;
-    const endIndex = startIndex + pageSize;
-    return dataSource.slice(startIndex, endIndex);
-  };
+            >
+              {row.conflict &&
+              confirmedConflicts.includes(row.canonical_model_id)
+                ? t('已确认替换')
+                : t('选择')}
+            </Checkbox>
+            {conflictWithoutHash && (
+              <Text type='danger' size='small'>
+                {t('缺少本地配置哈希')}
+              </Text>
+            )}
+          </Space>
+        );
+      },
+    },
+    {
+      title: t('模型'),
+      dataIndex: 'canonical_model_id',
+      width: 240,
+      fixed: 'left',
+      render: (modelId, row) => (
+        <Space vertical align='start' spacing='tight'>
+          <Text strong code>
+            {modelId}
+          </Text>
+          {(row.aliases || []).length > 0 && (
+            <div className='flex max-w-[300px] flex-wrap gap-1'>
+              <Text type='tertiary'>{t('别名')}:</Text>
+              {row.aliases.map((alias) => (
+                <Tag key={alias} color='blue' type='light'>
+                  {alias}
+                </Tag>
+              ))}
+            </div>
+          )}
+        </Space>
+      ),
+    },
+    {
+      title: t('状态'),
+      width: 170,
+      render: (_, row) => (
+        <div className='flex flex-wrap gap-1'>
+          <Tag color={row.supported ? 'green' : 'red'}>
+            {row.supported ? t('支持') : t('不支持')}
+          </Tag>
+          {row.conflict && <Tag color='orange'>{t('冲突')}</Tag>}
+          {row.orphan && <Tag color='grey'>{t('孤立模型')}</Tag>}
+          {!row.selectable && <Tag color='red'>{t('不可导入')}</Tag>}
+        </div>
+      ),
+    },
+    {
+      title: t('当前价格'),
+      width: 360,
+      render: (_, row) => renderCurrentConfig(row),
+    },
+    {
+      title: t('建议配置'),
+      width: 360,
+      render: (_, row) => renderProposedConfig(row),
+    },
+  ];
 
   const renderHeader = () => (
-    <div className='flex flex-col w-full'>
-      <div className='flex flex-col md:flex-row justify-between items-center gap-4 w-full'>
-        <div className='flex flex-col md:flex-row gap-2 w-full md:w-auto order-2 md:order-1'>
-          <Button
-            icon={<RefreshCcw size={14} />}
-            className='w-full md:w-auto mt-2'
-            disabled={loading || syncLoading || confirmLoading}
-            onClick={() => {
-              setModalVisible(true);
-              if (allChannels.length === 0) {
-                fetchAllChannels();
-              }
-            }}
-          >
-            {t('选择同步渠道')}
-          </Button>
-
-          {(() => {
-            const hasSelections = Object.keys(resolutions).length > 0;
-
-            return (
-              <Button
-                icon={<CheckSquare size={14} />}
-                type='secondary'
-                onClick={applySync}
-                loading={loading || confirmLoading}
-                disabled={
-                  !hasSelections || loading || syncLoading || confirmLoading
-                }
-                className='w-full md:w-auto mt-2'
-              >
-                {t('应用同步')}
-              </Button>
-            );
-          })()}
-
-          <div className='flex flex-col sm:flex-row gap-2 w-full md:w-auto mt-2'>
-            <Input
-              prefix={<IconSearch size={14} />}
-              placeholder={t('搜索模型名称')}
-              value={searchKeyword}
-              onChange={setSearchKeyword}
-              className='w-full sm:w-64'
-              disabled={loading || syncLoading || confirmLoading}
-              showClear
-            />
-
-            <Select
-              placeholder={t('按价格字段筛选')}
-              value={ratioTypeFilter}
-              onChange={setRatioTypeFilter}
-              className='w-full sm:w-48'
-              disabled={loading || syncLoading || confirmLoading}
-              showClear
-              onClear={() => setRatioTypeFilter('')}
-            >
-              <Select.Option value='model_ratio'>{t('模型倍率')}</Select.Option>
-              <Select.Option value='completion_ratio'>
-                {t('补全倍率')}
-              </Select.Option>
-              <Select.Option value='cache_ratio'>{t('缓存倍率')}</Select.Option>
-              <Select.Option value='create_cache_ratio'>
-                {t('缓存创建倍率')}
-              </Select.Option>
-              <Select.Option value='image_ratio'>{t('图片倍率')}</Select.Option>
-              <Select.Option value='audio_ratio'>{t('音频倍率')}</Select.Option>
-              <Select.Option value='audio_completion_ratio'>
-                {t('音频补全倍率')}
-              </Select.Option>
-              <Select.Option value='model_price'>{t('固定价格')}</Select.Option>
-              <Select.Option value='billing_expr'>
-                {t('表达式计费')}
-              </Select.Option>
-            </Select>
-          </div>
-        </div>
+    <div className='flex w-full flex-col gap-3 md:flex-row md:items-center md:justify-between'>
+      <div>
+        <Title heading={5}>{t('渠道价格导入')}</Title>
+        <Text type='tertiary'>
+          {t('仅从已保存渠道预览价格，并逐项确认后导入。')}
+        </Text>
       </div>
+      <Space>
+        <Switch
+          checked={enabled}
+          loading={toggleLoading}
+          disabled={initialLoading || toggleLoading}
+          onChange={handleEnabledChange}
+        />
+        <Text>{t('启用渠道价格导入')}</Text>
+      </Space>
     </div>
   );
 
-  const renderDifferenceTable = () => {
-    const dataSource = useMemo(() => {
-      return Object.entries(differences).map(([model, ratioTypes]) => {
-        const hasPrice = 'model_price' in ratioTypes;
-        const hasOtherRatio = ratioSyncFields.some((rt) => rt in ratioTypes);
-
-        return {
-          key: model,
-          model,
-          ratioTypes,
-          billingConflict: hasPrice && hasOtherRatio,
-        };
-      });
-    }, [differences]);
-
-    const filteredDataSource = useMemo(() => {
-      if (!searchKeyword.trim() && !ratioTypeFilter) {
-        return dataSource;
-      }
-
-      return dataSource.filter((item) => {
-        const matchesKeyword =
-          !searchKeyword.trim() ||
-          item.model.toLowerCase().includes(searchKeyword.toLowerCase().trim());
-
-        const matchesRatioType =
-          !ratioTypeFilter || ratioTypeFilter in item.ratioTypes;
-
-        return matchesKeyword && matchesRatioType;
-      });
-    }, [dataSource, searchKeyword, ratioTypeFilter]);
-
-    const upstreamNames = useMemo(() => {
-      const set = new Set();
-      filteredDataSource.forEach((row) => {
-        getOrderedRatioTypes(row.ratioTypes).forEach((ratioType) => {
-          Object.keys(row.ratioTypes[ratioType]?.upstreams || {}).forEach(
-            (name) => set.add(name),
-          );
-        });
-      });
-      return Array.from(set);
-    }, [filteredDataSource, ratioTypeFilter]);
-
-    const renderValueTag = (value, color = 'default') => {
-      if (value === null || value === undefined) {
-        return (
-          <Tag color='default' shape='circle'>
-            {t('未设置')}
-          </Tag>
-        );
-      }
-
-      const text = String(value);
-      return (
-        <Tooltip content={text}>
-          <Tag color={color} shape='circle'>
-            <span className='inline-block max-w-[360px] truncate align-bottom'>
-              {text}
-            </span>
-          </Tag>
-        </Tooltip>
-      );
-    };
-
-    const renderCurrentFields = (record) => {
-      const fields = getOrderedRatioTypes(record.ratioTypes);
-      return (
-        <div className='flex min-w-[260px] flex-col gap-2'>
-          {fields.map((ratioType) => (
-            <div
-              key={ratioType}
-              className='flex min-w-0 flex-wrap items-center gap-2'
-            >
-              <Tag color={stringToColor(ratioType)} shape='circle'>
-                {getSyncFieldLabel(ratioType)}
-              </Tag>
-              {renderValueTag(record.ratioTypes[ratioType]?.current, 'blue')}
-            </div>
-          ))}
-        </div>
-      );
-    };
-
-    const renderUpstreamField = (record, ratioType, upName) => {
-      const diff = record.ratioTypes[ratioType] || {};
-      const upstreamVal = diff.upstreams?.[upName];
-      const isConfident = diff.confidence?.[upName] !== false;
-      const isPreferredField =
-        getPreferredSyncField(record.model, ratioType, upName) === ratioType;
-
-      if (upstreamVal === null || upstreamVal === undefined) {
-        return renderValueTag(undefined);
-      }
-
-      if (upstreamVal === 'same') {
-        return (
-          <Tag color='blue' shape='circle'>
-            {t('与本地相同')}
-          </Tag>
-        );
-      }
-
-      const text = String(upstreamVal);
-      const isSelected =
-        isPreferredField &&
-        resolutions[record.model]?.[ratioType] === upstreamVal;
-      const valueNode = isPreferredField ? (
-        <Checkbox
-          checked={isSelected}
-          disabled={loading || syncLoading || confirmLoading}
-          onChange={(e) => {
-            const isChecked = e.target.checked;
-            if (isChecked) {
-              selectValue(record.model, ratioType, upstreamVal, upName);
-            } else {
-              setResolutions((prev) => {
-                const newRes = { ...prev };
-                deleteResolutionField(newRes, record.model, ratioType);
-                return newRes;
-              });
-            }
-          }}
-        >
-          <Tooltip content={text}>
-            <span className='inline-block max-w-[360px] truncate align-bottom'>
-              {text}
-            </span>
-          </Tooltip>
-        </Checkbox>
-      ) : (
-        <Tooltip content={text}>
-          <Tag color='default' shape='circle' type='light'>
-            <span className='inline-block max-w-[360px] truncate align-bottom'>
-              {text}
-            </span>
-          </Tag>
-        </Tooltip>
-      );
-
-      return (
-        <div className='flex min-w-0 items-center gap-2'>
-          {valueNode}
-          {!isConfident && (
-            <Tooltip
-              position='left'
-              content={t('该数据可能不可信，请谨慎使用')}
-            >
-              <AlertTriangle size={16} className='shrink-0 text-yellow-500' />
-            </Tooltip>
-          )}
-        </div>
-      );
-    };
-
-    const renderUpstreamFields = (record, upName) => {
-      const fields = getOrderedRatioTypes(record.ratioTypes).filter(
-        (ratioType) => shouldShowSyncField(record.model, ratioType, upName),
-      );
-      return (
-        <div className='flex min-w-[280px] flex-col gap-2'>
-          {fields.map((ratioType) => (
-            <div key={ratioType} className='flex min-w-0 items-start gap-2'>
-              <Tag
-                color={stringToColor(ratioType)}
-                shape='circle'
-                className='shrink-0'
-              >
-                {getSyncFieldLabel(ratioType)}
-              </Tag>
-              <div className='min-w-0 flex-1'>
-                {renderUpstreamField(record, ratioType, upName)}
-              </div>
-            </div>
-          ))}
-        </div>
-      );
-    };
-
-    if (filteredDataSource.length === 0) {
-      if (syncLoading) {
-        return (
-          <div className='flex min-h-[260px] flex-col items-center justify-center gap-3'>
-            <Spin size='large' />
-            <div className='text-sm text-gray-500'>
-              {t('正在同步上游价格，请稍候')}
-            </div>
-          </div>
-        );
-      }
-
-      return (
-        <Empty
-          image={<IllustrationNoResult style={{ width: 150, height: 150 }} />}
-          darkModeImage={
-            <IllustrationNoResultDark style={{ width: 150, height: 150 }} />
-          }
-          description={
-            searchKeyword.trim()
-              ? t('未找到匹配的模型')
-              : Object.keys(differences).length === 0
-                ? hasSynced
-                  ? t('暂无差异化价格显示')
-                  : t('请先选择同步渠道')
-                : t('请先选择同步渠道')
-          }
-          style={{ padding: 30 }}
-        />
-      );
-    }
-
-    const columns = [
-      {
-        title: t('模型'),
-        dataIndex: 'model',
-        fixed: 'left',
-        render: (text, record) => (
-          <div className='flex min-w-[180px] items-center gap-2'>
-            <span className='font-medium'>{text}</span>
-            {record.billingConflict && (
-              <Tooltip
-                position='top'
-                content={t('该模型存在固定价格与倍率计费方式冲突，请确认选择')}
-              >
-                <AlertTriangle size={14} className='shrink-0 text-yellow-500' />
-              </Tooltip>
-            )}
-          </div>
-        ),
-      },
-      {
-        title: t('当前价格'),
-        dataIndex: 'current',
-        render: (_, record) => renderCurrentFields(record),
-      },
-      ...upstreamNames.map((upName) => {
-        const channelStats = (() => {
-          let selectableCount = 0;
-          let selectedCount = 0;
-
-          filteredDataSource.forEach((row) => {
-            getOrderedRatioTypes(row.ratioTypes).forEach((ratioType) => {
-              const upstreamVal =
-                row.ratioTypes[ratioType]?.upstreams?.[upName];
-              if (
-                getPreferredSyncField(row.model, ratioType, upName) ===
-                  ratioType &&
-                isSelectableUpstreamValue(upstreamVal)
-              ) {
-                selectableCount++;
-                if (resolutions[row.model]?.[ratioType] === upstreamVal) {
-                  selectedCount++;
-                }
-              }
-            });
-          });
-
-          return {
-            selectableCount,
-            selectedCount,
-            allSelected:
-              selectableCount > 0 && selectedCount === selectableCount,
-            partiallySelected:
-              selectedCount > 0 && selectedCount < selectableCount,
-            hasSelectableItems: selectableCount > 0,
-          };
-        })();
-
-        const handleBulkSelect = (checked) => {
-          if (checked) {
-            filteredDataSource.forEach((row) => {
-              getOrderedRatioTypes(row.ratioTypes).forEach((ratioType) => {
-                const upstreamVal =
-                  row.ratioTypes[ratioType]?.upstreams?.[upName];
-                if (
-                  getPreferredSyncField(row.model, ratioType, upName) ===
-                    ratioType &&
-                  isSelectableUpstreamValue(upstreamVal)
-                ) {
-                  selectValue(row.model, ratioType, upstreamVal, upName);
-                }
-              });
-            });
-          } else {
-            setResolutions((prev) => {
-              const newRes = { ...prev };
-              filteredDataSource.forEach((row) => {
-                getOrderedRatioTypes(row.ratioTypes).forEach((ratioType) => {
-                  if (
-                    row.ratioTypes[ratioType]?.upstreams?.[upName] !== undefined
-                  ) {
-                    deleteResolutionField(newRes, row.model, ratioType);
-                  }
-                });
-              });
-              return newRes;
-            });
-          }
-        };
-
-        return {
-          title: channelStats.hasSelectableItems ? (
-            <Checkbox
-              checked={channelStats.allSelected}
-              indeterminate={channelStats.partiallySelected}
-              disabled={loading || syncLoading || confirmLoading}
-              onChange={(e) => handleBulkSelect(e.target.checked)}
-            >
-              {upName}
-            </Checkbox>
-          ) : (
-            <span>{upName}</span>
-          ),
-          dataIndex: upName,
-          render: (_, record) => renderUpstreamFields(record, upName),
-        };
-      }),
-    ];
-
-    return (
-      <Table
-        columns={columns}
-        dataSource={getCurrentPageData(filteredDataSource)}
-        pagination={{
-          currentPage: currentPage,
-          pageSize: pageSize,
-          total: filteredDataSource.length,
-          showSizeChanger: true,
-          showQuickJumper: true,
-          pageSizeOptions: ['5', '10', '20', '50'],
-          onChange: (page, size) => {
-            setCurrentPage(page);
-            setPageSize(size);
-          },
-          onShowSizeChange: (current, size) => {
-            setCurrentPage(1);
-            setPageSize(size);
-          },
-        }}
-        scroll={{ x: 'max-content' }}
-        size='middle'
-        loading={loading || syncLoading}
-      />
-    );
-  };
-
-  const updateChannelEndpoint = useCallback((channelId, endpoint) => {
-    setChannelEndpoints((prev) => ({ ...prev, [channelId]: endpoint }));
-  }, []);
-
-  const handleModalClose = () => {
-    setModalVisible(false);
-    if (channelSelectorRef.current) {
-      channelSelectorRef.current.resetPagination();
-    }
-  };
-
-  if (pricingError) {
-    return (
-      <div className='flex flex-col items-start gap-2'>
-        <Banner type='danger' description={pricingError} />
-        <Button onClick={loadPricing} loading={pricingLoading}>
-          {t('重试')}
-        </Button>
-      </div>
-    );
-  }
-  if (!pricingViews) return <Spin spinning={pricingLoading} />;
-
   return (
-    <>
-      <Form.Section text={renderHeader()}>
-        {renderDifferenceTable()}
-      </Form.Section>
+    <Form.Section text={renderHeader()}>
+      <Spin spinning={initialLoading} size='large'>
+        <Space vertical align='start' style={{ width: '100%' }} spacing='medium'>
+          {loadError && (
+            <Banner
+              type='danger'
+              description={loadError}
+              action={
+                <Button size='small' onClick={loadPageData}>
+                  {t('重试')}
+                </Button>
+              }
+            />
+          )}
 
-      <ChannelSelectorModal
-        ref={channelSelectorRef}
-        t={t}
-        visible={modalVisible}
-        onCancel={handleModalClose}
-        onOk={confirmChannelSelection}
-        allChannels={allChannels}
-        selectedChannelIds={selectedChannelIds}
-        setSelectedChannelIds={setSelectedChannelIds}
-        channelEndpoints={channelEndpoints}
-        updateChannelEndpoint={updateChannelEndpoint}
-      />
+          {!enabled && !loadError && (
+            <Banner
+              type='warning'
+              description={t(
+                '渠道价格导入当前已关闭。启用后仍需手动预览、勾选并确认导入。',
+              )}
+            />
+          )}
 
-      <ConflictConfirmModal
-        t={t}
-        visible={confirmVisible}
-        items={conflictItems}
-        loading={confirmLoading}
-        onOk={async () => {
-          setConfirmLoading(true);
-          const curRatios = {
-            ModelRatio: JSON.parse(canonicalOptions.ModelRatio || '{}'),
-            CompletionRatio: JSON.parse(
-              canonicalOptions.CompletionRatio || '{}',
-            ),
-            CacheRatio: JSON.parse(canonicalOptions.CacheRatio || '{}'),
-            CreateCacheRatio: JSON.parse(
-              canonicalOptions.CreateCacheRatio || '{}',
-            ),
-            ImageRatio: JSON.parse(canonicalOptions.ImageRatio || '{}'),
-            AudioRatio: JSON.parse(canonicalOptions.AudioRatio || '{}'),
-            AudioCompletionRatio: JSON.parse(
-              canonicalOptions.AudioCompletionRatio || '{}',
-            ),
-            ModelPrice: JSON.parse(canonicalOptions.ModelPrice || '{}'),
-            'billing_setting.billing_mode': JSON.parse(
-              canonicalOptions['billing_setting.billing_mode'] || '{}',
-            ),
-            'billing_setting.billing_expr': JSON.parse(
-              canonicalOptions['billing_setting.billing_expr'] || '{}',
-            ),
-          };
-          try {
-            const success = await performSync(curRatios);
-            if (success) {
-              setConfirmVisible(false);
-            }
-          } finally {
-            setConfirmLoading(false);
-          }
-        }}
-        onCancel={() => setConfirmVisible(false)}
-      />
-    </>
+          <div className='flex w-full flex-col gap-2 md:flex-row'>
+            <Select
+              value={selectedChannelId}
+              optionList={channelOptions}
+              onChange={handleChannelChange}
+              placeholder={t('选择已保存渠道')}
+              filter={selectFilter}
+              searchable
+              disabled={!enabled || initialLoading || previewLoading}
+              style={{ minWidth: 300 }}
+              emptyContent={t('未找到可用渠道')}
+            />
+            <Button
+              type='primary'
+              icon={<RefreshCw size={14} />}
+              loading={previewLoading}
+              disabled={!enabled || !selectedChannelId || initialLoading}
+              onClick={handlePreview}
+            >
+              {t('预览价格')}
+            </Button>
+          </div>
+
+          {candidate && (
+            <>
+              <Banner
+                type={candidateExpired ? 'danger' : 'info'}
+                description={
+                  <Space wrap>
+                    <Text>
+                      {t('渠道')}: #{candidate.channel?.id}{' '}
+                      {candidate.channel?.name}
+                    </Text>
+                    <Text>
+                      {t('获取时间')}: {formatTimestamp(candidate.fetched_at)}
+                    </Text>
+                    <Text>
+                      {t('过期时间')}: {formatTimestamp(candidate.expires_at)}
+                    </Text>
+                    <Text>
+                      {t('定价版本')}: {candidate.pricing_revision}
+                    </Text>
+                    {candidateExpired && (
+                      <Text type='danger'>
+                        {t('预览候选已过期，请重新预览')}
+                      </Text>
+                    )}
+                  </Space>
+                }
+              />
+
+              {applyResult && (
+                <Banner
+                  type='success'
+                  description={
+                    applyResult.already_applied
+                      ? t('该候选和所选模型已应用')
+                      : t(
+                          '已导入 {{count}} 个模型，定价版本为 {{revision}}',
+                          {
+                            count: applyResult.updated,
+                            revision: applyResult.revision,
+                          },
+                        )
+                  }
+                />
+              )}
+
+              <div className='flex w-full flex-col gap-2 md:flex-row md:items-center md:justify-between'>
+                <Input
+                  prefix={<Search size={14} />}
+                  value={searchKeyword}
+                  onChange={setSearchKeyword}
+                  placeholder={t('搜索模型')}
+                  showClear
+                  style={{ maxWidth: 360 }}
+                />
+                <Button
+                  type='primary'
+                  loading={applyLoading}
+                  disabled={
+                    candidateExpired ||
+                    selectedModels.length === 0 ||
+                    previewLoading
+                  }
+                  onClick={handleApply}
+                >
+                  {t('导入选中项')} ({selectedModels.length})
+                </Button>
+              </div>
+
+              <Table
+                columns={columns}
+                dataSource={filteredRows}
+                rowKey='canonical_model_id'
+                pagination={{
+                  pageSize: 10,
+                  showSizeChanger: true,
+                  pageSizeOptions: ['10', '20', '50'],
+                }}
+                scroll={{ x: 1250 }}
+                size='small'
+              />
+            </>
+          )}
+        </Space>
+      </Spin>
+    </Form.Section>
   );
 }

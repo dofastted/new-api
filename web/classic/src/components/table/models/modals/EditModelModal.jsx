@@ -134,7 +134,6 @@ const EditModelModal = (props) => {
     endpoints: '',
     name_rule: props.editingModel?.model_name ? 0 : undefined, // 通过未配置模型过来的固定为精确匹配
     status: true,
-    sync_official: true,
   });
 
   const handleCancel = () => {
@@ -159,9 +158,8 @@ const EditModelModal = (props) => {
         if (!data.endpoints) {
           data.endpoints = '';
         }
-        // 处理status/sync_official，将数字转为布尔值
+        // 将持久化状态转换为表单布尔值
         data.status = data.status === 1;
-        data.sync_official = (data.sync_official ?? 1) === 1;
         setPricingAuthority(data.pricing_authority || 'fallback');
         setPricingOfficialStale(Boolean(data.pricing_official_stale));
         setPricingConfig(data.pricing_config || '');
@@ -219,7 +217,6 @@ const EditModelModal = (props) => {
         pricing_config: pricingConfig,
         endpoints: values.endpoints || '',
         status: values.status ? 1 : 0,
-        sync_official: values.sync_official ? 1 : 0,
       };
 
       if (isEdit) {
@@ -577,16 +574,6 @@ const EditModelModal = (props) => {
                           ) : null}
                         </Space>
                       }
-                    />
-                  </Col>
-                  <Col span={24}>
-                    <Form.Switch
-                      field='sync_official'
-                      label={t('参与官方同步')}
-                      extraText={t(
-                        '仅控制模型描述、图标、标签和端点等元数据的官方同步，不控制价格权限。',
-                      )}
-                      size='large'
                     />
                   </Col>
                   <Col span={24}>

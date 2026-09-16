@@ -96,7 +96,6 @@ const extendedModelFormSchema = z.object({
   endpoints: z.string(),
   name_rule: z.number(),
   status: z.boolean(),
-  sync_official: z.boolean(),
   price: z.string().optional(),
   ratio: z.string().optional(),
   cacheRatio: z.string().optional(),
@@ -178,7 +177,6 @@ export function ModelMutateDrawer({
       endpoints: '',
       name_rule: 0,
       status: true,
-      sync_official: true,
       price: '',
       ratio: '',
       cacheRatio: '',
@@ -264,7 +262,6 @@ export function ModelMutateDrawer({
         endpoints: model.endpoints || '',
         name_rule: model.name_rule || 0,
         status: model.status === 1,
-        sync_official: model.sync_official === 1,
         price: pricingConfig.draft.price || '',
         ratio: nextRatio,
         cacheRatio: pricingConfig.draft.cacheRatio || '',
@@ -290,7 +287,6 @@ export function ModelMutateDrawer({
         endpoints: currentRow?.endpoints || '',
         name_rule: currentRow?.name_rule ?? 0,
         status: currentRow?.status === 0 ? false : true,
-        sync_official: currentRow?.sync_official === 0 ? false : true,
         price: '',
         ratio: '',
         cacheRatio: '',
@@ -332,7 +328,6 @@ export function ModelMutateDrawer({
                 pricing_config: pricingConfig,
                 name_rule: values.name_rule,
                 status: values.status ? 1 : 0,
-                sync_official: values.sync_official ? 1 : 0,
               })
             : await createModel({
                 model_name: values.model_name,
@@ -344,7 +339,6 @@ export function ModelMutateDrawer({
                 pricing_config: pricingConfig,
                 name_rule: values.name_rule,
                 status: values.status ? 1 : 0,
-                sync_official: values.sync_official ? 1 : 0,
               })
 
         if (response.success) {
@@ -648,11 +642,6 @@ export function ModelMutateDrawer({
                   </div>
                 )}
               </div>
-              <p className='text-muted-foreground text-sm'>
-                {t(
-                  'Official Sync controls model metadata only. Changing pricing here creates a manual price override.'
-                )}
-              </p>
 
               <div className='space-y-4'>
                 <Label>{t('Pricing mode')}</Label>
@@ -1077,28 +1066,6 @@ export function ModelMutateDrawer({
                 )}
               />
 
-              <FormField
-                control={form.control}
-                name='sync_official'
-                render={({ field }) => (
-                  <FormItem className={sideDrawerSwitchItemClassName()}>
-                    <div className='flex flex-col gap-0.5'>
-                      <FormLabel className='text-base'>
-                        {t('Official Sync')}
-                      </FormLabel>
-                      <FormDescription>
-                        {t('Sync this model with official upstream')}
-                      </FormDescription>
-                    </div>
-                    <FormControl>
-                      <Switch
-                        checked={field.value}
-                        onCheckedChange={field.onChange}
-                      />
-                    </FormControl>
-                  </FormItem>
-                )}
-              />
             </SideDrawerSection>
           </form>
         </Form>

@@ -38,6 +38,86 @@ export type UpdateOptionResponse = {
   success: boolean;
   message: string;
 };
+export type JsonPrimitive = string | number | boolean | null;
+
+export type JsonValue =
+  | JsonPrimitive
+  | JsonValue[]
+  | { [key: string]: JsonValue };
+
+export type ChannelPricingConfig = { [key: string]: JsonValue };
+
+export type ChannelPricingStatusResponse = {
+  success: boolean;
+  message?: string;
+  data?: {
+    enabled: boolean;
+  };
+};
+
+export type ChannelPricingPreviewRequest = {
+  channel_id: number;
+};
+
+export type ChannelPricingPreviewRow = {
+  canonical_model_id: string;
+  aliases: string[];
+  old_effective_config?: ChannelPricingConfig;
+  old_effective_authority: "local" | "official" | "unpriced";
+  old_local_config?: ChannelPricingConfig;
+  old_local_hash: string;
+  proposed_config: ChannelPricingConfig;
+  proposed_hash: string;
+  origin: "channel_import";
+  supported: boolean;
+  conflict: boolean;
+  orphan: boolean;
+  selectable: boolean;
+  selected_by_default: boolean;
+};
+
+export type ChannelPricingPreview = {
+  candidate_id: string;
+  candidate_hash: string;
+  channel: {
+    id: number;
+    name: string;
+  };
+  fetched_at: number;
+  expires_at: number;
+  pricing_revision: number;
+  rows: ChannelPricingPreviewRow[];
+};
+
+export type ChannelPricingPreviewResponse = {
+  success: boolean;
+  message?: string;
+  data?: ChannelPricingPreview;
+};
+
+export type ChannelPricingApplyRow = {
+  canonical_model_id: string;
+  replace_existing: boolean;
+  expected_old_hash: string;
+};
+
+export type ChannelPricingApplyRequest = {
+  candidate_id: string;
+  candidate_hash: string;
+  rows: ChannelPricingApplyRow[];
+};
+
+export type ChannelPricingApplyResponse = {
+  success: boolean;
+  message?: string;
+  data?: {
+    candidate_id: string;
+    candidate_hash: string;
+    updated: number;
+    revision: number;
+    already_applied: boolean;
+  };
+};
 
 export type ModelPricingAuthority = "manual" | "official" | "fallback";
 
@@ -333,6 +413,7 @@ export type BillingSettings = {
   AudioRatio: string;
   AudioCompletionRatio: string;
   ExposeRatioEnabled: boolean;
+  ChannelPricingImportEnabled: boolean;
   "billing_setting.billing_mode": string;
   "billing_setting.billing_expr": string;
   "tool_price_setting.prices": string;
@@ -470,70 +551,4 @@ export type SecuritySettings = {
   "abuse_guard.ban_threshold": number;
   "abuse_guard.temp_ban_hours": number;
   "abuse_guard.perm_ban_after_temp_bans": number;
-};
-
-export type UpstreamChannel = {
-  id: number;
-  name: string;
-  base_url: string;
-  endpoint?: string;
-  provider?: string;
-  status: number;
-  type?: number;
-};
-
-export type RatioType =
-  | "model_ratio"
-  | "completion_ratio"
-  | "cache_ratio"
-  | "create_cache_ratio"
-  | "image_ratio"
-  | "audio_ratio"
-  | "audio_completion_ratio"
-  | "model_price"
-  | "billing_mode"
-  | "billing_expr";
-
-export type RatioDifference = {
-  current: number | string | null;
-  upstreams: Record<string, number | string | "same">;
-  confidence: Record<string, boolean>;
-};
-
-export type DifferencesMap = Record<
-  string,
-  Partial<Record<RatioType, RatioDifference>>
->;
-
-export type UpstreamChannelsResponse = {
-  success: boolean;
-  message: string;
-  data: UpstreamChannel[];
-};
-
-export type UpstreamConfig = {
-  id: number;
-  name: string;
-  base_url: string;
-  endpoint: string;
-};
-
-export type FetchUpstreamRatiosRequest = {
-  upstreams: UpstreamConfig[];
-  timeout: number;
-};
-
-export type TestResult = {
-  name: string;
-  status: "success" | "error";
-  error?: string;
-};
-
-export type UpstreamRatiosResponse = {
-  success: boolean;
-  message: string;
-  data: {
-    differences: DifferencesMap;
-    test_results: TestResult[];
-  };
 };

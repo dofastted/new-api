@@ -48,7 +48,7 @@ import {
 import { ModelRatioForm } from "./model-ratio-form";
 import { OfficialPricingConflictReview } from "./official-pricing-conflict-review";
 import { ToolPriceSettings } from "./tool-price-settings";
-import { UpstreamRatioSync } from "./upstream-ratio-sync";
+import { ChannelPricingImport } from "./channel-pricing-import";
 import {
   formatJsonForTextarea,
   type JsonValidationError,
@@ -167,7 +167,7 @@ const createGroupSchema = (t: Translate) =>
     GroupSpecialUsableGroup: createJsonStringField(t),
   });
 
-type RatioTabId = "models" | "groups" | "tool-prices" | "upstream-sync";
+type RatioTabId = "models" | "groups" | "tool-prices" | "channel-import";
 
 const normalizeModelFormValues = (
   values: ModelFormValues,
@@ -203,6 +203,7 @@ type RatioSettingsCardProps = {
   modelDefaults: ModelFormValues;
   groupDefaults: GroupFormValues;
   toolPricesDefault: string;
+  channelPricingImportEnabled: boolean;
   titleKey?: string;
   visibleTabs?: RatioTabId[];
 };
@@ -211,8 +212,9 @@ export function RatioSettingsCard({
   modelDefaults,
   groupDefaults,
   toolPricesDefault,
+  channelPricingImportEnabled,
   titleKey = "Pricing Ratios",
-  visibleTabs = ["models", "groups", "tool-prices", "upstream-sync"],
+  visibleTabs = ["models", "groups", "tool-prices", "channel-import"],
 }: RatioSettingsCardProps) {
   const { t } = useTranslation();
   const updateOption = useUpdateOption();
@@ -527,7 +529,7 @@ export function RatioSettingsCard({
     models: "Model prices",
     groups: "Group ratios",
     "tool-prices": "Tool prices",
-    "upstream-sync": "Upstream price sync",
+    "channel-import": "Channel price import",
   };
   const tabsGridClass =
     {
@@ -539,7 +541,7 @@ export function RatioSettingsCard({
   const defaultTab = visibleTabs[0] ?? "models";
 
   const renderTabContent = (tab: RatioTabId) => {
-    if (tab === "models" || tab === "upstream-sync") {
+    if (tab === "models") {
       if (pricingQuery.isLoading) {
         return (
           <div className="text-muted-foreground text-sm">{t("Loading...")}</div>
@@ -597,20 +599,7 @@ export function RatioSettingsCard({
       return <ToolPriceSettings defaultValue={toolPricesDefault} />;
     }
     return (
-      <UpstreamRatioSync
-        modelRatios={{
-          ModelPrice: savedModelValues.ModelPrice,
-          ModelRatio: savedModelValues.ModelRatio,
-          CompletionRatio: savedModelValues.CompletionRatio,
-          CacheRatio: savedModelValues.CacheRatio,
-          CreateCacheRatio: savedModelValues.CreateCacheRatio,
-          ImageRatio: savedModelValues.ImageRatio,
-          AudioRatio: savedModelValues.AudioRatio,
-          AudioCompletionRatio: savedModelValues.AudioCompletionRatio,
-          "billing_setting.billing_mode": savedModelValues.BillingMode,
-          "billing_setting.billing_expr": savedModelValues.BillingExpr,
-        }}
-      />
+      <ChannelPricingImport optionEnabled={channelPricingImportEnabled} />
     );
   };
 

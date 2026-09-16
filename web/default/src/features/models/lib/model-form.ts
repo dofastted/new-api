@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { z } from 'zod'
 
-import type { Model } from '../types'
+import type { Model, ModelMetaMutationRequest } from '../types'
 import { parseModelTags as parseTagsFromUtils } from './model-utils'
 
 // ============================================================================
@@ -39,7 +39,6 @@ export const modelFormSchema = z.object({
   pricing_config: z.string().default(''),
   name_rule: z.number().min(0).max(3).default(0),
   status: z.boolean().default(true),
-  sync_official: z.boolean().default(true),
   enable_groups: z.array(z.string()).default([]),
   quota_types: z.array(z.number()).default([]),
 })
@@ -82,7 +81,6 @@ export function transformModelToFormDefaults(model: Model): ModelFormValues {
     pricing_config: model.pricing_config || '',
     name_rule: model.name_rule || 0,
     status: model.status === 1,
-    sync_official: model.sync_official === 1,
     enable_groups: model.enable_groups || [],
     quota_types: model.quota_types || [],
   }
@@ -93,7 +91,7 @@ export function transformModelToFormDefaults(model: Model): ModelFormValues {
  */
 export function transformFormDataToModelPayload(
   formData: ModelFormValues
-): Partial<Model> {
+): ModelMetaMutationRequest {
   return {
     id: formData.id,
     model_name: formData.model_name,
@@ -105,9 +103,6 @@ export function transformFormDataToModelPayload(
     pricing_config: formData.pricing_config || '',
     name_rule: formData.name_rule,
     status: formData.status ? 1 : 0,
-    sync_official: formData.sync_official ? 1 : 0,
-    enable_groups: formData.enable_groups,
-    quota_types: formData.quota_types,
   }
 }
 
