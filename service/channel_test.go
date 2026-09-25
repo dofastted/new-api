@@ -39,6 +39,11 @@ func TestShouldDisableChannelOn429(t *testing.T) {
 			),
 			want: false,
 		},
+		{
+			name: "client cancel must not disable",
+			err:  types.NewErrorWithStatusCode(fmt.Errorf("client_cancelled"), types.ErrorCode("client_cancelled"), 499),
+			want: false,
+		},
 	}
 
 	for _, tt := range tests {

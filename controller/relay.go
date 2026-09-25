@@ -611,6 +611,9 @@ func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) b
 	if isTooManyRequestsError(openaiErr) {
 		return false
 	}
+	if service.IsIncompleteResponse(openaiErr) {
+		return false
+	}
 	if types.IsChannelError(openaiErr) {
 		return true
 	}
@@ -644,6 +647,9 @@ func isRetryableChannelFailure(openaiErr *types.NewAPIError) bool {
 		return false
 	}
 	if isTooManyRequestsError(openaiErr) {
+		return false
+	}
+	if service.IsIncompleteResponse(openaiErr) {
 		return false
 	}
 	if types.IsChannelError(openaiErr) {

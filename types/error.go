@@ -22,6 +22,7 @@ type OpenAIError struct {
 type ClaudeError struct {
 	Type    string `json:"type,omitempty"`
 	Message string `json:"message,omitempty"`
+	Code    any    `json:"code,omitempty"`
 }
 
 type ErrorType string
@@ -390,10 +391,14 @@ func IsClientCanceledError(err *NewAPIError) bool {
 	if errors.Is(err.Err, context.Canceled) {
 		return true
 	}
+	if string(err.GetErrorCode()) == "client_cancelled" {
+		return true
+	}
 	lowerMessage := strings.ToLower(err.Error())
 	return strings.Contains(lowerMessage, "context canceled") ||
 		strings.Contains(lowerMessage, "request context done") ||
-		strings.Contains(lowerMessage, "client_gone")
+		strings.Contains(lowerMessage, "client_gone") ||
+		strings.Contains(lowerMessage, "client_cancelled")
 }
 
 func ErrOptionWithSkipRetry() NewAPIErrorOptions {

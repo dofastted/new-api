@@ -64,6 +64,18 @@ func TestShouldRetrySkipsClientCanceledErrors(t *testing.T) {
 	}
 }
 
+func TestShouldRetrySkipsIncompleteResponse(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	err := types.NewErrorWithStatusCode(
+		errors.New("Assistant hop ended without visible output or stop_reason"),
+		types.ErrorCode("incomplete_response"),
+		http.StatusBadGateway,
+	)
+	assert.False(t, shouldRetry(ctx, err, 3))
+	assert.False(t, isRetryableChannelFailure(err))
+}
+
 func TestShouldRetryDoesNotFallbackForTooManyRequests(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	orig := operation_setting.AutomaticRetryStatusCodeRanges

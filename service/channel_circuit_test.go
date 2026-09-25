@@ -173,6 +173,15 @@ func TestShouldRecordChannelCircuitFailure(t *testing.T) {
 			err:  circuitStatusError(http.StatusTooManyRequests),
 			want: false,
 		},
+		{
+			name: "does not record incomplete assistant hop",
+			err: types.NewErrorWithStatusCode(
+				errors.New("Assistant hop ended without visible output or stop_reason"),
+				types.ErrorCode("incomplete_response"),
+				http.StatusBadGateway,
+			),
+			want: false,
+		},
 	}
 
 	for _, tt := range tests {

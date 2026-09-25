@@ -76,8 +76,17 @@ func ClassifyChannelCircuitFailure(channelSetting dto.ChannelSettings, err *type
 	return ChannelCircuitFailureDecision{}
 }
 
+func IsIncompleteResponse(err *types.NewAPIError) bool {
+	if err == nil {
+		return false
+	}
+	blob := strings.ToLower(string(err.GetErrorCode()) + " " + err.Error())
+	return strings.Contains(blob, "incomplete_response") ||
+		strings.Contains(blob, "assistant hop ended without visible output")
+}
+
 func ShouldRecordChannelCircuitFailure(err *types.NewAPIError) bool {
-	if err == nil || types.IsClientCanceledError(err) || types.IsSkipRetryError(err) {
+	if err == nil || types.IsClientCanceledError(err) || types.IsSkipRetryError(err) || IsIncompleteResponse(err) {
 		return false
 	}
 	if IsProviderFamilyAccessDeniedError(err) {
