@@ -34,6 +34,49 @@ func (p *RetryParam) GetRetry() int {
 	return *p.Retry
 }
 
+// RemainingRetries is how many further channel attempts this request may make.
+// A plain token is bounded by common.RetryTimes. An "auto" token walks an
+// ordered provider-group list, so a group whose retries are spent still hands
+// the request to the next group: its budget is what is left in the current
+// group plus one attempt for every group the walk can still reach.
+func (p *RetryParam) RemainingRetries() int {
+	if p == nil {
+		return 0
+	}
+	remaining := common.RetryTimes - p.GetRetry()
+	if p.TokenGroup != "auto" {
+		return remaining
+	}
+	return remaining + remainingAutoGroups(p)
+}
+
+// remainingAutoGroups is how many provider groups the auto walk can still
+// reach. A subscription-scoped walk has two phases, as
+// CacheGetRandomSatisfiedChannel runs them: the groups its subscription allows,
+// and then — when it may fall back — the full auto order, whose cursor restarts.
+// Counting only the first phase ended the request at the last allowed group
+// while the fallback still had providers to try.
+func remainingAutoGroups(param *RetryParam) int {
+	cursor := autoGroupCursor(param.Ctx)
+	userGroup := common.GetContextKeyString(param.Ctx, constant.ContextKeyUserGroup)
+	autoGroups := GetRequestAutoGroup(param.Ctx, userGroup)
+	if len(param.AllowedGroups) == 0 {
+		return max(len(autoGroups)-cursor-1, 0)
+	}
+	allowedGroups := filterAllowedProviderGroups(autoGroups, param.AllowedGroups)
+	if len(allowedGroups) == 0 {
+		if param.FallbackToAllGroups {
+			return max(len(autoGroups)-cursor-1, 0)
+		}
+		return 0
+	}
+	remaining := max(len(allowedGroups)-cursor-1, 0)
+	if param.FallbackToAllGroups {
+		remaining += len(autoGroups) - len(allowedGroups)
+	}
+	return remaining
+}
+
 func (p *RetryParam) SetRetry(retry int) {
 	p.Retry = &retry
 }
@@ -136,38 +179,22 @@ func mergeChannelExclusionMaps(maps ...map[int]struct{}) map[int]struct{} {
 // CacheGetRandomSatisfiedChannel tries to get a random channel that satisfies the requirements.
 // 尝试获取一个满足要求的随机渠道。
 //
-// For "auto" tokenGroup with cross-group Retry enabled:
-// 对于启用了跨分组重试的 "auto" tokenGroup：
+// An "auto" token walks one ordered candidate list: the admin-ordered provider
+// groups (model.GetProviderAutoGroups), and within each group its channels by
+// priority. A failed channel is excluded for the rest of the request, so the
+// next attempt takes the next channel of the same group, and the first channel
+// of the next group once that group has none left or has spent its
+// common.RetryTimes budget. Walking the order is what "auto" means, so it is
+// never conditional on a per-token option.
+// "auto" 令牌只走一条有序候选链：管理员排序的供应商分组，组内按优先级排列渠道。
+// 失败的渠道在本次请求内被排除，因此下一次尝试落到同组的下一个渠道；当该组没有
+// 可用渠道或组内重试次数用尽时，继续走到下一个分组的首个渠道。
 //
-//   - Each group will exhaust all its priorities before moving to the next group.
-//     每个分组会用完所有优先级后才会切换到下一个分组。
-//
-//   - Uses ContextKeyAutoGroupIndex to track current group index.
-//     使用 ContextKeyAutoGroupIndex 跟踪当前分组索引。
-//
-//   - Uses ContextKeyAutoGroupRetryIndex to track the global Retry count when current group started.
-//     使用 ContextKeyAutoGroupRetryIndex 跟踪当前分组开始时的全局重试次数。
-//
-//   - priorityRetry = Retry - startRetryIndex, represents the priority level within current group.
-//     priorityRetry = Retry - startRetryIndex，表示当前分组内的优先级级别。
-//
-//   - When GetRandomSatisfiedChannel returns nil (priorities exhausted), moves to next group.
-//     当 GetRandomSatisfiedChannel 返回 nil（优先级用完）时，切换到下一个分组。
-//
-// Example flow (2 groups, each with 2 priorities, RetryTimes=3):
-// 示例流程（2个分组，每个有2个优先级，RetryTimes=3）：
-//
-//	Retry=0: GroupA, priority0 (startRetryIndex=0, priorityRetry=0)
-//	         分组A, 优先级0
-//
-//	Retry=1: GroupA, priority1 (startRetryIndex=0, priorityRetry=1)
-//	         分组A, 优先级1
-//
-//	Retry=2: GroupA exhausted → GroupB, priority0 (startRetryIndex=2, priorityRetry=0)
-//	         分组A用完 → 分组B, 优先级0
-//
-//	Retry=3: GroupB, priority1 (startRetryIndex=2, priorityRetry=1)
-//	         分组B, 优先级1
+// ContextKeyAutoGroupIndex is the cursor into that list. It lives in the request
+// context, not on RetryParam, so the group the distributor picked is the group
+// the relay retry loop continues from.
+// ContextKeyAutoGroupIndex 是该候选链的游标，存放于请求上下文而非 RetryParam，
+// 以保证分发器选中的分组与中继重试循环续walk的分组一致。
 func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, error) {
 	var channel *model.Channel
 	var err error
@@ -211,67 +238,49 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 }
 
 func selectAutoSatisfiedChannel(param *RetryParam, autoGroups []string, selectGroup string) (*model.Channel, string, error) {
-	// startGroupIndex: the group index to start searching from
-	// startGroupIndex: 开始搜索的分组索引
-	startGroupIndex := 0
-	crossGroupRetry := common.GetContextKeyBool(param.Ctx, constant.ContextKeyTokenCrossGroupRetry)
-
-	if lastGroupIndex, exists := common.GetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex); exists {
-		if idx, ok := lastGroupIndex.(int); ok {
-			startGroupIndex = idx
-		}
-	}
-
+	startGroupIndex := autoGroupCursor(param.Ctx)
 	for i := startGroupIndex; i < len(autoGroups); i++ {
 		autoGroup := autoGroups[i]
-		// Calculate priorityRetry for current group
-		// 计算当前分组的 priorityRetry
 		priorityRetry := param.GetRetry()
-		// If moved to a new group, reset priorityRetry and update startRetryIndex
-		// 如果切换到新分组，重置 priorityRetry 并更新 startRetryIndex
 		if i > startGroupIndex {
+			// A later group starts its own retry budget: the attempts already
+			// spent were the exhausted group's.
+			// 后续分组重新开始自己的重试预算：已消耗的次数属于被用尽的那个分组。
 			priorityRetry = 0
+			param.SetRetry(0)
 		}
-		logger.LogDebug(param.Ctx, "Auto selecting group: %s, priorityRetry: %d", autoGroup, priorityRetry)
 
 		channel, _ := selectCachedHealthyChannel(param, autoGroup, priorityRetry)
 		if channel == nil {
-			// Current group has no available channel for this model, try next group
-			// 当前分组没有该模型的可用渠道，尝试下一个分组
-			logger.LogDebug(param.Ctx, "No available channel in group %s for model %s at priorityRetry %d, trying next group", autoGroup, param.ModelName, priorityRetry)
-			// 重置状态以尝试下一个分组
-			common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i+1)
-			common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupRetryIndex, 0)
-			// Reset retry counter so outer loop can continue for next group
-			// 重置重试计数器，以便外层循环可以为下一个分组继续
-			param.SetRetry(0)
+			logger.LogDebug(param.Ctx, "No available channel in group %s for model %s, walking to next auto group", autoGroup, param.ModelName)
+			setAutoGroupCursor(param.Ctx, i+1)
 			continue
 		}
-		common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroup, autoGroup)
-		selectGroup = autoGroup
-		logger.LogDebug(param.Ctx, "Auto selected group: %s", autoGroup)
 
-		// Prepare state for next retry
-		// 为下一次重试准备状态
-		if crossGroupRetry && priorityRetry >= common.RetryTimes {
-			// Current group has exhausted all retries, prepare to switch to next group
-			// This request still uses current group, but next retry will use next group
-			// 当前分组已用完所有重试次数，准备切换到下一个分组
-			// 本次请求仍使用当前分组，但下次重试将使用下一个分组
-			logger.LogDebug(param.Ctx, "Current group %s retries exhausted (priorityRetry=%d >= RetryTimes=%d), preparing switch to next group for next retry", autoGroup, priorityRetry, common.RetryTimes)
-			common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i+1)
-			// Reset retry counter so outer loop can continue for next group
-			// 重置重试计数器，以便外层循环可以为下一个分组继续
-			param.SetRetry(0)
-			param.ResetRetryNextTry()
-		} else {
-			// Stay in current group, save current state
-			// 保持在当前分组，保存当前状态
-			common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i)
-		}
-		return channel, selectGroup, nil
+		common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroup, autoGroup)
+		setAutoGroupCursor(param.Ctx, i)
+		logger.LogDebug(param.Ctx, "Auto selected group %s (%d/%d) for model %s", autoGroup, i+1, len(autoGroups), param.ModelName)
+		return channel, autoGroup, nil
 	}
 	return nil, selectGroup, nil
+}
+
+// autoGroupCursor is how far the request has walked into its ordered auto
+// provider-group list.
+func autoGroupCursor(ctx *gin.Context) int {
+	value, exists := common.GetContextKey(ctx, constant.ContextKeyAutoGroupIndex)
+	if !exists {
+		return 0
+	}
+	index, ok := value.(int)
+	if !ok || index < 0 {
+		return 0
+	}
+	return index
+}
+
+func setAutoGroupCursor(ctx *gin.Context, index int) {
+	common.SetContextKey(ctx, constant.ContextKeyAutoGroupIndex, index)
 }
 
 func filterAllowedProviderGroups(groups []string, allowedGroups []string) []string {
@@ -290,16 +299,19 @@ func filterAllowedProviderGroups(groups []string, allowedGroups []string) []stri
 
 func resetAutoGroupRetryState(param *RetryParam) {
 	param.SetRetry(0)
-	common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, 0)
-	common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupRetryIndex, 0)
+	setAutoGroupCursor(param.Ctx, 0)
 }
 
+// PrepareRetryAfterChannelFailure excludes the failed channel and keeps an auto
+// token's ordered walk moving: while the current provider group has retries
+// left the next attempt takes its next channel, and once that budget is spent
+// the cursor moves past the group and the budget starts again on the next one.
 func PrepareRetryAfterChannelFailure(param *RetryParam, channel *model.Channel) {
 	if param == nil || channel == nil {
 		return
 	}
 	param.ExcludeChannel(channel.Id)
-	if param.TokenGroup != "auto" || !common.GetContextKeyBool(param.Ctx, constant.ContextKeyTokenCrossGroupRetry) {
+	if param.TokenGroup != "auto" || param.GetRetry() < common.RetryTimes {
 		return
 	}
 	selectedGroup := common.GetContextKeyString(param.Ctx, constant.ContextKeyAutoGroup)
@@ -311,7 +323,7 @@ func PrepareRetryAfterChannelFailure(param *RetryParam, channel *model.Channel) 
 		if group != selectedGroup {
 			continue
 		}
-		common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i+1)
+		setAutoGroupCursor(param.Ctx, i+1)
 		param.SetRetry(0)
 		param.ResetRetryNextTry()
 		return

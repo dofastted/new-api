@@ -300,7 +300,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if shouldContinueAfterUpstreamRateLimit(c, newAPIError) {
 			continue
 		}
-		remainingRetries := common.RetryTimes - retryParam.GetRetry()
+		remainingRetries := retryParam.RemainingRetries()
 		retryableErr := shouldRetry(c, newAPIError, remainingRetries)
 		if !retryableErr {
 			if remainingRetries <= 0 && isRetryableChannelFailure(newAPIError) {
@@ -937,7 +937,7 @@ func RelayTask(c *gin.Context) {
 		if len(retryParam.AllowedGroups) == 0 && len(relayInfo.SubscriptionProviderGroups) > 0 {
 			retryParam.AllowedGroups = append([]string(nil), relayInfo.SubscriptionProviderGroups...)
 		}
-		if !shouldRetryTaskRelay(c, channel.Id, taskErr, common.RetryTimes-retryParam.GetRetry()) {
+		if !shouldRetryTaskRelay(c, channel.Id, taskErr, retryParam.RemainingRetries()) {
 			break
 		}
 		service.PrepareRetryAfterChannelFailure(retryParam, channel)

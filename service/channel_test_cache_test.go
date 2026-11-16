@@ -44,6 +44,9 @@ func TestCacheGetRandomSatisfiedChannelSkipsCachedFailedAnthropic(t *testing.T) 
 	assert.Contains(t, param.ExcludedChannelIds, failed.Id)
 }
 
+// Auto tokens walk their ordered provider-group list without any per-token
+// option, so a failed channel in the first group hands the next attempt to the
+// next group in admin order.
 func TestPrepareRetryAfterChannelFailureSwitchesAutoProviderGroup(t *testing.T) {
 	db := setupChannelHealthRoutingTestDB(t)
 	primary := seedHealthRoutingChannelForGroup(t, db, 41009, constant.ChannelTypeAnthropic, "claude-sub", "claude-sonnet-4-6", 100)
@@ -59,7 +62,6 @@ func TestPrepareRetryAfterChannelFailureSwitchesAutoProviderGroup(t *testing.T) 
 	ctx := newHealthRoutingContext()
 	ctx.Request = httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}`))
 	ctx.Request.Header.Set("Content-Type", "application/json")
-	common.SetContextKey(ctx, constant.ContextKeyTokenCrossGroupRetry, true)
 	param := &RetryParam{
 		Ctx:         ctx,
 		TokenGroup:  "auto",
@@ -83,6 +85,105 @@ func TestPrepareRetryAfterChannelFailureSwitchesAutoProviderGroup(t *testing.T) 
 	assert.Equal(t, fallback.Id, next.Id)
 	assert.Equal(t, "claude-p-max", nextGroup)
 	assert.Contains(t, param.ExcludedChannelIds, primary.Id)
+}
+
+// An auto token walks one ordered candidate list: every channel of the first
+// provider group before the next group, and the next group once the first has
+// none left. RetryTimes bounds retries inside a group, never the walk across
+// the ordered groups.
+func TestCacheGetRandomSatisfiedChannelWalksGroupChannelsBeforeNextAutoGroup(t *testing.T) {
+	db := setupChannelHealthRoutingTestDB(t)
+	primary := seedHealthRoutingChannelForGroup(t, db, 41031, constant.ChannelTypeAnthropic, "claude-sub", "claude-sonnet-4-6", 100)
+	sibling := seedHealthRoutingChannelForGroup(t, db, 41032, constant.ChannelTypeAnthropic, "claude-sub", "claude-sonnet-4-6", 100)
+	fallback := seedHealthRoutingChannelForGroup(t, db, 41033, constant.ChannelTypeAnthropic, "claude-p-max", "claude-sonnet-4-6", 100)
+	model.InitChannelCache()
+
+	oldAutoGroups := setting.AutoGroups2JsonString()
+	oldRetryTimes := common.RetryTimes
+	t.Cleanup(func() {
+		require.NoError(t, setting.UpdateAutoGroupsByJsonString(oldAutoGroups))
+		common.RetryTimes = oldRetryTimes
+	})
+	require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["claude-sub","claude-p-max"]`))
+	common.RetryTimes = 2
+
+	ctx := newHealthRoutingContext()
+	ctx.Request = httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}`))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	param := &RetryParam{
+		Ctx:         ctx,
+		TokenGroup:  "auto",
+		ModelName:   "claude-sonnet-4-6",
+		RequestPath: "/v1/messages",
+		Retry:       common.GetPointer(0),
+	}
+
+	var walked []int
+	var groups []string
+	for range 3 {
+		channel, group, err := CacheGetRandomSatisfiedChannel(param)
+		require.NoError(t, err)
+		require.NotNil(t, channel)
+		assert.Positive(t, param.RemainingRetries())
+		walked = append(walked, channel.Id)
+		groups = append(groups, group)
+		PrepareRetryAfterChannelFailure(param, channel)
+		param.IncreaseRetry()
+	}
+
+	assert.ElementsMatch(t, []int{primary.Id, sibling.Id}, walked[:2])
+	assert.Equal(t, []string{"claude-sub", "claude-sub"}, groups[:2])
+	assert.Equal(t, fallback.Id, walked[2])
+	assert.Equal(t, "claude-p-max", groups[2])
+}
+
+// A subscription-scoped auto token whose allowed groups run out still hands the
+// request to the all-groups fallback, so the retry budget must count the groups
+// that fallback can reach. Counting only the allowed groups reported 0 retries
+// left at the last allowed group and ended the request before the fallback ran.
+func TestRemainingRetriesCountsSubscriptionFallbackAutoGroups(t *testing.T) {
+	db := setupChannelHealthRoutingTestDB(t)
+	allowed := seedHealthRoutingChannelForGroup(t, db, 41041, constant.ChannelTypeAnthropic, "claude-sub", "claude-sonnet-4-6", 100)
+	outside := seedHealthRoutingChannelForGroup(t, db, 41042, constant.ChannelTypeAnthropic, "claude-p-max", "claude-sonnet-4-6", 100)
+	model.InitChannelCache()
+
+	oldAutoGroups := setting.AutoGroups2JsonString()
+	oldRetryTimes := common.RetryTimes
+	t.Cleanup(func() {
+		require.NoError(t, setting.UpdateAutoGroupsByJsonString(oldAutoGroups))
+		common.RetryTimes = oldRetryTimes
+	})
+	require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["claude-sub","claude-p-max"]`))
+	common.RetryTimes = 0
+
+	ctx := newHealthRoutingContext()
+	ctx.Request = httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}`))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	param := &RetryParam{
+		Ctx:                 ctx,
+		TokenGroup:          "auto",
+		ModelName:           "claude-sonnet-4-6",
+		RequestPath:         "/v1/messages",
+		Retry:               common.GetPointer(0),
+		AllowedGroups:       []string{"claude-sub"},
+		FallbackToAllGroups: true,
+	}
+
+	first, firstGroup, err := CacheGetRandomSatisfiedChannel(param)
+	require.NoError(t, err)
+	require.NotNil(t, first)
+	assert.Equal(t, allowed.Id, first.Id)
+	assert.Equal(t, "claude-sub", firstGroup)
+	assert.Positive(t, param.RemainingRetries())
+
+	PrepareRetryAfterChannelFailure(param, first)
+	param.IncreaseRetry()
+
+	next, nextGroup, err := CacheGetRandomSatisfiedChannel(param)
+	require.NoError(t, err)
+	require.NotNil(t, next)
+	assert.Equal(t, outside.Id, next.Id)
+	assert.Equal(t, "claude-p-max", nextGroup)
 }
 
 func TestCacheGetRandomSatisfiedChannelPollsSamePrioritySiblingAfterFailure(t *testing.T) {
