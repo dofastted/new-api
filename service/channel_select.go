@@ -51,16 +51,16 @@ func (p *RetryParam) RemainingRetries() int {
 }
 
 // remainingAutoGroups is how many provider groups the auto walk can still
-// reach. A subscription-scoped walk has two phases, as
-// CacheGetRandomSatisfiedChannel runs them: the groups its subscription allows,
-// and then — when it may fall back — the full auto order, whose cursor restarts.
-// Counting only the first phase ended the request at the last allowed group
-// while the fallback still had providers to try.
+// reach, counted on the chain it is on. A subscription-scoped walk has two
+// phases, as CacheGetRandomSatisfiedChannel runs them: the groups its
+// subscription allows, and then — when it may fall back — the full auto order,
+// whose cursor restarts. Counting only the first phase ended the request at the
+// last allowed group while the fallback still had providers to try.
 func remainingAutoGroups(param *RetryParam) int {
 	cursor := autoGroupCursor(param.Ctx)
 	userGroup := common.GetContextKeyString(param.Ctx, constant.ContextKeyUserGroup)
 	autoGroups := GetRequestAutoGroup(param.Ctx, userGroup)
-	if len(param.AllowedGroups) == 0 {
+	if len(param.AllowedGroups) == 0 || autoFallbackActive(param.Ctx) {
 		return max(len(autoGroups)-cursor-1, 0)
 	}
 	allowedGroups := filterAllowedProviderGroups(autoGroups, param.AllowedGroups)
@@ -210,7 +210,10 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			return nil, selectGroup, errors.New("auto groups is not enabled")
 		}
 
-		if len(param.AllowedGroups) > 0 {
+		// The allowed phase runs only while the walk is still on it. Once it
+		// has run out the walk is on the full auto order, and re-entering the
+		// allowed phase would restart its cursor and lose the fallback's place.
+		if len(param.AllowedGroups) > 0 && !autoFallbackActive(param.Ctx) {
 			allowedGroups := filterAllowedProviderGroups(autoGroups, param.AllowedGroups)
 			if len(allowedGroups) == 0 && !param.FallbackToAllGroups {
 				return nil, selectGroup, model.ErrSubscriptionProviderGroupNotAllowed
@@ -220,6 +223,7 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 				if channel != nil || err != nil || !param.FallbackToAllGroups {
 					return channel, selectGroup, err
 				}
+				markAutoFallbackActive(param.Ctx)
 				resetAutoGroupRetryState(param)
 			}
 		}
@@ -306,6 +310,10 @@ func resetAutoGroupRetryState(param *RetryParam) {
 // token's ordered walk moving: while the current provider group has retries
 // left the next attempt takes its next channel, and once that budget is spent
 // the cursor moves past the group and the budget starts again on the next one.
+// The group is looked up in the chain the walk is actually on, so a group the
+// subscription fallback supplied is found too; looked up in the allowed chain
+// alone it was not, leaving the cursor and the retry counter untouched until
+// the relay loop's own guard ended the request mid-walk.
 func PrepareRetryAfterChannelFailure(param *RetryParam, channel *model.Channel) {
 	if param == nil || channel == nil {
 		return
@@ -330,10 +338,13 @@ func PrepareRetryAfterChannelFailure(param *RetryParam, channel *model.Channel) 
 	}
 }
 
+// retryAutoGroups is the ordered chain the walk is on now: the full auto order
+// once the subscription fallback has taken over, else the groups the
+// subscription allows.
 func retryAutoGroups(param *RetryParam) []string {
 	userGroup := common.GetContextKeyString(param.Ctx, constant.ContextKeyUserGroup)
 	autoGroups := GetRequestAutoGroup(param.Ctx, userGroup)
-	if len(param.AllowedGroups) == 0 {
+	if len(param.AllowedGroups) == 0 || autoFallbackActive(param.Ctx) {
 		return autoGroups
 	}
 	allowedGroups := filterAllowedProviderGroups(autoGroups, param.AllowedGroups)
@@ -341,6 +352,16 @@ func retryAutoGroups(param *RetryParam) []string {
 		return allowedGroups
 	}
 	return autoGroups
+}
+
+// autoFallbackActive says the subscription-scoped walk has exhausted its
+// allowed groups and handed over to the full auto order.
+func autoFallbackActive(ctx *gin.Context) bool {
+	return common.GetContextKeyBool(ctx, constant.ContextKeyAutoGroupFallback)
+}
+
+func markAutoFallbackActive(ctx *gin.Context) {
+	common.SetContextKey(ctx, constant.ContextKeyAutoGroupFallback, true)
 }
 
 func selectCachedHealthyChannel(param *RetryParam, group string, retry int) (*model.Channel, error) {

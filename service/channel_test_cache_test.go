@@ -186,6 +186,65 @@ func TestRemainingRetriesCountsSubscriptionFallbackAutoGroups(t *testing.T) {
 	assert.Equal(t, "claude-p-max", nextGroup)
 }
 
+// A subscription-scoped auto token keeps walking once the fallback has taken
+// over: a provider the fallback supplied must advance the cursor and reset the
+// per-group retry counter like any other. Looking the failed group up in the
+// allowed chain alone left both untouched, so relay.go's own guard
+// (retry > common.RetryTimes) ended the request at the second provider and the
+// third was never tried.
+func TestAutoWalkReachesThirdGroupAfterSubscriptionFallbackFailure(t *testing.T) {
+	db := setupChannelHealthRoutingTestDB(t)
+	allowed := seedHealthRoutingChannelForGroup(t, db, 41051, constant.ChannelTypeAnthropic, "claude-sub", "claude-sonnet-4-6", 100)
+	second := seedHealthRoutingChannelForGroup(t, db, 41052, constant.ChannelTypeAnthropic, "claude-p-max", "claude-sonnet-4-6", 100)
+	third := seedHealthRoutingChannelForGroup(t, db, 41053, constant.ChannelTypeAnthropic, "anthropic", "claude-sonnet-4-6", 100)
+	model.InitChannelCache()
+
+	oldAutoGroups := setting.AutoGroups2JsonString()
+	oldRetryTimes := common.RetryTimes
+	t.Cleanup(func() {
+		require.NoError(t, setting.UpdateAutoGroupsByJsonString(oldAutoGroups))
+		common.RetryTimes = oldRetryTimes
+	})
+	require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["claude-sub","claude-p-max","anthropic"]`))
+	common.RetryTimes = 0
+
+	ctx := newHealthRoutingContext()
+	ctx.Request = httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}`))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	param := &RetryParam{
+		Ctx:                 ctx,
+		TokenGroup:          "auto",
+		ModelName:           "claude-sonnet-4-6",
+		RequestPath:         "/v1/messages",
+		Retry:               common.GetPointer(0),
+		AllowedGroups:       []string{"claude-sub"},
+		FallbackToAllGroups: true,
+	}
+
+	var walkedIds []int
+	var walkedGroups []string
+	for attempt := range 3 {
+		// relay.go breaks out of its retry loop on this condition.
+		require.LessOrEqual(t, param.GetRetry(), common.RetryTimes,
+			"relay retry guard would have ended the walk before attempt %d", attempt+1)
+
+		channel, group, err := CacheGetRandomSatisfiedChannel(param)
+		require.NoError(t, err)
+		require.NotNil(t, channel, "no channel on attempt %d", attempt+1)
+		walkedIds = append(walkedIds, channel.Id)
+		walkedGroups = append(walkedGroups, group)
+
+		if attempt < 2 {
+			assert.Positive(t, param.RemainingRetries(), "budget exhausted on attempt %d", attempt+1)
+		}
+		PrepareRetryAfterChannelFailure(param, channel)
+		param.IncreaseRetry()
+	}
+
+	assert.Equal(t, []int{allowed.Id, second.Id, third.Id}, walkedIds)
+	assert.Equal(t, []string{"claude-sub", "claude-p-max", "anthropic"}, walkedGroups)
+}
+
 func TestCacheGetRandomSatisfiedChannelPollsSamePrioritySiblingAfterFailure(t *testing.T) {
 	db := setupChannelHealthRoutingTestDB(t)
 	primary := seedHealthRoutingChannelForGroup(t, db, 41021, constant.ChannelTypeOpenAI, "codex-test", "gpt-5.6-luna", 100)

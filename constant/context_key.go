@@ -42,9 +42,10 @@ const (
 	ContextKeyChannelEndpointUrl       ContextKey = "channel_endpoint_url"
 	ContextKeyChannelKey               ContextKey = "channel_key"
 
-	ContextKeyAutoGroup       ContextKey = "auto_group"
-	ContextKeyAutoGroupIndex  ContextKey = "auto_group_index"
-	ContextKeyRouteAutoGroups ContextKey = "route_auto_groups"
+	ContextKeyAutoGroup         ContextKey = "auto_group"
+	ContextKeyAutoGroupIndex    ContextKey = "auto_group_index"
+	ContextKeyAutoGroupFallback ContextKey = "auto_group_fallback"
+	ContextKeyRouteAutoGroups   ContextKey = "route_auto_groups"
 
 	/* user related keys */
 	ContextKeyUserId      ContextKey = "id"
