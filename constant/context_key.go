@@ -20,7 +20,6 @@ const (
 	ContextKeyTokenSpecificChannelId ContextKey = "specific_channel_id"
 	ContextKeyTokenModelLimitEnabled ContextKey = "token_model_limit_enabled"
 	ContextKeyTokenModelLimit        ContextKey = "token_model_limit"
-	ContextKeyTokenCrossGroupRetry   ContextKey = "token_cross_group_retry"
 
 	/* channel related keys */
 	ContextKeyChannelId                ContextKey = "channel_id"
@@ -43,10 +42,9 @@ const (
 	ContextKeyChannelEndpointUrl       ContextKey = "channel_endpoint_url"
 	ContextKeyChannelKey               ContextKey = "channel_key"
 
-	ContextKeyAutoGroup           ContextKey = "auto_group"
-	ContextKeyAutoGroupIndex      ContextKey = "auto_group_index"
-	ContextKeyAutoGroupRetryIndex ContextKey = "auto_group_retry_index"
-	ContextKeyRouteAutoGroups     ContextKey = "route_auto_groups"
+	ContextKeyAutoGroup       ContextKey = "auto_group"
+	ContextKeyAutoGroupIndex  ContextKey = "auto_group_index"
+	ContextKeyRouteAutoGroups ContextKey = "route_auto_groups"
 
 	/* user related keys */
 	ContextKeyUserId      ContextKey = "id"

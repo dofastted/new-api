@@ -80,7 +80,6 @@ const EditTokenModal = (props) => {
     model_limits: [],
     allow_ips: '',
     group: '',
-    cross_group_retry: false,
     tokenCount: 1,
   });
 
@@ -409,21 +408,6 @@ const EditTokenModal = (props) => {
                         style={{ width: '100%' }}
                       />
                     )}
-                  </Col>
-                  <Col
-                    span={24}
-                    style={{
-                      display: values.group === 'auto' ? 'block' : 'none',
-                    }}
-                  >
-                    <Form.Switch
-                      field='cross_group_retry'
-                      label={t('跨分组重试')}
-                      size='default'
-                      extraText={t(
-                        '开启后，当前分组渠道失败时会按顺序尝试下一个分组的渠道',
-                      )}
-                    />
                   </Col>
                   <Col xs={24} sm={24} md={24} lg={10} xl={10}>
                     <Form.DatePicker

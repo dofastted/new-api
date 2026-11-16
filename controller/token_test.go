@@ -62,11 +62,10 @@ type legacyToken struct {
 	RemainQuota        int    `gorm:"default:0"`
 	UnlimitedQuota     bool
 	ModelLimitsEnabled bool
-	ModelLimits        string  `gorm:"type:text"`
-	AllowIps           *string `gorm:"default:''"`
-	UsedQuota          int     `gorm:"default:0"`
-	Group              string  `gorm:"column:group;default:''"`
-	CrossGroupRetry    bool
+	ModelLimits        string         `gorm:"type:text"`
+	AllowIps           *string        `gorm:"default:''"`
+	UsedQuota          int            `gorm:"default:0"`
+	Group              string         `gorm:"column:group;default:''"`
 	DeletedAt          gorm.DeletedAt `gorm:"index"`
 }
 
@@ -303,7 +302,6 @@ func runTokenMigrationCompatibilityTest(t *testing.T, db *gorm.DB, dialect strin
 		AllowIps:           common.GetPointer(""),
 		UsedQuota:          0,
 		Group:              "default",
-		CrossGroupRetry:    false,
 	}).Error; err != nil {
 		t.Fatalf("failed to seed legacy token row: %v", err)
 	}
@@ -344,7 +342,6 @@ func runTokenMigrationCompatibilityTest(t *testing.T, db *gorm.DB, dialect strin
 		AllowIps:           common.GetPointer(""),
 		UsedQuota:          0,
 		Group:              "default",
-		CrossGroupRetry:    false,
 	}
 	if err := db.Create(&inserted).Error; err != nil {
 		t.Fatalf("failed to insert long token after migration: %v", err)
@@ -485,7 +482,6 @@ func TestUpdateTokenMasksKeyInResponse(t *testing.T) {
 		"model_limits_enabled": false,
 		"model_limits":         "",
 		"group":                "default",
-		"cross_group_retry":    false,
 	}
 
 	ctx, recorder := newAuthenticatedContext(t, http.MethodPut, "/api/token/", body, 1)
