@@ -11,6 +11,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -42,10 +43,14 @@ type Adaptor struct {
 }
 
 func (a *Adaptor) ConvertGeminiRequest(c *gin.Context, info *relaycommon.RelayInfo, request *dto.GeminiChatRequest) (any, error) {
-	// 使用 service.GeminiToOpenAIRequest 转换请求格式
 	openaiRequest, err := service.GeminiToOpenAIRequest(request, info)
 	if err != nil {
 		return nil, err
+	}
+	if info != nil && info.SupportStreamOptions && info.IsStream && openaiRequest != nil {
+		openaiRequest.StreamOptions = &dto.StreamOptions{
+			IncludeUsage: true,
+		}
 	}
 	return a.ConvertOpenAIRequest(c, info, openaiRequest)
 }
@@ -231,6 +236,7 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	if request == nil {
 		return nil, errors.New("request is nil")
 	}
+	applyExplicitModelModifiers(info, request)
 	if isGrokSchemaCompatModel(info, request.Model) {
 		SanitizeGrokOpenAIRequestSchema(request)
 	}
@@ -353,6 +359,41 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	}
 
 	return request, nil
+}
+
+func applyExplicitModelModifiers(info *relaycommon.RelayInfo, request *dto.GeneralOpenAIRequest) {
+	if info == nil || request == nil {
+		return
+	}
+	if model_setting.ShouldPreserveThinkingSuffix(info.OriginModelName) {
+		return
+	}
+	spec := reasoning.ParseModelModifiers(info.UpstreamModelName)
+	if !spec.HasModifiers() {
+		spec = reasoning.ParseModelModifiers(request.Model)
+	}
+	if !spec.HasModifiers() {
+		return
+	}
+	info.UpstreamModelName = spec.Base
+	request.Model = spec.Base
+	last := make(map[string]string, len(spec.Modifiers))
+	for _, modifier := range spec.Modifiers {
+		last[modifier.Key] = modifier.Value
+	}
+	if effort, ok := last["effort"]; ok {
+		request.ReasoningEffort = effort
+	}
+	if raw, ok := last["temperature"]; ok {
+		if value, err := strconv.ParseFloat(raw, 64); err == nil {
+			request.Temperature = &value
+		}
+	}
+	if raw, ok := last["topp"]; ok {
+		if value, err := strconv.ParseFloat(raw, 64); err == nil {
+			request.TopP = &value
+		}
+	}
 }
 
 func (a *Adaptor) ConvertRerankRequest(c *gin.Context, relayMode int, request dto.RerankRequest) (any, error) {

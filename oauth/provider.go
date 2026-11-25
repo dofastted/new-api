@@ -34,3 +34,9 @@ type Provider interface {
 	// GetProviderPrefix returns the prefix for auto-generated usernames (e.g., "github_")
 	GetProviderPrefix() string
 }
+
+// VerifiedEmailProvider lists addresses the provider has confirmed for the
+// signed-in account. Login uses it to match a legacy binding to an account email.
+type VerifiedEmailProvider interface {
+	GetVerifiedEmails(ctx context.Context, token *OAuthToken) ([]string, error)
+}

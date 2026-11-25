@@ -51,6 +51,46 @@ func setOfficialPricingValues(model string, values OfficialPricingValues) {
 }
 
 func PricingAliases(model string) []string {
+	switch strings.ToLower(strings.TrimSpace(model)) {
+	case "gemini-4-neon":
+		return []string{
+			"gemini-4-neon-low",
+			"gemini-4-neon-medium",
+			"gemini-4-neon-high",
+			"gemini-4-neon-xhigh",
+			"gemini-pro-orchestrator-neon",
+			"gemini-pro-orchestrator",
+		}
+	case "gemini-4-carbon":
+		return []string{
+			"gemini-4-carbon-low",
+			"gemini-4-carbon-medium",
+			"gemini-4-carbon-high",
+			"gemini-4-carbon-xhigh",
+		}
+	case "gemini-4-argon":
+		return []string{
+			"gemini-4-argon-low",
+			"gemini-4-argon-medium",
+			"gemini-4-argon-high",
+			"gemini-4-argon-xhigh",
+			"gemini-pro-orchestrator-argon",
+		}
+	case "gemini-4-hydrogen":
+		return []string{
+			"gemini-4-hydrogen-low",
+			"gemini-4-hydrogen-medium",
+			"gemini-4-hydrogen-high",
+			"gemini-4-hydrogen-xhigh",
+		}
+	case "gemini-3.8-flash":
+		return []string{
+			"gemini-3.8-flash-low",
+			"gemini-3.8-flash-medium",
+			"gemini-3.8-flash-high",
+			"gemini-3.8-flash-xhigh",
+		}
+	}
 	switch {
 	case strings.HasPrefix(model, "gemini-2.5-flash-lite"):
 		return []string{"gemini-2.5-flash-lite-thinking-*"}

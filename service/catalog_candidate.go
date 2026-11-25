@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/pricingruntime"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 )
 
 // Provider candidate statuses for Catalog Sync validation.
@@ -818,21 +819,27 @@ func generateOfficialAliases(snapshotID string, row model.OfficialModelPrice) []
 		Precedence:           100,
 		CreatedAt:            now,
 	}}
-	// Expand known compatibility aliases for Claude/DeepSeek families.
+	// Expand known compatibility aliases from the single pricing-alias SSOT.
 	for _, alias := range officialCompatAliases(name) {
 		if strings.EqualFold(alias, name) {
 			continue
 		}
+		matchKind := model.CatalogAliasMatchExact
+		precedence := 90
+		if strings.Contains(alias, "*") {
+			matchKind = model.CatalogAliasMatchPattern
+			precedence = 50
+		}
 		out = append(out, model.CatalogModelAlias{
 			SnapshotID:           snapshotID,
-			NormalizedExpression: strings.ToLower(alias),
-			MatchKind:            model.CatalogAliasMatchExact,
+			NormalizedExpression: strings.ToLower(strings.TrimSpace(alias)),
+			MatchKind:            matchKind,
 			CanonicalModelID:     name,
 			Provider:             row.Provider,
 			Source:               model.CatalogAliasSourceOfficial,
 			Evidence:             row.SourceURL,
 			Lifecycle:            lifecycle,
-			Precedence:           90,
+			Precedence:           precedence,
 			CreatedAt:            now,
 		})
 	}
@@ -840,10 +847,7 @@ func generateOfficialAliases(snapshotID string, row model.OfficialModelPrice) []
 }
 
 func officialCompatAliases(canonical string) []string {
-	// Keep generation-bound expansions minimal and deterministic. Full migration
-	// of hard-coded lists continues in later phases; here we only bind the
-	// exact self ID plus any already-known dated variants present as rows.
-	return nil
+	return ratio_setting.PricingAliases(canonical)
 }
 
 func dedupeAliases(aliases []model.CatalogModelAlias) []model.CatalogModelAlias {

@@ -20,16 +20,16 @@ type AnthropicModel struct {
 
 type GeminiModel struct {
 	Name                       interface{}   `json:"name"`
-	BaseModelId                interface{}   `json:"baseModelId"`
-	Version                    interface{}   `json:"version"`
-	DisplayName                interface{}   `json:"displayName"`
-	Description                interface{}   `json:"description"`
-	InputTokenLimit            interface{}   `json:"inputTokenLimit"`
-	OutputTokenLimit           interface{}   `json:"outputTokenLimit"`
-	SupportedGenerationMethods []interface{} `json:"supportedGenerationMethods"`
-	Thinking                   interface{}   `json:"thinking"`
-	Temperature                interface{}   `json:"temperature"`
-	MaxTemperature             interface{}   `json:"maxTemperature"`
-	TopP                       interface{}   `json:"topP"`
-	TopK                       interface{}   `json:"topK"`
+	BaseModelId                interface{}   `json:"baseModelId,omitempty"`
+	Version                    interface{}   `json:"version,omitempty"`
+	DisplayName                interface{}   `json:"displayName,omitempty"`
+	Description                interface{}   `json:"description,omitempty"`
+	InputTokenLimit            interface{}   `json:"inputTokenLimit,omitempty"`
+	OutputTokenLimit           interface{}   `json:"outputTokenLimit,omitempty"`
+	SupportedGenerationMethods []interface{} `json:"supportedGenerationMethods,omitempty"`
+	Thinking                   interface{}   `json:"thinking,omitempty"`
+	Temperature                interface{}   `json:"temperature,omitempty"`
+	MaxTemperature             interface{}   `json:"maxTemperature,omitempty"`
+	TopP                       interface{}   `json:"topP,omitempty"`
+	TopK                       interface{}   `json:"topK,omitempty"`
 }

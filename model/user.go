@@ -650,12 +650,32 @@ func (user *User) FillUserByGitHubId() error {
 	return nil
 }
 
-// UpdateGitHubId updates the user's GitHub ID (used for migration from login to numeric ID)
 func (user *User) UpdateGitHubId(newGitHubId string) error {
 	if user.Id == 0 {
 		return errors.New("user id is empty")
 	}
 	return DB.Model(user).Update("github_id", newGitHubId).Error
+}
+
+// MigrateLegacyGitHubBinding rewrites a login-name GitHub binding to the
+// numeric account ID. A row whose binding changed since it was read is left
+// untouched.
+func MigrateLegacyGitHubBinding(userID int, legacyID, gitHubID string) (bool, error) {
+	if userID <= 0 || legacyID == "" || gitHubID == "" {
+		return false, errors.New("invalid github binding migration")
+	}
+	var count int64
+	if err := DB.Model(&User{}).Where("github_id = ? AND id <> ?", gitHubID, userID).Count(&count).Error; err != nil {
+		return false, err
+	}
+	if count != 0 {
+		return false, errors.New("github id already taken")
+	}
+	result := DB.Model(&User{}).Where("id = ? AND github_id = ?", userID, legacyID).Update("github_id", gitHubID)
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected > 0, nil
 }
 
 func (user *User) FillUserByDiscordId() error {

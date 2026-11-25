@@ -517,6 +517,42 @@ func TestCollapseEqualCanonical_AliasSameGeneration(t *testing.T) {
 	assert.Equal(t, 1, selfCount)
 }
 
+func TestGenerateOfficialAliases_Gemini4And38EffortVariants(t *testing.T) {
+	rows := []model.OfficialModelPrice{
+		{Provider: OfficialPricingProviderGemini, ModelName: "gemini-4-neon", Lifecycle: model.OfficialPriceLifecycleFresh, SourceURL: OfficialPricingGeminiURL},
+		{Provider: OfficialPricingProviderGemini, ModelName: "gemini-4-carbon", Lifecycle: model.OfficialPriceLifecycleFresh, SourceURL: OfficialPricingGeminiURL},
+		{Provider: OfficialPricingProviderGemini, ModelName: "gemini-4-argon", Lifecycle: model.OfficialPriceLifecycleFresh, SourceURL: OfficialPricingGeminiURL},
+		{Provider: OfficialPricingProviderGemini, ModelName: "gemini-4-hydrogen", Lifecycle: model.OfficialPriceLifecycleFresh, SourceURL: OfficialPricingGeminiURL},
+		{Provider: OfficialPricingProviderGemini, ModelName: "gemini-3.8-flash", Lifecycle: model.OfficialPriceLifecycleFresh, SourceURL: OfficialPricingGeminiURL},
+	}
+
+	var allAliases []model.CatalogModelAlias
+	for _, row := range rows {
+		allAliases = append(allAliases, generateOfficialAliases("op_gemini4", row)...)
+	}
+	allAliases = dedupeAliases(allAliases)
+	require.NoError(t, validateAliasConflicts(allAliases))
+
+	exact := map[string]string{}
+	for _, a := range allAliases {
+		if a.MatchKind == model.CatalogAliasMatchExact {
+			exact[a.NormalizedExpression] = a.CanonicalModelID
+		}
+	}
+
+	assert.Equal(t, "gemini-4-neon", exact["gemini-4-neon-low"])
+	assert.Equal(t, "gemini-4-neon", exact["gemini-4-neon-medium"])
+	assert.Equal(t, "gemini-4-neon", exact["gemini-4-neon-high"])
+	assert.Equal(t, "gemini-4-neon", exact["gemini-4-neon-xhigh"])
+	assert.Equal(t, "gemini-4-neon", exact["gemini-pro-orchestrator-neon"])
+	assert.Equal(t, "gemini-4-neon", exact["gemini-pro-orchestrator"])
+	assert.Equal(t, "gemini-4-carbon", exact["gemini-4-carbon-high"])
+	assert.Equal(t, "gemini-4-argon", exact["gemini-4-argon-high"])
+	assert.Equal(t, "gemini-4-argon", exact["gemini-pro-orchestrator-argon"])
+	assert.Equal(t, "gemini-4-hydrogen", exact["gemini-4-hydrogen-xhigh"])
+	assert.Equal(t, "gemini-3.8-flash", exact["gemini-3.8-flash-high"])
+}
+
 func TestValidateAliasConflicts_PatternOverlapFailClosed(t *testing.T) {
 	alias := func(expression, canonical string, precedence int) model.CatalogModelAlias {
 		return model.CatalogModelAlias{

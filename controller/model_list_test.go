@@ -381,3 +381,54 @@ func TestListModelsAutoMergesDuplicateModelIDs(t *testing.T) {
 	}
 	require.Equal(t, 1, count)
 }
+
+func TestListModelsGeminiFormatMatchesGoogleSpec(t *testing.T) {
+	withSelfUseModeDisabled(t)
+	db := setupModelListControllerTestDB(t)
+	publishModelListPricingGeneration(t, map[string]string{
+		"gemini-4-neon-low":    modelListTestPerRequestConfig,
+		"gemini-embedding-001": modelListTestPerRequestConfig,
+	})
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "gemini", Model: "gemini-4-neon-low", ChannelId: 57, Enabled: true},
+		{Group: "gemini", Model: "gemini-embedding-001", ChannelId: 57, Enabled: true},
+	}).Error)
+
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/v1beta/models", nil)
+	common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
+	common.SetContextKey(ctx, constant.ContextKeyTokenGroup, "gemini")
+
+	ListModels(ctx, constant.ChannelTypeGemini)
+
+	require.Equal(t, http.StatusOK, recorder.Code)
+	var raw map[string]any
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &raw))
+	_, hasNextPageToken := raw["nextPageToken"]
+	require.False(t, hasNextPageToken, "nextPageToken must be omitted when empty so strict SDK schemas do not reject null")
+
+	modelsRaw, ok := raw["models"].([]any)
+	require.True(t, ok)
+	require.Len(t, modelsRaw, 2)
+
+	byName := map[string]map[string]any{}
+	for _, entry := range modelsRaw {
+		item, ok := entry.(map[string]any)
+		require.True(t, ok)
+		name, _ := item["name"].(string)
+		byName[name] = item
+	}
+
+	neon, ok := byName["models/gemini-4-neon-low"]
+	require.True(t, ok)
+	require.Equal(t, "gemini-4-neon-low", neon["baseModelId"])
+	require.Equal(t, "gemini-4-neon-low", neon["displayName"])
+	require.Equal(t, []any{"generateContent", "streamGenerateContent"}, neon["supportedGenerationMethods"])
+	_, hasNullDesc := neon["description"]
+	require.False(t, hasNullDesc, "unset optional fields must be omitted instead of serialized as null")
+
+	embed, ok := byName["models/gemini-embedding-001"]
+	require.True(t, ok)
+	require.Equal(t, []any{"embedContent", "batchEmbedContents"}, embed["supportedGenerationMethods"])
+}

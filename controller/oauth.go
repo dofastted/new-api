@@ -3,7 +3,10 @@ package controller
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
+	"unicode"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
@@ -103,14 +106,15 @@ func HandleOAuth(c *gin.Context) {
 		return
 	}
 
-	// 7. Find or create user
-	user, err := findOrCreateOAuthUser(c, provider, oauthUser, session)
+	user, err := findOrCreateOAuthUser(c, provider, oauthUser, token, session)
 	if err != nil {
 		switch err.(type) {
 		case *OAuthUserDeletedError:
 			common.ApiErrorI18n(c, i18n.MsgOAuthUserDeleted)
 		case *OAuthRegistrationDisabledError:
 			common.ApiErrorI18n(c, i18n.MsgUserRegisterDisabled)
+		case *OAuthLegacyBindingNotConfirmedError:
+			common.ApiErrorI18n(c, i18n.MsgOAuthNotAutoLinked, providerParams(provider.GetName()))
 		default:
 			common.ApiError(c, err)
 		}
@@ -195,40 +199,46 @@ func handleOAuthBind(c *gin.Context, provider oauth.Provider) {
 	})
 }
 
-// findOrCreateOAuthUser finds existing user or creates new user
-func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *oauth.OAuthUser, session sessions.Session) (*model.User, error) {
+func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *oauth.OAuthUser, token *oauth.OAuthToken, session sessions.Session) (*model.User, error) {
 	user := &model.User{}
 
-	// Check if user already exists with new ID
 	if provider.IsUserIDTaken(oauthUser.ProviderUserID) {
 		err := provider.FillUserByProviderID(user, oauthUser.ProviderUserID)
 		if err != nil {
 			return nil, err
 		}
-		// Check if user has been deleted
 		if user.Id == 0 {
 			return nil, &OAuthUserDeletedError{}
 		}
 		return user, nil
 	}
 
-	// Try to find user with legacy ID (for GitHub migration from login to numeric ID)
-	if legacyID, ok := oauthUser.Extra["legacy_id"].(string); ok && legacyID != "" {
-		if provider.IsUserIDTaken(legacyID) {
-			err := provider.FillUserByProviderID(user, legacyID)
+	legacyID, _ := oauthUser.Extra["legacy_id"].(string)
+	if shouldCompareLegacyGitHubID(legacyID) && provider.IsUserIDTaken(legacyID) {
+		if err := provider.FillUserByProviderID(user, legacyID); err != nil {
+			return nil, err
+		}
+		if user.Id != 0 {
+			matched := false
+			if emailProvider, ok := provider.(oauth.VerifiedEmailProvider); ok && strings.TrimSpace(user.Email) != "" {
+				emails, err := emailProvider.GetVerifiedEmails(c.Request.Context(), token)
+				if err != nil {
+					common.SysError(fmt.Sprintf("[OAuth] Failed to load verified emails for user %d: %s", user.Id, err.Error()))
+				} else {
+					matched = emailsMatchAccount(user.Email, emails)
+				}
+			}
+			if !matched {
+				return nil, &OAuthLegacyBindingNotConfirmedError{}
+			}
+			written, err := model.MigrateLegacyGitHubBinding(user.Id, legacyID, oauthUser.ProviderUserID)
 			if err != nil {
 				return nil, err
 			}
-			if user.Id != 0 {
-				// Found user with legacy ID, migrate to new ID
-				common.SysLog(fmt.Sprintf("[OAuth] Migrating user %d from legacy_id=%s to new_id=%s",
-					user.Id, legacyID, oauthUser.ProviderUserID))
-				if err := user.UpdateGitHubId(oauthUser.ProviderUserID); err != nil {
-					common.SysError(fmt.Sprintf("[OAuth] Failed to migrate user %d: %s", user.Id, err.Error()))
-					// Continue with login even if migration fails
-				}
-				return user, nil
+			if written {
+				user.GitHubId = oauthUser.ProviderUserID
 			}
+			return user, nil
 		}
 	}
 
@@ -341,6 +351,31 @@ type OAuthRegistrationDisabledError struct{}
 
 func (e *OAuthRegistrationDisabledError) Error() string {
 	return "registration is disabled"
+}
+
+type OAuthLegacyBindingNotConfirmedError struct{}
+
+func (e *OAuthLegacyBindingNotConfirmedError) Error() string {
+	return "legacy binding was not confirmed"
+}
+
+func shouldCompareLegacyGitHubID(legacyID string) bool {
+	if strings.TrimSpace(legacyID) == "" {
+		return false
+	}
+	return strings.ContainsFunc(legacyID, func(r rune) bool {
+		return !unicode.IsDigit(r)
+	})
+}
+
+func emailsMatchAccount(accountEmail string, emails []string) bool {
+	want := strings.ToLower(strings.TrimSpace(accountEmail))
+	if want == "" {
+		return false
+	}
+	return slices.ContainsFunc(emails, func(email string) bool {
+		return strings.ToLower(strings.TrimSpace(email)) == want
+	})
 }
 
 // handleOAuthError handles OAuth errors and returns translated message

@@ -1,6 +1,7 @@
 package helper
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -12,6 +13,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/reasoning"
 	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
@@ -27,7 +29,23 @@ func captureOrReuseBillingDecision(info *relaycommon.RelayInfo) (pricingruntime.
 	if strings.TrimSpace(info.PriceData.BillingDecision.ConfigJSON) != "" {
 		return info.PriceData.BillingDecision, nil
 	}
-	return pricingruntime.CaptureBilling(info.OriginModelName, model.BillingModifierPolicyKeyDefault)
+	var lastErr error
+	for _, name := range reasoning.BillingNameCandidates(info.OriginModelName) {
+		decision, err := pricingruntime.CaptureBilling(name, model.BillingModifierPolicyKeyDefault)
+		if err == nil {
+			decision.RequestedModelID = info.OriginModelName
+			return decision, nil
+		}
+		lastErr = err
+		var unpriced *pricingruntime.ModelUnpricedError
+		if !errors.As(err, &unpriced) {
+			return pricingruntime.BillingDecision{}, err
+		}
+	}
+	if lastErr == nil {
+		return pricingruntime.BillingDecision{}, pricingruntime.ErrRequestedModelIDRequired
+	}
+	return pricingruntime.BillingDecision{}, lastErr
 }
 
 func priceDataFromBillingDecision(decision pricingruntime.BillingDecision) types.PriceData {

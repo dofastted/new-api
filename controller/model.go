@@ -302,15 +302,25 @@ func ListModels(c *gin.Context, modelType int) {
 		c.JSON(http.StatusOK, response)
 	case constant.ChannelTypeGemini:
 		userGeminiModels := make([]dto.GeminiModel, len(userOpenAiModels))
-		for i, model := range userOpenAiModels {
+		for i, item := range userOpenAiModels {
+			modelID := strings.TrimPrefix(item.Id, "models/")
+			lowerID := strings.ToLower(modelID)
+			methods := []interface{}{"generateContent", "streamGenerateContent"}
+			switch {
+			case strings.Contains(lowerID, "embedding"):
+				methods = []interface{}{"embedContent", "batchEmbedContents"}
+			case strings.HasPrefix(lowerID, "imagen"):
+				methods = []interface{}{"predict"}
+			}
 			userGeminiModels[i] = dto.GeminiModel{
-				Name:        model.Id,
-				DisplayName: model.Id,
+				Name:                       "models/" + modelID,
+				BaseModelId:                modelID,
+				DisplayName:                modelID,
+				SupportedGenerationMethods: methods,
 			}
 		}
 		c.JSON(200, gin.H{
-			"models":        userGeminiModels,
-			"nextPageToken": nil,
+			"models": userGeminiModels,
 		})
 	default:
 		c.JSON(200, gin.H{

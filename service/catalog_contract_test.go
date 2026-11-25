@@ -35,8 +35,11 @@ func TestCatalogFixtures_ParseSuccessOffline(t *testing.T) {
 		require.Contains(t, byModel, "claude-opus-5")
 		require.Contains(t, byModel, "claude-opus-5-xhigh")
 		require.Contains(t, byModel, "claude-sonnet-5")
+		require.Contains(t, byModel, "claude-haiku-5-5")
 		assert.Equal(t, 5.0, byModel["claude-opus-5"].InputUSDPerMTok)
 		assert.Equal(t, 25.0, byModel["claude-opus-5"].OutputUSDPerMTok)
+		assert.Equal(t, 0.10, byModel["claude-haiku-5-5"].InputUSDPerMTok)
+		assert.Equal(t, 0.50, byModel["claude-haiku-5-5"].OutputUSDPerMTok)
 	})
 
 	t.Run("openai", func(t *testing.T) {

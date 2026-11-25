@@ -1259,6 +1259,20 @@ func TestApplyParamOverrideConditionFromRetryAndLastErrorContext(t *testing.T) {
 	assertJSONEqual(t, `{"temperature":0.1}`, string(out))
 }
 
+func TestBuildParamOverrideContextIncludesUserAndGroup(t *testing.T) {
+	info := &RelayInfo{
+		UserId:     42,
+		UserGroup:  "vip",
+		TokenGroup: "codex-pro",
+		UsingGroup: "auto",
+	}
+	ctx := BuildParamOverrideContext(info)
+	require.Equal(t, 42, ctx["user_id"])
+	require.Equal(t, "vip", ctx["user_group"])
+	require.Equal(t, "codex-pro", ctx["token_group"])
+	require.Equal(t, "auto", ctx["using_group"])
+}
+
 func TestApplyParamOverrideConditionFromRequestHeaders(t *testing.T) {
 	input := []byte(`{"temperature":0.7}`)
 	override := map[string]interface{}{

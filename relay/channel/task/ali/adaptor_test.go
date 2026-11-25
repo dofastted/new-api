@@ -170,3 +170,46 @@ func TestConvertToAliRequestWan25I2VKeepsLegacyImgURL(t *testing.T) {
 	require.Contains(t, string(body), `"img_url"`)
 	require.NotContains(t, string(body), `"media"`)
 }
+
+func TestConvertToAliRequestWan30T2VAllowsPromptOnly(t *testing.T) {
+	adaptor := &TaskAdaptor{}
+	req := relaycommon.TaskSubmitReq{
+		Model:  "wan3.0-video",
+		Prompt: "a cat walking",
+	}
+
+	aliReq, err := adaptor.convertToAliRequest(testRelayInfo(), req, 5)
+
+	require.NoError(t, err)
+	require.Equal(t, "wan3.0-video", aliReq.Model)
+	require.Equal(t, "1080P", aliReq.Parameters.Resolution)
+	require.Equal(t, "adaptive", aliReq.Parameters.Ratio)
+	require.Equal(t, "a cat walking", aliReq.Input.Prompt)
+	require.Empty(t, aliReq.Input.Media)
+}
+
+func TestConvertToAliRequestWan30BuildsMediaFromImage(t *testing.T) {
+	adaptor := &TaskAdaptor{}
+	req := relaycommon.TaskSubmitReq{
+		Model:  "wan3.0-video-prime",
+		Prompt: "animate",
+		Image:  "https://example.com/first.png",
+	}
+
+	aliReq, err := adaptor.convertToAliRequest(testRelayInfo(), req, 5)
+
+	require.NoError(t, err)
+	require.Equal(t, []AliVideoMedia{
+		{Type: "first_frame", URL: "https://example.com/first.png"},
+	}, aliReq.Input.Media)
+	require.Empty(t, aliReq.Input.ImgURL)
+}
+
+func TestConvertToAliRequestWan30RequiresPromptOrMedia(t *testing.T) {
+	adaptor := &TaskAdaptor{}
+	req := relaycommon.TaskSubmitReq{Model: "wan3.0-video"}
+
+	_, err := adaptor.convertToAliRequest(testRelayInfo(), req, 5)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "wan3.0-video requires prompt or input.media")
+}

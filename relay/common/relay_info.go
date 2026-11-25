@@ -238,6 +238,16 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 		channelMeta.ChannelOtherSettings = channelOtherSettings
 	}
 
+	if constant.IsAdvancedCustomChannel(channelType) &&
+		!channelMeta.ChannelSetting.PassThroughBodyEnabled &&
+		c.Request != nil && c.Request.URL != nil &&
+		channelMeta.ChannelOtherSettings.AdvancedCustom != nil {
+		route, matched := channelMeta.ChannelOtherSettings.AdvancedCustom.MatchPath(c.Request.URL.Path)
+		if matched && route.PassThroughBodyEnabled {
+			channelMeta.ChannelSetting.PassThroughBodyEnabled = true
+		}
+	}
+
 	if streamSupportedChannels[channelMeta.ChannelType] {
 		channelMeta.SupportStreamOptions = true
 	}

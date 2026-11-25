@@ -41,6 +41,36 @@ func TestClaude_LongContextTier(t *testing.T) {
 	}
 }
 
+const haiku55Expr = `len <= 100000 ? tier("standard", p * 0.1 + c * 0.5 + cr * 0.01 + cc * 0.125 + cc1h * 0.2) : tier("long_context", p * 0.5 + c * 2.5 + cr * 0.05 + cc * 0.625 + cc1h * 1)`
+
+func TestHaiku55_StandardTierAt100kBoundary(t *testing.T) {
+	cost, trace, err := billingexpr.RunExpr(haiku55Expr, billingexpr.TokenParams{P: 80000, C: 1000, CR: 10000, CC: 5000, CC1h: 2000, Len: 100000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := 80000*0.1 + 1000*0.5 + 10000*0.01 + 5000*0.125 + 2000*0.2
+	if math.Abs(cost-want) > 1e-6 {
+		t.Errorf("cost = %f, want %f", cost, want)
+	}
+	if trace.MatchedTier != "standard" {
+		t.Errorf("tier = %q, want %q", trace.MatchedTier, "standard")
+	}
+}
+
+func TestHaiku55_LongContextOver100k(t *testing.T) {
+	cost, trace, err := billingexpr.RunExpr(haiku55Expr, billingexpr.TokenParams{P: 80000, C: 1000, CR: 20000, CC: 5000, CC1h: 2000, Len: 100001})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := 80000*0.5 + 1000*2.5 + 20000*0.05 + 5000*0.625 + 2000*1
+	if math.Abs(cost-want) > 1e-6 {
+		t.Errorf("cost = %f, want %f", cost, want)
+	}
+	if trace.MatchedTier != "long_context" {
+		t.Errorf("tier = %q, want %q", trace.MatchedTier, "long_context")
+	}
+}
+
 func TestClaude_BoundaryExact(t *testing.T) {
 	cost, trace, err := billingexpr.RunExpr(claudeExpr, billingexpr.TokenParams{P: 200000, C: 1000})
 	if err != nil {

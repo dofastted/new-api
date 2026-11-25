@@ -35,6 +35,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Separator } from '@/components/ui/separator'
+import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 
 import {
@@ -447,6 +448,9 @@ function RouteEditor({
     if (!isAdvancedCustomIncomingPathAllowed(incomingPath, nextConverter)) {
       patch.incoming_path = getDefaultAdvancedCustomIncomingPath(nextConverter)
     }
+    if (nextConverter !== 'none') {
+      patch.pass_through_body_enabled = false
+    }
     onChange(patch)
   }
 
@@ -579,6 +583,25 @@ function RouteEditor({
           </Select>
         </FieldBlock>
 
+        <FieldBlock label={t('Pass-through body')}>
+          <div className='flex items-center justify-between gap-3 rounded-md border px-3 py-2'>
+            <p className='text-muted-foreground text-xs leading-relaxed'>
+              {t(
+                'Forward the original request body for native routes. Requires converter none.'
+              )}
+            </p>
+            <Switch
+              checked={Boolean(route.pass_through_body_enabled)}
+              disabled={converter !== 'none'}
+              onCheckedChange={(checked) =>
+                onChange({ pass_through_body_enabled: checked })
+              }
+            />
+          </div>
+        </FieldBlock>
+      </div>
+
+      <div className='grid gap-4 md:grid-cols-2'>
         <FieldBlock label={t('Auth')}>
           <Select
             value={authMode}

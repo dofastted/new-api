@@ -381,6 +381,211 @@ func TestParseGeminiOfficialTokenPricingCollapsedOfficialTextUsesStandardPrices(
 	assert.Equal(t, 0.1, *entry.CacheReadRatio)
 }
 
+func TestParseGeminiOfficialTokenPricingMarkdocGemini4(t *testing.T) {
+	body := `
+## Gemini 4 Carbon {% id="gemini-4-carbon" %}
+{% two-column-layout %}
+  {% left-column class="center-vertically" %}
+  *[` + "`gemini-4-carbon`" + `](/docs/models/gemini-4-carbon)*
+  {% /left-column %}
+{% /two-column-layout %}
+{% tabs %}
+  {% tab title="Standard" %}
+  {% table %}
+  * Feature
+  * Free Tier
+  * Paid Tier, per 1M tokens in USD
+  ---
+  * Input price
+  * Not available
+  * $2.00 through November 30, 2026.
+  $4.00 starting December 1, 2026.
+  ---
+  * Output price (including thinking tokens)
+  * Not available
+  * $10.00 through November 30, 2026.
+  $20.00 starting December 1, 2026.
+  ---
+  * Context caching price
+  * Not available
+  * $0.10 through November 30, 2026.
+  $0.20 starting December 1, 2026.
+  {% /table %}
+  {% /tab %}
+{% /tabs %}
+
+## Gemini 4 Neon {% id="gemini-4-neon" %}
+{% two-column-layout %}
+  {% left-column class="center-vertically" %}
+  *[` + "`gemini-4-neon`" + `](/docs/models/gemini-4-neon)*
+  {% /left-column %}
+{% /two-column-layout %}
+{% tabs %}
+  {% tab title="Standard" %}
+  {% table %}
+  * Feature
+  * Free Tier
+  * Paid Tier, per 1M tokens in USD
+  ---
+  * Input price
+  * Not available
+  * $3.00
+  ---
+  * Output price (including thinking tokens)
+  * Not available
+  * $15.00
+  ---
+  * Context caching price
+  * Not available
+  * $0.15
+  {% /table %}
+  {% /tab %}
+{% /tabs %}
+
+## Gemini 4 Hydrogen {% id="gemini-4-hydrogen" %}
+{% two-column-layout %}
+  {% left-column class="center-vertically" %}
+  *[` + "`gemini-4-hydrogen`" + `](/docs/models/gemini-4-hydrogen)*
+  {% /left-column %}
+{% /two-column-layout %}
+{% tabs %}
+  {% tab title="Standard" %}
+  {% table %}
+  * Feature
+  * Free Tier
+  * Paid Tier, per 1M tokens in USD
+  ---
+  * Input price
+  * Free of charge
+  * $1.50
+  ---
+  * Output price (including thinking tokens)
+  * Free of charge
+  * $7.50
+  ---
+  * Context caching price
+  * Free of charge
+  * $0.075
+  {% /table %}
+  {% /tab %}
+{% /tabs %}
+
+## Gemini 3.8 Flash {% id="gemini-3.8-flash" %}
+{% two-column-layout %}
+  {% left-column class="center-vertically" %}
+  *[` + "`gemini-3.8-flash`" + `](/docs/models/gemini-3.8-flash)*
+  {% /left-column %}
+{% /two-column-layout %}
+{% tabs %}
+  {% tab title="Standard" %}
+  {% table %}
+  * Feature
+  * Free Tier
+  * Paid Tier, per 1M tokens in USD
+  ---
+  * Input price
+  * Free of charge
+  * $0.75 through December 31, 2026.
+  ---
+  * Output price (including thinking tokens)
+  * Free of charge
+  * $3.75 through December 31, 2026.
+  ---
+  * Context caching price
+  * Free of charge
+  * $0.075 through December 31, 2026.
+  $0.15 starting January 1, 2027.
+  $0.50 / 1,000,000 tokens per hour (storage price) through December 31, 2026.
+  {% /table %}
+  {% /tab %}
+{% /tabs %}
+
+## Gemini 2.5 Pro {% id="gemini-2.5-pro" %}
+{% two-column-layout %}
+  {% left-column class="center-vertically" %}
+  *[` + "`gemini-2.5-pro`" + `](/docs/models/gemini-2.5-pro)*
+  {% /left-column %}
+{% /two-column-layout %}
+{% callout type="warning" %}
+requests to ` + "`gemini-2.5-pro`" + ` will automatically route to [Gemini 3.8 Flash (` + "`gemini-3.8-flash`" + `)](/docs/models/gemini-3.8-flash)
+{% /callout %}
+{% tabs %}
+  {% tab title="Standard" %}
+  {% table %}
+  * Feature
+  * Free Tier
+  * Paid Tier, per 1M tokens in USD
+  ---
+  * Input price
+  * Not available
+  * $1.25, prompts <= 200k tokens
+  ---
+  * Output price (including thinking tokens)
+  * Not available
+  * $10.00, prompts <= 200k tokens
+  {% /table %}
+  {% /tab %}
+{% /tabs %}
+
+## Gemini 2.5 Flash Image {% id="gemini-2.5-flash-image" %}
+{% two-column-layout %}
+  {% left-column class="center-vertically" %}
+  *[` + "`gemini-2.5-flash-image`" + `](/docs/models/gemini-2.5-flash-image)*
+  {% /left-column %}
+{% /two-column-layout %}
+{% table %}
+* Feature
+* Free Tier
+* Paid Tier, per 1M tokens in USD
+---
+* Input price
+* Not available
+* $0.30 (text / image)
+---
+* Output price
+* Not available
+* $0.039 per image{% sup %}*{% /sup %}
+{% /table %}
+`
+
+	entries, err := ParseGeminiOfficialTokenPricing(strings.NewReader(body), OfficialPricingGeminiURL)
+	require.NoError(t, err)
+
+	byModel := map[string]OfficialTokenPricing{}
+	for _, entry := range entries {
+		byModel[entry.Model] = entry
+	}
+	require.Contains(t, byModel, "gemini-4-carbon")
+	require.Contains(t, byModel, "gemini-4-neon")
+	require.Contains(t, byModel, "gemini-4-hydrogen")
+	require.Contains(t, byModel, "gemini-3.8-flash")
+	require.Contains(t, byModel, "gemini-2.5-pro")
+	assert.NotContains(t, byModel, "gemini-2.5-flash-image")
+
+	assert.Equal(t, 2.0, byModel["gemini-4-carbon"].InputUSDPerMTok)
+	assert.Equal(t, 10.0, byModel["gemini-4-carbon"].OutputUSDPerMTok)
+	require.NotNil(t, byModel["gemini-4-carbon"].CacheReadRatio)
+	assert.InDelta(t, 0.05, *byModel["gemini-4-carbon"].CacheReadRatio, 1e-9)
+
+	assert.Equal(t, 3.0, byModel["gemini-4-neon"].InputUSDPerMTok)
+	assert.Equal(t, 15.0, byModel["gemini-4-neon"].OutputUSDPerMTok)
+	require.NotNil(t, byModel["gemini-4-neon"].CacheReadRatio)
+	assert.InDelta(t, 0.05, *byModel["gemini-4-neon"].CacheReadRatio, 1e-9)
+
+	assert.Equal(t, 1.5, byModel["gemini-4-hydrogen"].InputUSDPerMTok)
+	assert.Equal(t, 7.5, byModel["gemini-4-hydrogen"].OutputUSDPerMTok)
+	require.NotNil(t, byModel["gemini-4-hydrogen"].CacheReadRatio)
+	assert.InDelta(t, 0.05, *byModel["gemini-4-hydrogen"].CacheReadRatio, 1e-9)
+
+	// Deprecation callout under gemini-2.5-pro must not overwrite gemini-3.8-flash pricing.
+	assert.Equal(t, 0.75, byModel["gemini-3.8-flash"].InputUSDPerMTok)
+	assert.Equal(t, 3.75, byModel["gemini-3.8-flash"].OutputUSDPerMTok)
+	require.NotNil(t, byModel["gemini-3.8-flash"].CacheReadUSDPerMTok)
+	assert.Equal(t, 0.075, *byModel["gemini-3.8-flash"].CacheReadUSDPerMTok)
+	require.NotNil(t, byModel["gemini-3.8-flash"].CacheReadRatio)
+	assert.InDelta(t, 0.1, *byModel["gemini-3.8-flash"].CacheReadRatio, 1e-9)
+}
+
 func TestConvertKimiOfficialPricingToRatioData(t *testing.T) {
 	body := `
 <DocTable

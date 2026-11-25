@@ -123,6 +123,8 @@ func GetAdaptor(apiType int) channel.Adaptor {
 		return &codex.Adaptor{}
 	case constant.APITypeAdvancedCustom:
 		return &advancedcustom.Adaptor{}
+	case constant.APITypeSub2API, constant.APITypeNewAPI:
+		return &openai.Adaptor{}
 	}
 	return nil
 }

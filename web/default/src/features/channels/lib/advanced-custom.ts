@@ -25,6 +25,16 @@ import type {
 } from '../types'
 
 export const CHANNEL_TYPE_ADVANCED_CUSTOM = 58
+export const CHANNEL_TYPE_VLLM = 62
+export const CHANNEL_TYPE_SGLANG = 63
+
+export function isAdvancedCustomChannelType(type: number): boolean {
+  return (
+    type === CHANNEL_TYPE_ADVANCED_CUSTOM ||
+    type === CHANNEL_TYPE_VLLM ||
+    type === CHANNEL_TYPE_SGLANG
+  )
+}
 
 export const ADVANCED_CUSTOM_CONVERTER_OPTIONS: Array<{
   value: AdvancedCustomConverter
@@ -479,6 +489,12 @@ export function validateAdvancedCustomConfig(
         message: 'Converter does not match incoming path',
       }
     }
+    if (route.pass_through_body_enabled && converter !== 'none') {
+      return {
+        routeIndex: index,
+        message: 'Pass-through body requires converter none',
+      }
+    }
 
     const authError = validateRouteAuth(route.auth)
     if (authError) {
@@ -543,10 +559,11 @@ export function buildAdvancedCustomAuth(
 function normalizeAdvancedCustomRoute(
   route: AdvancedCustomRoute
 ): AdvancedCustomRoute {
+  const converter = route.converter || 'none'
   const nextRoute: AdvancedCustomRoute = {
     incoming_path: route.incoming_path || '',
     upstream_path: getAdvancedCustomRouteUpstreamPath(route),
-    converter: route.converter || 'none',
+    converter,
   }
   if (route.auth) {
     nextRoute.auth = {
@@ -554,6 +571,9 @@ function normalizeAdvancedCustomRoute(
       name: route.auth.name || '',
       value: route.auth.value || '',
     }
+  }
+  if (converter === 'none' && route.pass_through_body_enabled) {
+    nextRoute.pass_through_body_enabled = true
   }
   return nextRoute
 }

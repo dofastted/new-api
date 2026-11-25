@@ -25,8 +25,8 @@ import {
 } from '../constants'
 import type { Channel } from '../types'
 import {
-  CHANNEL_TYPE_ADVANCED_CUSTOM,
   advancedCustomConfigUsesRelativeUpstreamPath,
+  isAdvancedCustomChannelType,
   parseAdvancedCustomConfig,
   stringifyAdvancedCustomConfig,
   validateAdvancedCustomConfig,
@@ -221,7 +221,7 @@ export const channelFormSchema = z
       )
     }
 
-    if (data.type === CHANNEL_TYPE_ADVANCED_CUSTOM) {
+    if (isAdvancedCustomChannelType(data.type)) {
       const advancedCustomConfig = parseAdvancedCustomConfig(
         data.advanced_custom
       )
@@ -356,7 +356,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
 }
 
 export function defaultInboundRoutesForType(type: number): string[] {
-  if (type === CHANNEL_TYPE_ADVANCED_CUSTOM) {
+  if (isAdvancedCustomChannelType(type)) {
     return []
   }
   if (type === 57) {
@@ -661,7 +661,7 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
     }
   }
 
-  if (formData.type === CHANNEL_TYPE_ADVANCED_CUSTOM) {
+  if (isAdvancedCustomChannelType(formData.type)) {
     const advancedCustomConfig = parseAdvancedCustomConfig(
       formData.advanced_custom
     )
@@ -672,7 +672,7 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
     delete settingsObj.advanced_custom
   }
 
-  if (formData.type === CHANNEL_TYPE_ADVANCED_CUSTOM || formData.type === 57) {
+  if (isAdvancedCustomChannelType(formData.type) || formData.type === 57) {
     delete settingsObj.supported_route_types
   } else {
     const selected = [

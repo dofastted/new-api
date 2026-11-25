@@ -129,6 +129,8 @@ var defaultModelRatio = map[string]float64{
 	"claude-3-haiku-20240307":                   0.125, // $0.25 / 1M tokens
 	"claude-3-5-haiku-20241022":                 0.5,   // $1 / 1M tokens
 	"claude-haiku-4-5-20251001":                 0.5,   // $1 / 1M tokens
+	"claude-haiku-5-5":                          0.05,  // $0.10 / 1M tokens (standard <=100k)
+	"claude-haiku-5.5":                          0.05,  // $0.10 / 1M tokens (standard <=100k)
 	"claude-3-sonnet-20240229":                  1.5,   // $3 / 1M tokens
 	"claude-3-5-sonnet-20240620":                1.5,
 	"claude-3-5-sonnet-20241022":                1.5,
@@ -198,6 +200,34 @@ var defaultModelRatio = map[string]float64{
 	"gemini-2.5-flash-lite-preview-thinking-*":  0.05,
 	"gemini-2.5-flash-lite-preview-06-17":       0.05,
 	"gemini-2.5-flash":                          0.15,
+	"gemini-3.8-flash":                          0.375, // $0.75 / 1M tokens
+	"gemini-3.8-flash-low":                      0.375,
+	"gemini-3.8-flash-medium":                   0.375,
+	"gemini-3.8-flash-high":                     0.375,
+	"gemini-3.8-flash-xhigh":                    0.375,
+	"gemini-4-carbon":                           1.0, // $2.00 / 1M tokens
+	"gemini-4-carbon-low":                       1.0,
+	"gemini-4-carbon-medium":                    1.0,
+	"gemini-4-carbon-high":                      1.0,
+	"gemini-4-carbon-xhigh":                     1.0,
+	"gemini-4-argon":                            1.0, // $2.00 / 1M tokens
+	"gemini-4-argon-low":                        1.0,
+	"gemini-4-argon-medium":                     1.0,
+	"gemini-4-argon-high":                       1.0,
+	"gemini-4-argon-xhigh":                      1.0,
+	"gemini-4-neon":                             1.5, // $3.00 / 1M tokens
+	"gemini-4-neon-low":                         1.5,
+	"gemini-4-neon-medium":                      1.5,
+	"gemini-4-neon-high":                        1.5,
+	"gemini-4-neon-xhigh":                       1.5,
+	"gemini-4-hydrogen":                         0.75, // $1.50 / 1M tokens
+	"gemini-4-hydrogen-low":                     0.75,
+	"gemini-4-hydrogen-medium":                  0.75,
+	"gemini-4-hydrogen-high":                    0.75,
+	"gemini-4-hydrogen-xhigh":                   0.75,
+	"gemini-pro-orchestrator":                   1.5,
+	"gemini-pro-orchestrator-neon":              1.5,
+	"gemini-pro-orchestrator-argon":             1.0,
 	"gemini-robotics-er-1.5-preview":            0.15,
 	"gemini-embedding-001":                      0.075,
 	"text-embedding-004":                        0.001,
@@ -598,7 +628,7 @@ func getHardcodedCompletionModelRatio(name string) (float64, bool) {
 
 	if strings.Contains(name, "claude-3") {
 		return 5, true
-	} else if strings.Contains(name, "claude-sonnet-4") || strings.Contains(name, "claude-opus-4") || strings.Contains(name, "claude-haiku-4") {
+	} else if strings.Contains(name, "claude-sonnet-4") || strings.Contains(name, "claude-opus-4") || strings.Contains(name, "claude-haiku-4") || strings.Contains(name, "claude-haiku-5") {
 		return 5, true
 	}
 
@@ -641,6 +671,8 @@ func getHardcodedCompletionModelRatio(name string) (float64, bool) {
 				return 60, false
 			}
 			return 6, false
+		} else if strings.HasPrefix(name, "gemini-3.8-flash") || strings.HasPrefix(name, "gemini-4-") || strings.HasPrefix(name, "gemini-pro-orchestrator") {
+			return 5, false
 		}
 		return 4, false
 	}

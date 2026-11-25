@@ -129,11 +129,11 @@ import {
 import { useChannelMutateForm } from '../../hooks/use-channel-mutate-form'
 import {
   CHANNEL_FORM_DEFAULT_VALUES,
-  CHANNEL_TYPE_ADVANCED_CUSTOM,
   channelFormSchema,
   channelsQueryKeys,
   defaultInboundRoutesForType,
   getAdvancedCustomStats,
+  isAdvancedCustomChannelType,
   transformChannelToFormDefaults,
   type ChannelFormValues,
   deduplicateKeys,
@@ -1172,7 +1172,8 @@ export function ChannelMutateDrawer({
                       />
                     </div>
 
-                    {currentType !== CHANNEL_TYPE_ADVANCED_CUSTOM &&
+                    {currentType !== undefined &&
+                      !isAdvancedCustomChannelType(currentType) &&
                       currentType !== 57 && (
                         <FormField
                           control={form.control}
@@ -1869,7 +1870,7 @@ export function ChannelMutateDrawer({
                       />
                     )}
 
-                    {currentType === CHANNEL_TYPE_ADVANCED_CUSTOM && (
+                    {isAdvancedCustomChannelType(currentType) && (
                       <FormField
                         control={form.control}
                         name='advanced_custom'

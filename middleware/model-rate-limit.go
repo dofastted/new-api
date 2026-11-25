@@ -265,11 +265,22 @@ func memoryRateLimitHandler(duration int64, totalMaxCount, successMaxCount int) 
 		totalKey := ModelRequestRateLimitCountMark + userId
 		successKey := ModelRequestRateLimitSuccessCountMark + userId
 
+		var reservation *common.RateLimitReservation
 		tryAcquire := func(context.Context) (bool, error) {
-			if !inMemoryRateLimiter.Allow(successKey, successMaxCount, duration) {
-				return false, nil
+			if reservation != nil {
+				return true, nil
+			}
+			if successMaxCount > 0 {
+				reservation = inMemoryRateLimiter.Reserve(successKey, successMaxCount, duration)
+				if reservation == nil {
+					return false, nil
+				}
 			}
 			if totalMaxCount > 0 && !inMemoryRateLimiter.Request(totalKey, totalMaxCount, duration) {
+				if reservation != nil {
+					reservation.Complete(false)
+					reservation = nil
+				}
 				return false, nil
 			}
 			return true, nil
@@ -286,13 +297,8 @@ func memoryRateLimitHandler(duration int64, totalMaxCount, successMaxCount int) 
 			}
 		}
 
-		// 3. 处理请求
 		c.Next()
-
-		// 4. 如果请求成功，记录到实际的成功请求计数中
-		if c.Writer.Status() < 400 {
-			inMemoryRateLimiter.Request(successKey, successMaxCount, duration)
-		}
+		reservation.Complete(c.Writer.Status() < 400)
 	}
 }
 

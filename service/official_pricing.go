@@ -1019,6 +1019,9 @@ func ParseClaudeOfficialTokenPricing(reader io.Reader, sourceURL string) ([]Offi
 		if len(cells) < 7 {
 			continue
 		}
+		if claudeOfficialRowIsLongContextSurcharge(cells[1]) {
+			continue
+		}
 		modelIDs := claudeModelIDs(cells[1])
 		if len(modelIDs) == 0 {
 			continue
@@ -1126,6 +1129,8 @@ func claudeModelIDs(label string) []string {
 		return []string{"claude-sonnet-4-5", "claude-sonnet-4-5-20250929", "claude-sonnet-4-5-20250929-thinking"}
 	case "claude sonnet 4":
 		return []string{"claude-sonnet-4", "claude-sonnet-4-20250514", "claude-sonnet-4-20250514-thinking"}
+	case "claude haiku 5.5":
+		return []string{"claude-haiku-5-5", "claude-haiku-5.5"}
 	case "claude haiku 4.5":
 		return []string{"claude-haiku-4-5", "claude-haiku-4-5-20251001"}
 	case "claude haiku 3.5":
@@ -1133,6 +1138,11 @@ func claudeModelIDs(label string) []string {
 	default:
 		return nil
 	}
+}
+
+func claudeOfficialRowIsLongContextSurcharge(label string) bool {
+	normalized := strings.ToLower(strings.ReplaceAll(label, ",", ""))
+	return strings.Contains(normalized, "over 100000")
 }
 
 func cleanClaudeModelLabel(raw string) string {
@@ -1162,12 +1172,179 @@ func ParseGeminiOfficialTokenPricing(reader io.Reader, sourceURL string) ([]Offi
 	content := stripHTML(string(bodyBytes))
 	entries := parseGeminiMarkdownPricing(content, sourceURL)
 	if len(entries) == 0 {
+		entries = parseGeminiMarkdocPricing(content, sourceURL)
+	}
+	if len(entries) == 0 {
 		entries = parseGeminiNormalizedPricing(content, sourceURL)
 	}
 	if len(entries) == 0 {
 		return nil, fmt.Errorf("no valid Gemini pricing entries found")
 	}
 	return entries, nil
+}
+
+var (
+	geminiMarkdocSectionPattern    = regexp.MustCompile(`(?m)^##\s+`)
+	geminiMarkdocLeftColPattern    = regexp.MustCompile(`(?is)\{%\s*left-column\b[^%]*%\}(.*?)\{%\s*/left-column\s*%\}`)
+	geminiMarkdocTabsOrTable       = regexp.MustCompile(`(?i)\{%\s*(?:tabs|table|callout)\b`)
+	geminiMarkdocStandardTab       = regexp.MustCompile(`(?is)\{%\s*tab\s+title="Standard"\s*%\}(.*?)\{%\s*/tab\s*%\}`)
+	geminiMarkdocTablePattern      = regexp.MustCompile(`(?is)\{%\s*table\s*%\}(.*?)\{%\s*/table\s*%\}`)
+	geminiMarkdocRowSplitPattern   = regexp.MustCompile(`(?m)^\s*---\s*$`)
+	geminiMarkdocNonTokenUnitAfter = regexp.MustCompile(`(?i)^\s*(?:per\s+(?:image|second|1,000|minute)|/\s*1,000,000\s+tokens\s+per\s+hour)`)
+)
+
+func markdocFirstUSDHasNonTokenUnit(cell string) bool {
+	loc := usdAmountPattern.FindStringIndex(cell)
+	if loc == nil {
+		return false
+	}
+	return geminiMarkdocNonTokenUnitAfter.MatchString(cell[loc[1]:])
+}
+
+func parseGeminiMarkdocPricing(content string, sourceURL string) []OfficialTokenPricing {
+	if !strings.Contains(content, "{% table") {
+		return nil
+	}
+	indices := geminiMarkdocSectionPattern.FindAllStringIndex(content, -1)
+	if len(indices) == 0 {
+		return nil
+	}
+	entries := make([]OfficialTokenPricing, 0)
+	for i, idx := range indices {
+		end := len(content)
+		if i+1 < len(indices) {
+			end = indices[i+1][0]
+		}
+		section := content[idx[0]:end]
+		modelIDs := geminiMarkdocSectionModelIDs(section)
+		if len(modelIDs) == 0 {
+			continue
+		}
+		joinedIDs := strings.Join(modelIDs, ",")
+		if strings.Contains(joinedIDs, "imagen-") || strings.Contains(joinedIDs, "veo-") {
+			continue
+		}
+
+		tableScope := section
+		if strings.Contains(strings.ToLower(section), "{% tabs") {
+			tabMatch := geminiMarkdocStandardTab.FindStringSubmatch(section)
+			if len(tabMatch) < 2 {
+				continue
+			}
+			tableScope = tabMatch[1]
+		}
+		tableMatch := geminiMarkdocTablePattern.FindStringSubmatch(tableScope)
+		if len(tableMatch) < 2 {
+			continue
+		}
+
+		var input, output, cacheRead float64
+		var inputOK, outputOK, cacheOK bool
+		for _, rowBlock := range geminiMarkdocRowSplitPattern.Split(tableMatch[1], -1) {
+			cells := parseMarkdocTableCells(rowBlock)
+			if len(cells) < 2 {
+				continue
+			}
+			feature := strings.ToLower(cells[0])
+			paidCell := cells[len(cells)-1]
+			paidLower := strings.ToLower(paidCell)
+			switch {
+			case (strings.HasPrefix(feature, "input price") || strings.HasPrefix(feature, "text input price")) && !inputOK:
+				if val, ok := parseFirstUSDFromPricingLine(paidCell); ok {
+					input, inputOK = val, true
+				}
+			case strings.HasPrefix(feature, "output price") && !outputOK:
+				if strings.Contains(paidLower, "not applicable") || markdocFirstUSDHasNonTokenUnit(paidCell) {
+					continue
+				}
+				if val, ok := parseFirstUSDFromPricingLine(paidCell); ok {
+					output, outputOK = val, true
+				}
+			case strings.HasPrefix(feature, "context caching price") && !cacheOK:
+				if markdocFirstUSDHasNonTokenUnit(paidCell) {
+					continue
+				}
+				if val, ok := parseFirstUSDFromPricingLine(paidCell); ok {
+					cacheRead, cacheOK = val, true
+				}
+			}
+		}
+		if !inputOK || !outputOK {
+			continue
+		}
+		var cacheReadRatio *float64
+		var cacheReadPrice *float64
+		if cacheOK && input > 0 {
+			ratio := cacheRead / input
+			cacheReadRatio = &ratio
+			cacheReadPrice = &cacheRead
+		}
+		for _, modelID := range modelIDs {
+			entries = append(entries, OfficialTokenPricing{
+				Provider:            OfficialPricingProviderGemini,
+				Model:               modelID,
+				SourceURL:           sourceURL,
+				InputUSDPerMTok:     input,
+				OutputUSDPerMTok:    output,
+				CacheReadUSDPerMTok: cacheReadPrice,
+				CacheReadRatio:      cacheReadRatio,
+			})
+		}
+	}
+	return entries
+}
+
+func geminiMarkdocSectionModelIDs(section string) []string {
+	headerScope := section
+	if leftMatch := geminiMarkdocLeftColPattern.FindStringSubmatch(section); len(leftMatch) >= 2 {
+		headerScope = leftMatch[1]
+	} else if loc := geminiMarkdocTabsOrTable.FindStringIndex(section); loc != nil {
+		headerScope = section[:loc[0]]
+	}
+	seen := make(map[string]struct{})
+	ids := make([]string, 0)
+	for _, line := range strings.Split(headerScope, "\n") {
+		for _, id := range geminiModelIDsFromLine(line) {
+			if !isGeminiPricingModelID(id) {
+				continue
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+func parseMarkdocTableCells(block string) []string {
+	cells := make([]string, 0, 3)
+	var current strings.Builder
+	inCell := false
+	for _, rawLine := range strings.Split(block, "\n") {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "* ") {
+			if inCell {
+				cells = append(cells, strings.TrimSpace(current.String()))
+				current.Reset()
+			}
+			current.WriteString(strings.TrimSpace(strings.TrimPrefix(trimmed, "* ")))
+			inCell = true
+			continue
+		}
+		if inCell {
+			current.WriteString(" ")
+			current.WriteString(trimmed)
+		}
+	}
+	if inCell {
+		cells = append(cells, strings.TrimSpace(current.String()))
+	}
+	return cells
 }
 
 func parseGeminiMarkdownPricing(content string, sourceURL string) []OfficialTokenPricing {
