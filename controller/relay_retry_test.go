@@ -101,7 +101,7 @@ func TestShouldContinueAfterUpstreamRateLimitUsesWaitBudget(t *testing.T) {
 		http.StatusTooManyRequests,
 	)
 
-	assert.True(t, shouldContinueAfterUpstreamRateLimit(ctx, err))
+	assert.True(t, shouldContinueAfterUpstreamRateLimit(ctx, nil, err))
 	assert.Empty(t, ctx.Writer.Header().Get("Retry-After"))
 }
 
@@ -115,7 +115,7 @@ func TestShouldContinueAfterUpstreamRateLimitDisabledWithoutSpinning(t *testing.
 		http.StatusTooManyRequests,
 	)
 
-	assert.False(t, shouldContinueAfterUpstreamRateLimit(ctx, err))
+	assert.False(t, shouldContinueAfterUpstreamRateLimit(ctx, nil, err))
 }
 
 func TestShouldContinueAfterTaskUpstreamRateLimitSkipsLocalErrors(t *testing.T) {
@@ -123,10 +123,70 @@ func TestShouldContinueAfterTaskUpstreamRateLimitSkipsLocalErrors(t *testing.T) 
 	ctx := newRelayRateLimitTestContext()
 	taskErr := &dto.TaskError{StatusCode: http.StatusTooManyRequests, LocalError: true}
 
-	assert.False(t, shouldContinueAfterTaskUpstreamRateLimit(ctx, taskErr))
+	assert.False(t, shouldContinueAfterTaskUpstreamRateLimit(ctx, nil, taskErr))
 
 	taskErr.LocalError = false
-	assert.True(t, shouldContinueAfterTaskUpstreamRateLimit(ctx, taskErr))
+	assert.True(t, shouldContinueAfterTaskUpstreamRateLimit(ctx, nil, taskErr))
+}
+
+func TestChannelRateLimitCooldownOverrideDisablesGlobalCooldown(t *testing.T) {
+	restoreRelayChannelRateLimitTestState(t)
+	setting.ChannelRateLimitCooldownSeconds = 30
+	ctx := newRelayRateLimitTestContext()
+	zero := 0
+	channel := newRelayRateLimitTestChannel(31020, 0)
+	channel.SetSetting(dto.ChannelSettings{RateLimitCooldownSeconds: &zero})
+	err := types.NewErrorWithStatusCode(
+		fmt.Errorf("upstream pool unavailable"),
+		types.ErrorCodeBadResponse,
+		http.StatusTooManyRequests,
+	)
+	taskErr := &dto.TaskError{StatusCode: http.StatusTooManyRequests}
+
+	markChannelRateLimited(ctx, channel)
+
+	assert.False(t, service.IsChannelRateLimited(channel.Id))
+	assert.False(t, shouldContinueAfterUpstreamRateLimit(ctx, channel, err))
+	assert.False(t, shouldContinueAfterTaskUpstreamRateLimit(ctx, channel, taskErr))
+}
+
+func TestChannelRateLimitCooldownOverrideFromContextDisablesCooldown(t *testing.T) {
+	restoreRelayChannelRateLimitTestState(t)
+	setting.ChannelRateLimitCooldownSeconds = 30
+	ctx := newRelayRateLimitTestContext()
+	zero := 0
+	channel := &model.Channel{Id: 31021, Type: constant.ChannelTypeAnthropic, Name: "vmorg-claude"}
+	common.SetContextKey(ctx, constant.ContextKeyChannelId, channel.Id)
+	common.SetContextKey(ctx, constant.ContextKeyChannelSetting, dto.ChannelSettings{RateLimitCooldownSeconds: &zero})
+	err := types.NewErrorWithStatusCode(
+		fmt.Errorf("upstream pool unavailable"),
+		types.ErrorCodeBadResponse,
+		http.StatusTooManyRequests,
+	)
+
+	markChannelRateLimited(ctx, channel)
+
+	assert.False(t, service.IsChannelRateLimited(channel.Id))
+	assert.False(t, shouldContinueAfterUpstreamRateLimit(ctx, channel, err))
+}
+
+func TestChannelRateLimitCooldownPositiveOverrideBeatsZeroGlobal(t *testing.T) {
+	restoreRelayChannelRateLimitTestState(t)
+	setting.ChannelRateLimitCooldownSeconds = 0
+	ctx := newRelayRateLimitTestContext()
+	cooldown := 10
+	channel := newRelayRateLimitTestChannel(31022, 0)
+	channel.SetSetting(dto.ChannelSettings{RateLimitCooldownSeconds: &cooldown})
+	err := types.NewErrorWithStatusCode(
+		fmt.Errorf("upstream rate limited"),
+		types.ErrorCodeBadResponse,
+		http.StatusTooManyRequests,
+	)
+
+	markChannelRateLimited(ctx, channel)
+
+	assert.True(t, service.IsChannelRateLimited(channel.Id))
+	assert.True(t, shouldContinueAfterUpstreamRateLimit(ctx, channel, err))
 }
 
 func TestShouldRetryAllowsNonTooManyRequestsRetryableStatus(t *testing.T) {

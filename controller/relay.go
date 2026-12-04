@@ -280,7 +280,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			if !isTooManyRequestsError(newAPIError) {
 				break
 			}
-			markChannelRateLimited(channel.Id)
+			markChannelRateLimited(c, channel)
 			if !prepareTooManyRequestsRetry(c, channel, relayInfo.OriginModelName, triedKeyIndexes, t429Retry) {
 				break
 			}
@@ -292,12 +292,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			retryParam.AllowedGroups = append([]string(nil), relayInfo.SubscriptionProviderGroups...)
 		}
 		if retriedAfter429WithinChannel {
-			if shouldContinueAfterUpstreamRateLimit(c, newAPIError) {
+			if shouldContinueAfterUpstreamRateLimit(c, channel, newAPIError) {
 				continue
 			}
 			break
 		}
-		if shouldContinueAfterUpstreamRateLimit(c, newAPIError) {
+		if shouldContinueAfterUpstreamRateLimit(c, channel, newAPIError) {
 			continue
 		}
 		remainingRetries := retryParam.RemainingRetries()
@@ -538,6 +538,26 @@ func selectedChannelRateLimitRPM(c *gin.Context, channel *model.Channel) int {
 	return 0
 }
 
+func selectedChannelRateLimitCooldownSeconds(c *gin.Context, channel *model.Channel) int {
+	if channel != nil {
+		if cooldown := channel.GetSetting().RateLimitCooldownSeconds; cooldown != nil {
+			if *cooldown < 0 {
+				return 0
+			}
+			return *cooldown
+		}
+		if c != nil && common.GetContextKeyInt(c, constant.ContextKeyChannelId) == channel.Id {
+			if channelSetting, ok := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting); ok && channelSetting.RateLimitCooldownSeconds != nil {
+				if *channelSetting.RateLimitCooldownSeconds < 0 {
+					return 0
+				}
+				return *channelSetting.RateLimitCooldownSeconds
+			}
+		}
+	}
+	return setting.ChannelRateLimitCooldownSeconds
+}
+
 func channelCircuitSettingForError(c *gin.Context, channelID int) dto.ChannelSettings {
 	if common.GetContextKeyInt(c, constant.ContextKeyChannelId) != channelID {
 		return dto.ChannelSettings{}
@@ -566,26 +586,33 @@ func setRateLimitRetryAfter(c *gin.Context) {
 	c.Header("Retry-After", fmt.Sprintf("%d", retryAfter))
 }
 
-func markChannelRateLimited(channelId int) {
-	service.MarkChannelRateLimited(channelId, time.Duration(setting.ChannelRateLimitCooldownSeconds)*time.Second)
+func markChannelRateLimited(c *gin.Context, channel *model.Channel) {
+	if channel == nil {
+		return
+	}
+	cooldownSeconds := selectedChannelRateLimitCooldownSeconds(c, channel)
+	if cooldownSeconds <= 0 {
+		return
+	}
+	service.MarkChannelRateLimited(channel.Id, time.Duration(cooldownSeconds)*time.Second)
 }
 
-func shouldContinueAfterUpstreamRateLimit(c *gin.Context, err *types.NewAPIError) bool {
+func shouldContinueAfterUpstreamRateLimit(c *gin.Context, channel *model.Channel, err *types.NewAPIError) bool {
 	if !isTooManyRequestsError(err) {
 		return false
 	}
-	return canWaitForUpstreamRateLimit(c)
+	return canWaitForUpstreamRateLimit(c, selectedChannelRateLimitCooldownSeconds(c, channel))
 }
 
-func shouldContinueAfterTaskUpstreamRateLimit(c *gin.Context, taskErr *dto.TaskError) bool {
+func shouldContinueAfterTaskUpstreamRateLimit(c *gin.Context, channel *model.Channel, taskErr *dto.TaskError) bool {
 	if taskErr == nil || taskErr.LocalError || !isTooManyRequestsTaskError(taskErr) {
 		return false
 	}
-	return canWaitForUpstreamRateLimit(c)
+	return canWaitForUpstreamRateLimit(c, selectedChannelRateLimitCooldownSeconds(c, channel))
 }
 
-func canWaitForUpstreamRateLimit(c *gin.Context) bool {
-	if setting.RateLimitWaitTimeoutSeconds <= 0 || setting.ChannelRateLimitCooldownSeconds <= 0 {
+func canWaitForUpstreamRateLimit(c *gin.Context, cooldownSeconds int) bool {
+	if setting.RateLimitWaitTimeoutSeconds <= 0 || cooldownSeconds <= 0 {
 		return false
 	}
 	if service.RateWaitBudget(c, setting.RateLimitWaitTimeoutSeconds) <= 0 {
@@ -914,7 +941,7 @@ func RelayTask(c *gin.Context) {
 			if taskErr.LocalError || !isTooManyRequestsTaskError(taskErr) {
 				break
 			}
-			markChannelRateLimited(channel.Id)
+			markChannelRateLimited(c, channel)
 			if !prepareTooManyRequestsRetry(c, channel, relayInfo.OriginModelName, triedKeyIndexes, t429Retry) {
 				break
 			}
@@ -926,12 +953,12 @@ func RelayTask(c *gin.Context) {
 		}
 
 		if retriedAfter429WithinChannel {
-			if shouldContinueAfterTaskUpstreamRateLimit(c, taskErr) {
+			if shouldContinueAfterTaskUpstreamRateLimit(c, channel, taskErr) {
 				continue
 			}
 			break
 		}
-		if shouldContinueAfterTaskUpstreamRateLimit(c, taskErr) {
+		if shouldContinueAfterTaskUpstreamRateLimit(c, channel, taskErr) {
 			continue
 		}
 		if len(retryParam.AllowedGroups) == 0 && len(relayInfo.SubscriptionProviderGroups) > 0 {

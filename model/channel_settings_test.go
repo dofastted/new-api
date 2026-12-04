@@ -111,3 +111,58 @@ func TestChannelSetSettingStoresRateLimitRPM(t *testing.T) {
 	require.NotNil(t, channel.Setting)
 	assert.Contains(t, *channel.Setting, "rate_limit_rpm")
 }
+
+func TestChannelValidateSettingsRateLimitCooldownSeconds(t *testing.T) {
+	tests := []struct {
+		name    string
+		setting string
+		wantErr bool
+	}{
+		{
+			name:    "zero disables cooldown",
+			setting: `{"rate_limit_cooldown_seconds":0}`,
+			wantErr: false,
+		},
+		{
+			name:    "positive cooldown allowed",
+			setting: `{"rate_limit_cooldown_seconds":15}`,
+			wantErr: false,
+		},
+		{
+			name:    "negative cooldown rejected",
+			setting: `{"rate_limit_cooldown_seconds":-1}`,
+			wantErr: true,
+		},
+		{
+			name:    "excessive cooldown rejected",
+			setting: `{"rate_limit_cooldown_seconds":3601}`,
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := tt.setting
+			channel := &Channel{Setting: &s}
+			err := channel.ValidateSettings()
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "rate_limit_cooldown_seconds")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestChannelSetSettingPreservesZeroRateLimitCooldownSeconds(t *testing.T) {
+	channel := &Channel{}
+	zero := 0
+	channel.SetSetting(dto.ChannelSettings{RateLimitCooldownSeconds: &zero})
+
+	require.NotNil(t, channel.Setting)
+	assert.Contains(t, *channel.Setting, `"rate_limit_cooldown_seconds":0`)
+	got := channel.GetSetting().RateLimitCooldownSeconds
+	require.NotNil(t, got)
+	assert.Equal(t, 0, *got)
+}

@@ -995,6 +995,9 @@ func (channel *Channel) ValidateSettings() error {
 	if channelParams.RateLimitRPM < 0 {
 		return fmt.Errorf("rate_limit_rpm must be non-negative")
 	}
+	if channelParams.RateLimitCooldownSeconds != nil && (*channelParams.RateLimitCooldownSeconds < 0 || *channelParams.RateLimitCooldownSeconds > 3600) {
+		return fmt.Errorf("rate_limit_cooldown_seconds must be between 0 and 3600")
+	}
 	if channelParams.CircuitBreaker != nil {
 		if channelParams.CircuitBreaker.FailureThreshold < 0 {
 			return fmt.Errorf("circuit_breaker.failure_threshold must be non-negative")
