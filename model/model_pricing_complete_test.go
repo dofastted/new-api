@@ -121,6 +121,31 @@ func TestNormalizeCompleteModelPricingConfigAllModesAndExplicitZero(t *testing.T
 	assert.Equal(t, 1.25, *cache.CreateCacheRatio)
 }
 
+func TestMergeModelPricingConfigSyncsLegacyCreateCacheRatioInto5mWithoutClearing1h(t *testing.T) {
+	base, err := NormalizeCompleteModelPricingConfig(ModelPricingConfig{
+		Mode:               ModelPricingModePerToken,
+		Ratio:              floatPtr(2),
+		CompletionRatio:    floatPtr(5),
+		CacheRatio:         floatPtr(0.1),
+		CreateCache5mRatio: floatPtr(1.25),
+		CreateCache1hRatio: floatPtr(2.0),
+	})
+	require.NoError(t, err)
+
+	merged := MergeModelPricingConfig(base, ModelPricingConfig{
+		Mode:             ModelPricingModePerToken,
+		CreateCacheRatio: floatPtr(1.5),
+	})
+	complete, err := NormalizeCompleteModelPricingConfig(merged)
+	require.NoError(t, err)
+	require.NotNil(t, complete.CreateCacheRatio)
+	require.NotNil(t, complete.CreateCache5mRatio)
+	require.NotNil(t, complete.CreateCache1hRatio)
+	assert.Equal(t, 1.5, *complete.CreateCacheRatio)
+	assert.Equal(t, 1.5, *complete.CreateCache5mRatio)
+	assert.Equal(t, 2.0, *complete.CreateCache1hRatio)
+}
+
 func TestWriteLocalCompletePriceAtomicAuditAndCAS(t *testing.T) {
 	prepareCompleteLocalPriceTest(t)
 

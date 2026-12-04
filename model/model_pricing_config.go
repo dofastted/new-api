@@ -35,10 +35,10 @@ type ModelPricingConfig struct {
 	SchemaVersion        int      `json:"schema_version,omitempty"`
 	Mode                 string   `json:"mode,omitempty"`
 	Price                *float64 `json:"price,omitempty"`
-	Ratio                *float64 `json:"ratio,omitempty"`                // input / model ratio
-	CompletionRatio      *float64 `json:"completion_ratio,omitempty"`     // output ratio
-	CacheRatio           *float64 `json:"cache_ratio,omitempty"`          // cache read
-	CreateCacheRatio     *float64 `json:"create_cache_ratio,omitempty"`   // legacy compat = 5m write
+	Ratio                *float64 `json:"ratio,omitempty"`                 // input / model ratio
+	CompletionRatio      *float64 `json:"completion_ratio,omitempty"`      // output ratio
+	CacheRatio           *float64 `json:"cache_ratio,omitempty"`           // cache read
+	CreateCacheRatio     *float64 `json:"create_cache_ratio,omitempty"`    // legacy compat = 5m write
 	CreateCache5mRatio   *float64 `json:"create_cache_5m_ratio,omitempty"` // 5-minute cache write
 	CreateCache1hRatio   *float64 `json:"create_cache_1h_ratio,omitempty"` // 1-hour cache write
 	ImageRatio           *float64 `json:"image_ratio,omitempty"`
@@ -229,14 +229,14 @@ func ValidateCompleteModelPricingConfig(cfg ModelPricingConfig) error {
 		}
 	case ModelPricingModePerToken:
 		required := map[string]*float64{
-			"ratio":                   cfg.Ratio,
-			"completion_ratio":        cfg.CompletionRatio,
-			"cache_ratio":             cfg.CacheRatio,
-			"create_cache_5m_ratio":   cfg.CreateCache5mRatio,
-			"create_cache_1h_ratio":   cfg.CreateCache1hRatio,
-			"image_ratio":             cfg.ImageRatio,
-			"audio_ratio":             cfg.AudioRatio,
-			"audio_completion_ratio":  cfg.AudioCompletionRatio,
+			"ratio":                  cfg.Ratio,
+			"completion_ratio":       cfg.CompletionRatio,
+			"cache_ratio":            cfg.CacheRatio,
+			"create_cache_5m_ratio":  cfg.CreateCache5mRatio,
+			"create_cache_1h_ratio":  cfg.CreateCache1hRatio,
+			"image_ratio":            cfg.ImageRatio,
+			"audio_ratio":            cfg.AudioRatio,
+			"audio_completion_ratio": cfg.AudioCompletionRatio,
 		}
 		for field, value := range required {
 			if value == nil {
@@ -306,16 +306,16 @@ func floatPtr(value float64) *float64 {
 
 func validateModelPricingNumbers(cfg ModelPricingConfig) error {
 	fields := map[string]*float64{
-		"price":                   cfg.Price,
-		"ratio":                   cfg.Ratio,
-		"completion_ratio":        cfg.CompletionRatio,
-		"cache_ratio":             cfg.CacheRatio,
-		"create_cache_ratio":      cfg.CreateCacheRatio,
-		"create_cache_5m_ratio":   cfg.CreateCache5mRatio,
-		"create_cache_1h_ratio":   cfg.CreateCache1hRatio,
-		"image_ratio":             cfg.ImageRatio,
-		"audio_ratio":             cfg.AudioRatio,
-		"audio_completion_ratio":  cfg.AudioCompletionRatio,
+		"price":                  cfg.Price,
+		"ratio":                  cfg.Ratio,
+		"completion_ratio":       cfg.CompletionRatio,
+		"cache_ratio":            cfg.CacheRatio,
+		"create_cache_ratio":     cfg.CreateCacheRatio,
+		"create_cache_5m_ratio":  cfg.CreateCache5mRatio,
+		"create_cache_1h_ratio":  cfg.CreateCache1hRatio,
+		"image_ratio":            cfg.ImageRatio,
+		"audio_ratio":            cfg.AudioRatio,
+		"audio_completion_ratio": cfg.AudioCompletionRatio,
 	}
 	for field, value := range fields {
 		if value == nil {
@@ -486,11 +486,12 @@ func MergeModelPricingConfig(base ModelPricingConfig, patch ModelPricingConfig) 
 	if patch.CacheRatio != nil {
 		base.CacheRatio = cloneFloatPointer(patch.CacheRatio)
 	}
-	if patch.CreateCacheRatio != nil {
-		base.CreateCacheRatio = cloneFloatPointer(patch.CreateCacheRatio)
-	}
 	if patch.CreateCache5mRatio != nil {
 		base.CreateCache5mRatio = cloneFloatPointer(patch.CreateCache5mRatio)
+		base.CreateCacheRatio = cloneFloatPointer(patch.CreateCache5mRatio)
+	} else if patch.CreateCacheRatio != nil {
+		base.CreateCacheRatio = cloneFloatPointer(patch.CreateCacheRatio)
+		base.CreateCache5mRatio = cloneFloatPointer(patch.CreateCacheRatio)
 	}
 	if patch.CreateCache1hRatio != nil {
 		base.CreateCache1hRatio = cloneFloatPointer(patch.CreateCache1hRatio)

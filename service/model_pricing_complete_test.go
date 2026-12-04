@@ -120,6 +120,54 @@ func TestSaveModelPricingBatchCanonicalAliasAndComplete(t *testing.T) {
 	assert.Equal(t, int64(1), restoreAudits)
 }
 
+func TestSaveModelPricingBatchUpdatesLegacy5mAnd1hCreateCacheRatios(t *testing.T) {
+	prepareServiceCompletePricingTest(t)
+	require.NoError(t, model.RefreshPricingRuntime())
+
+	initial, err := SaveModelPricingBatch(context.Background(), ModelPricingBatchRequest{
+		Actor: "admin",
+		Upserts: []ModelPricingMutation{{
+			ModelName: "claude-opus-5-5",
+			Config: model.ModelPricingConfig{
+				Mode:               model.ModelPricingModePerToken,
+				Ratio:              pricingFloat(2),
+				CompletionRatio:    pricingFloat(5),
+				CacheRatio:         pricingFloat(0.05),
+				CreateCache5mRatio: pricingFloat(1.25),
+				CreateCache1hRatio: pricingFloat(2.0),
+			},
+		}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, initial.Updated)
+
+	// Editing only legacy create_cache_ratio must update 5m and preserve 1h.
+	updated, err := SaveModelPricingBatch(context.Background(), ModelPricingBatchRequest{
+		Actor: "admin",
+		Upserts: []ModelPricingMutation{{
+			ModelName: "claude-opus-5-5",
+			Config: model.ModelPricingConfig{
+				Mode:             model.ModelPricingModePerToken,
+				CreateCacheRatio: pricingFloat(1.5),
+			},
+		}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, updated.Updated)
+
+	var row model.ModelPricingOverride
+	require.NoError(t, model.DB.Where("model_name = ?", "claude-opus-5-5").First(&row).Error)
+	cfg, ok, err := model.ParseModelPricingConfig(row.PricingConfig)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NotNil(t, cfg.CreateCacheRatio)
+	require.NotNil(t, cfg.CreateCache5mRatio)
+	require.NotNil(t, cfg.CreateCache1hRatio)
+	assert.Equal(t, 1.5, *cfg.CreateCacheRatio)
+	assert.Equal(t, 1.5, *cfg.CreateCache5mRatio)
+	assert.Equal(t, 2.0, *cfg.CreateCache1hRatio)
+}
+
 func TestListModelPricingHidesOrphansByDefault(t *testing.T) {
 	prepareServiceCompletePricingTest(t)
 
