@@ -117,6 +117,7 @@ type ModelFormValues = {
   ModelRatio: string
   CacheRatio: string
   CreateCacheRatio: string
+  CreateCache1hRatio: string
   CompletionRatio: string
   ImageRatio: string
   AudioRatio: string
@@ -142,6 +143,7 @@ const createModelSchema = (t: Translate) =>
     ModelRatio: createJsonStringField(t),
     CacheRatio: createJsonStringField(t),
     CreateCacheRatio: createJsonStringField(t),
+    CreateCache1hRatio: createJsonStringField(t),
     CompletionRatio: createJsonStringField(t),
     ImageRatio: createJsonStringField(t),
     AudioRatio: createJsonStringField(t),
@@ -176,6 +178,7 @@ const normalizeModelFormValues = (
   ModelRatio: normalizeJsonString(values.ModelRatio),
   CacheRatio: normalizeJsonString(values.CacheRatio),
   CreateCacheRatio: normalizeJsonString(values.CreateCacheRatio),
+  CreateCache1hRatio: normalizeJsonString(values.CreateCache1hRatio),
   CompletionRatio: normalizeJsonString(values.CompletionRatio),
   ImageRatio: normalizeJsonString(values.ImageRatio),
   AudioRatio: normalizeJsonString(values.AudioRatio),
@@ -191,6 +194,7 @@ const buildSnapshotsFromFormValues = (values: ModelFormValues) =>
     modelRatio: values.ModelRatio,
     cacheRatio: values.CacheRatio,
     createCacheRatio: values.CreateCacheRatio,
+    createCache1hRatio: values.CreateCache1hRatio,
     completionRatio: values.CompletionRatio,
     imageRatio: values.ImageRatio,
     audioRatio: values.AudioRatio,
@@ -337,6 +341,9 @@ export function RatioSettingsCard({
       ModelRatio: formatJsonForTextarea(modelDefaults.ModelRatio),
       CacheRatio: formatJsonForTextarea(modelDefaults.CacheRatio),
       CreateCacheRatio: formatJsonForTextarea(modelDefaults.CreateCacheRatio),
+      CreateCache1hRatio: formatJsonForTextarea(
+        modelDefaults.CreateCache1hRatio
+      ),
       CompletionRatio: formatJsonForTextarea(modelDefaults.CompletionRatio),
       ImageRatio: formatJsonForTextarea(modelDefaults.ImageRatio),
       AudioRatio: formatJsonForTextarea(modelDefaults.AudioRatio),
@@ -376,6 +383,9 @@ export function RatioSettingsCard({
       CacheRatio: formatJsonForTextarea(canonicalModelDefaults.CacheRatio),
       CreateCacheRatio: formatJsonForTextarea(
         canonicalModelDefaults.CreateCacheRatio
+      ),
+      CreateCache1hRatio: formatJsonForTextarea(
+        canonicalModelDefaults.CreateCache1hRatio
       ),
       CompletionRatio: formatJsonForTextarea(
         canonicalModelDefaults.CompletionRatio

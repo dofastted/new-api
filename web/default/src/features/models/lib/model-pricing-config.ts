@@ -5,6 +5,7 @@ export type ModelPricingConfigDraft = {
   ratio?: string
   cacheRatio?: string
   createCacheRatio?: string
+  createCache1hRatio?: string
   completionRatio?: string
   imageRatio?: string
   audioRatio?: string
@@ -61,7 +62,11 @@ export function parseModelPricingConfig(
         ratio: numberString(getConfigValue(config, 'ratio')),
         cacheRatio: numberString(getConfigValue(config, 'cache_ratio')),
         createCacheRatio: numberString(
-          getConfigValue(config, 'create_cache_ratio')
+          getConfigValue(config, 'create_cache_5m_ratio') ??
+            getConfigValue(config, 'create_cache_ratio')
+        ),
+        createCache1hRatio: numberString(
+          getConfigValue(config, 'create_cache_1h_ratio')
         ),
         completionRatio: numberString(
           getConfigValue(config, 'completion_ratio')
@@ -127,8 +132,17 @@ export function buildModelPricingConfig(
   hasPricing = assignNumber(config, 'ratio', draft.ratio) || hasPricing
   hasPricing =
     assignNumber(config, 'cache_ratio', draft.cacheRatio) || hasPricing
+  const hasCreateCache5m = assignNumber(
+    config,
+    'create_cache_ratio',
+    draft.createCacheRatio
+  )
+  if (hasCreateCache5m) {
+    assignNumber(config, 'create_cache_5m_ratio', draft.createCacheRatio)
+  }
+  hasPricing = hasCreateCache5m || hasPricing
   hasPricing =
-    assignNumber(config, 'create_cache_ratio', draft.createCacheRatio) ||
+    assignNumber(config, 'create_cache_1h_ratio', draft.createCache1hRatio) ||
     hasPricing
   hasPricing =
     assignNumber(config, 'completion_ratio', draft.completionRatio) ||

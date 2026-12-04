@@ -128,6 +128,8 @@ export type ModelPricingConfig = {
   completion_ratio?: number
   cache_ratio?: number
   create_cache_ratio?: number
+  create_cache_5m_ratio?: number
+  create_cache_1h_ratio?: number
   image_ratio?: number
   audio_ratio?: number
   audio_completion_ratio?: number
@@ -351,6 +353,7 @@ export type ModelSettings = {
   ModelRatio: string
   CacheRatio: string
   CreateCacheRatio: string
+  CreateCache1hRatio: string
   CompletionRatio: string
   ImageRatio: string
   AudioRatio: string
@@ -408,6 +411,7 @@ export type BillingSettings = {
   ModelRatio: string
   CacheRatio: string
   CreateCacheRatio: string
+  CreateCache1hRatio: string
   CompletionRatio: string
   ImageRatio: string
   AudioRatio: string

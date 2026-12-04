@@ -100,6 +100,7 @@ const extendedModelFormSchema = z.object({
   ratio: z.string().optional(),
   cacheRatio: z.string().optional(),
   createCacheRatio: z.string().optional(),
+  createCache1hRatio: z.string().optional(),
   completionRatio: z.string().optional(),
   imageRatio: z.string().optional(),
   audioRatio: z.string().optional(),
@@ -181,6 +182,7 @@ export function ModelMutateDrawer({
       ratio: '',
       cacheRatio: '',
       createCacheRatio: '',
+      createCache1hRatio: '',
       completionRatio: '',
       imageRatio: '',
       audioRatio: '',
@@ -247,6 +249,7 @@ export function ModelMutateDrawer({
         !!(
           pricingConfig.draft.cacheRatio ||
           pricingConfig.draft.createCacheRatio ||
+          pricingConfig.draft.createCache1hRatio ||
           pricingConfig.draft.imageRatio ||
           pricingConfig.draft.audioRatio ||
           pricingConfig.draft.audioCompletionRatio
@@ -266,6 +269,7 @@ export function ModelMutateDrawer({
         ratio: nextRatio,
         cacheRatio: pricingConfig.draft.cacheRatio || '',
         createCacheRatio: pricingConfig.draft.createCacheRatio || '',
+        createCache1hRatio: pricingConfig.draft.createCache1hRatio || '',
         completionRatio: nextCompletionRatio,
         imageRatio: pricingConfig.draft.imageRatio || '',
         audioRatio: pricingConfig.draft.audioRatio || '',
@@ -291,6 +295,7 @@ export function ModelMutateDrawer({
         ratio: '',
         cacheRatio: '',
         createCacheRatio: '',
+        createCache1hRatio: '',
         completionRatio: '',
         imageRatio: '',
         audioRatio: '',
@@ -309,6 +314,7 @@ export function ModelMutateDrawer({
           ratio: values.ratio,
           cacheRatio: values.cacheRatio,
           createCacheRatio: values.createCacheRatio,
+          createCache1hRatio: values.createCache1hRatio,
           completionRatio: values.completionRatio,
           imageRatio: values.imageRatio,
           audioRatio: values.audioRatio,
@@ -947,6 +953,33 @@ export function ModelMutateDrawer({
                             </FormControl>
                             <FormDescription>
                               {t('Multiplier for cache writes.')}
+                            </FormDescription>
+                            <FormMessage />
+                          </FormItem>
+                        )}
+                      />
+
+                      <FormField
+                        control={form.control}
+                        name='createCache1hRatio'
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>{t('Cache write (1h) ratio')}</FormLabel>
+                            <FormControl>
+                              <Input
+                                type='text'
+                                placeholder='2.0'
+                                {...field}
+                                onChange={(e) => {
+                                  const value = e.target.value
+                                  if (validateNumber(value)) {
+                                    field.onChange(value)
+                                  }
+                                }}
+                              />
+                            </FormControl>
+                            <FormDescription>
+                              {t('Multiplier for 1-hour cache writes.')}
                             </FormDescription>
                             <FormMessage />
                           </FormItem>

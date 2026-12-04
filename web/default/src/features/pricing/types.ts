@@ -42,6 +42,8 @@ export type PricingModel = {
   model_price?: number
   cache_ratio?: number | null
   create_cache_ratio?: number | null
+  create_cache_5m_ratio?: number | null
+  create_cache_1h_ratio?: number | null
   image_ratio?: number | null
   audio_ratio?: number | null
   audio_completion_ratio?: number | null
@@ -105,6 +107,7 @@ export type PriceType =
   | 'output'
   | 'cache'
   | 'create_cache'
+  | 'create_cache_1h'
   | 'image'
   | 'audio_input'
   | 'audio_output'

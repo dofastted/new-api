@@ -50,6 +50,7 @@ type ModelFormValues = {
   ModelRatio: string
   CacheRatio: string
   CreateCacheRatio: string
+  CreateCache1hRatio: string
   CompletionRatio: string
   ImageRatio: string
   AudioRatio: string
@@ -74,6 +75,7 @@ type ModelJsonFieldName =
   | 'ModelRatio'
   | 'CacheRatio'
   | 'CreateCacheRatio'
+  | 'CreateCache1hRatio'
   | 'CompletionRatio'
   | 'ImageRatio'
   | 'AudioRatio'
@@ -105,6 +107,12 @@ const modelJsonFields: Array<{
     labelKey: 'Create cache ratio',
     descriptionKey:
       'Ratio applied when creating cache entries for supported models.',
+  },
+  {
+    name: 'CreateCache1hRatio',
+    labelKey: 'Create cache (1h) ratio',
+    descriptionKey:
+      'Ratio applied when creating 1-hour cache entries for supported models.',
   },
   {
     name: 'CompletionRatio',
@@ -243,6 +251,7 @@ export const ModelRatioForm = memo(function ModelRatioForm({
               savedModelRatio={savedValues.ModelRatio}
               savedCacheRatio={savedValues.CacheRatio}
               savedCreateCacheRatio={savedValues.CreateCacheRatio}
+              savedCreateCache1hRatio={savedValues.CreateCache1hRatio}
               savedCompletionRatio={savedValues.CompletionRatio}
               savedImageRatio={savedValues.ImageRatio}
               savedAudioRatio={savedValues.AudioRatio}
@@ -254,6 +263,7 @@ export const ModelRatioForm = memo(function ModelRatioForm({
               modelRatio={form.watch('ModelRatio')}
               cacheRatio={form.watch('CacheRatio')}
               createCacheRatio={form.watch('CreateCacheRatio')}
+              createCache1hRatio={form.watch('CreateCache1hRatio')}
               completionRatio={form.watch('CompletionRatio')}
               imageRatio={form.watch('ImageRatio')}
               audioRatio={form.watch('AudioRatio')}

@@ -96,9 +96,13 @@ function calculateTokenPrice(
       return hasRatio(model.cache_ratio)
         ? base * Number(model.cache_ratio)
         : Number.NaN
-    case 'create_cache':
-      return hasRatio(model.create_cache_ratio)
-        ? base * Number(model.create_cache_ratio)
+    case 'create_cache': {
+      const ratio5m = model.create_cache_5m_ratio ?? model.create_cache_ratio
+      return hasRatio(ratio5m) ? base * Number(ratio5m) : Number.NaN
+    }
+    case 'create_cache_1h':
+      return hasRatio(model.create_cache_1h_ratio)
+        ? base * Number(model.create_cache_1h_ratio)
         : Number.NaN
     case 'image':
       return hasRatio(model.image_ratio)

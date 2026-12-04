@@ -29,6 +29,7 @@ export const createModelPricingSchema = (t: (key: string) => string) =>
     ratio: z.string().optional(),
     cacheRatio: z.string().optional(),
     createCacheRatio: z.string().optional(),
+    createCache1hRatio: z.string().optional(),
     completionRatio: z.string().optional(),
     imageRatio: z.string().optional(),
     audioRatio: z.string().optional(),
@@ -45,6 +46,7 @@ export type LaneKey =
   | 'completion'
   | 'cache'
   | 'createCache'
+  | 'createCache1h'
   | 'image'
   | 'audioInput'
   | 'audioOutput'
@@ -55,6 +57,7 @@ export type ModelRatioData = {
   ratio?: string
   cacheRatio?: string
   createCacheRatio?: string
+  createCache1hRatio?: string
   completionRatio?: string
   imageRatio?: string
   audioRatio?: string
@@ -77,6 +80,7 @@ export const EMPTY_LANE_PRICES: Record<LaneKey, string> = {
   completion: '',
   cache: '',
   createCache: '',
+  createCache1h: '',
   image: '',
   audioInput: '',
   audioOutput: '',
@@ -86,6 +90,7 @@ export const EMPTY_LANE_ENABLED: Record<LaneKey, boolean> = {
   completion: false,
   cache: false,
   createCache: false,
+  createCache1h: false,
   image: false,
   audioInput: false,
   audioOutput: false,
@@ -95,6 +100,7 @@ export const ratioFieldByLane: Record<LaneKey, keyof ModelPricingFormValues> = {
   completion: 'completionRatio',
   cache: 'cacheRatio',
   createCache: 'createCacheRatio',
+  createCache1h: 'createCache1hRatio',
   image: 'imageRatio',
   audioInput: 'audioRatio',
   audioOutput: 'audioCompletionRatio',
@@ -123,6 +129,12 @@ export const laneConfigs: Array<{
     titleKey: 'Cache write price',
     descriptionKey: 'Token price for creating cache entries.',
     placeholder: '3.75',
+  },
+  {
+    key: 'createCache1h',
+    titleKey: 'Cache create (1h) price',
+    descriptionKey: 'Token price for 1-hour cache entries.',
+    placeholder: '6',
   },
   {
     key: 'image',
@@ -188,6 +200,7 @@ export function createInitialLaneState(data?: ModelRatioData | null) {
     completion: deriveLanePrice(data.completionRatio, promptPrice),
     cache: deriveLanePrice(data.cacheRatio, promptPrice),
     createCache: deriveLanePrice(data.createCacheRatio, promptPrice),
+    createCache1h: deriveLanePrice(data.createCache1hRatio, promptPrice),
     image: deriveLanePrice(data.imageRatio, promptPrice),
     audioInput: audioInputPrice,
     audioOutput: deriveLanePrice(data.audioCompletionRatio, audioInputPrice),
@@ -200,6 +213,7 @@ export function createInitialLaneState(data?: ModelRatioData | null) {
       completion: hasValue(data.completionRatio),
       cache: hasValue(data.cacheRatio),
       createCache: hasValue(data.createCacheRatio),
+      createCache1h: hasValue(data.createCache1hRatio),
       image: hasValue(data.imageRatio),
       audioInput: hasValue(data.audioRatio),
       audioOutput: hasValue(data.audioCompletionRatio),
@@ -268,6 +282,14 @@ export function buildPreviewRows(
       value:
         laneEnabled.createCache && lanePrices.createCache
           ? `$${lanePrices.createCache}`
+          : t('Empty'),
+    },
+    {
+      key: 'createCache1h',
+      label: t('Cache create (1h) price'),
+      value:
+        laneEnabled.createCache1h && lanePrices.createCache1h
+          ? `$${lanePrices.createCache1h}`
           : t('Empty'),
     },
     {
