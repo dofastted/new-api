@@ -338,6 +338,7 @@
     "Anthropic Messages": "Anthropic Messages",
     "Anthropic Messages to OpenAI Chat": "Anthropic Messages 到 OpenAI Chat",
     "Any Match (OR)": "任一满足（OR）",
+    "Any protocol (OpenAI, Responses, Anthropic, Gemini)": "任意协议（OpenAI、Responses、Anthropic、Gemini）",
     "API": "API",
     "API Access": "API 访问",
     "API Addresses": "API 地址",

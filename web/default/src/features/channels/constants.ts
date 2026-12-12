@@ -370,6 +370,10 @@ export const CHANNEL_INBOUND_ROUTE_OPTIONS = [
   { value: 'completions', label: 'OpenAI Compatible' },
   { value: 'responses', label: 'OpenAI Responses' },
   { value: 'messages', label: 'Anthropic Messages' },
+  {
+    value: 'any',
+    label: 'Any protocol (OpenAI, Responses, Anthropic, Gemini)',
+  },
 ] as const
 
 // ============================================================================

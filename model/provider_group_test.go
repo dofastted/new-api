@@ -277,6 +277,31 @@ func TestProviderRouteTypesForAnthropicAndSupportedOverride(t *testing.T) {
 	assert.False(t, ChannelSupportsRequestPath(&openai, "/v1/messages"))
 }
 
+func TestProviderRouteTypesForAnySupportedOverride(t *testing.T) {
+	openai := Channel{Type: constant.ChannelTypeOpenAI}
+	openai.SetOtherSettings(dto.ChannelOtherSettings{
+		SupportedRouteTypes: []string{ProviderRouteTypeAny},
+	})
+	assert.Equal(t, []string{
+		ProviderRouteTypeCompletions,
+		ProviderRouteTypeResponses,
+		ProviderRouteTypeMessages,
+		ProviderRouteTypeOther,
+	}, ProviderRouteTypesForChannelValue(openai))
+	assert.True(t, ChannelSupportsRequestPath(&openai, "/v1/chat/completions"))
+	assert.True(t, ChannelSupportsRequestPath(&openai, "/v1/responses"))
+	assert.True(t, ChannelSupportsRequestPath(&openai, "/v1/messages"))
+	assert.True(t, ChannelSupportsRequestPath(&openai, "/v1beta/models/gemini-2.5-pro:generateContent"))
+
+	// "any" still respects what the channel type can actually relay.
+	anthropic := Channel{Type: constant.ChannelTypeAnthropic}
+	anthropic.SetOtherSettings(dto.ChannelOtherSettings{
+		SupportedRouteTypes: []string{ProviderRouteTypeAny},
+	})
+	assert.Equal(t, []string{ProviderRouteTypeCompletions, ProviderRouteTypeMessages}, ProviderRouteTypesForChannelValue(anthropic))
+	assert.False(t, ChannelSupportsRequestPath(&anthropic, "/v1/responses"))
+}
+
 func TestChannelSupportsRequestFiltersModelFamilyByProtocol(t *testing.T) {
 	anthropic := Channel{Type: constant.ChannelTypeAnthropic}
 	assert.False(t, ChannelSupportsRequest(&anthropic, "/v1/chat/completions", "gpt-5.4"))

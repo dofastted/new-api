@@ -338,6 +338,7 @@
     "Anthropic Messages": "Anthropic Messages",
     "Anthropic Messages to OpenAI Chat": "Anthropic Messages から OpenAI Chat",
     "Any Match (OR)": "いずれか一致（OR）",
+    "Any protocol (OpenAI, Responses, Anthropic, Gemini)": "任意のプロトコル（OpenAI、Responses、Anthropic、Gemini）",
     "API": "API",
     "API Access": "API アクセス",
     "API Addresses": "APIアドレス",

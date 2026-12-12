@@ -1190,14 +1190,30 @@ export function ChannelMutateDrawer({
                               </div>
                               <FormControl>
                                 <MultiSelect
-                                  options={CHANNEL_INBOUND_ROUTE_OPTIONS.map(
-                                    (option) => ({
-                                      value: option.value,
-                                      label: t(option.label),
-                                    })
-                                  )}
+                                  options={CHANNEL_INBOUND_ROUTE_OPTIONS.filter(
+                                    // Anthropic channels cannot relay Responses or Gemini requests.
+                                    (option) =>
+                                      option.value !== 'any' ||
+                                      currentType !== 14
+                                  ).map((option) => ({
+                                    value: option.value,
+                                    label: t(option.label),
+                                  }))}
                                   selected={field.value || []}
-                                  onChange={field.onChange}
+                                  onChange={(values) => {
+                                    // "any" covers every protocol, so it never
+                                    // coexists with a specific protocol.
+                                    const pickedAny =
+                                      values.includes('any') &&
+                                      !(field.value || []).includes('any')
+                                    field.onChange(
+                                      pickedAny
+                                        ? ['any']
+                                        : values.filter(
+                                            (value) => value !== 'any'
+                                          )
+                                    )
+                                  }}
                                   placeholder={t(
                                     'Select inbound API protocols'
                                   )}

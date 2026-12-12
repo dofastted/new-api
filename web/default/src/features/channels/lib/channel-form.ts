@@ -352,7 +352,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   upstream_model_update_auto_sync_enabled: false,
   upstream_model_update_ignored_models: '',
   advanced_custom: '',
-  supported_route_types: ['completions', 'responses', 'messages'],
+  supported_route_types: ['any'],
 }
 
 export function defaultInboundRoutesForType(type: number): string[] {
@@ -365,7 +365,8 @@ export function defaultInboundRoutesForType(type: number): string[] {
   if (type === 14) {
     return ['messages', 'completions']
   }
-  return ['completions', 'responses', 'messages']
+  // Without an override the backend already accepts every route type.
+  return ['any']
 }
 
 // ============================================================================

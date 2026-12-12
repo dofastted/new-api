@@ -26,6 +26,10 @@ const (
 	ProviderRouteTypeResponses   = "responses"
 	ProviderRouteTypeMessages    = "messages"
 	ProviderRouteTypeOther       = "other"
+
+	// ProviderRouteTypeAny is a channel supported_route_types value, not a
+	// request route type: it expands to every route type above.
+	ProviderRouteTypeAny = "any"
 )
 
 const (
@@ -318,9 +322,12 @@ func defaultProviderRouteTypes() []string {
 func normalizeSupportedRouteTypes(values []string) []string {
 	seen := make(map[string]struct{}, len(values))
 	for _, value := range values {
-		switch strings.TrimSpace(value) {
+		routeType := strings.TrimSpace(value)
+		switch routeType {
+		case ProviderRouteTypeAny:
+			return defaultProviderRouteTypes()
 		case ProviderRouteTypeCompletions, ProviderRouteTypeResponses, ProviderRouteTypeMessages, ProviderRouteTypeOther:
-			seen[strings.TrimSpace(value)] = struct{}{}
+			seen[routeType] = struct{}{}
 		}
 	}
 	return orderedProviderRouteTypes(seen)

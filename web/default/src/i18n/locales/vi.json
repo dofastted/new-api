@@ -338,6 +338,7 @@
     "Anthropic Messages": "Anthropic Messages",
     "Anthropic Messages to OpenAI Chat": "Anthropic Messages sang OpenAI Chat",
     "Any Match (OR)": "Bất kỳ khớp (OR)",
+    "Any protocol (OpenAI, Responses, Anthropic, Gemini)": "Bất kỳ giao thức nào (OpenAI, Responses, Anthropic, Gemini)",
     "API": "API",
     "API Access": "Truy cập API",
     "API Addresses": "Địa chỉ API",

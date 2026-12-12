@@ -338,6 +338,7 @@
     "Anthropic Messages": "Anthropic Messages",
     "Anthropic Messages to OpenAI Chat": "Anthropic Messages в OpenAI Chat",
     "Any Match (OR)": "Любое совпадение (OR)",
+    "Any protocol (OpenAI, Responses, Anthropic, Gemini)": "Любой протокол (OpenAI, Responses, Anthropic, Gemini)",
     "API": "API",
     "API Access": "Доступ к API",
     "API Addresses": "Адреса API",
