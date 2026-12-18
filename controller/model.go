@@ -234,41 +234,39 @@ func ListModels(c *gin.Context, modelType int) {
 		return
 	}
 	ownerGroups := groups.ownerGroups
-	modelLimitEnable := common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled)
-	if modelLimitEnable {
-		s, ok := common.GetContextKey(c, constant.ContextKeyTokenModelLimit)
-		var tokenModelLimit map[string]bool
-		if ok {
-			tokenModelLimit = s.(map[string]bool)
-		} else {
-			tokenModelLimit = map[string]bool{}
-		}
-		for allowModel := range tokenModelLimit {
-			if !publishedModelHasBillingConfig(generation, allowModel) {
-				continue
-			}
-			userModelNames = append(userModelNames, allowModel)
-		}
-	} else {
-		var models []string
-		if groups.tokenGroup == "auto" {
-			for _, autoGroup := range ownerGroups {
-				groupModels := model.GetGroupEnabledModels(autoGroup)
-				for _, g := range groupModels {
-					if !common.StringsContains(models, g) {
-						models = append(models, g)
-					}
+
+	// Routable models for the groups this request may use. A token model limit
+	// narrows this set; it can never widen it, so a limit naming a model the
+	// group cannot route must not appear in /v1/models and then fail at relay.
+	var models []string
+	if groups.tokenGroup == "auto" {
+		for _, autoGroup := range ownerGroups {
+			for _, g := range model.GetGroupEnabledModels(autoGroup) {
+				if !common.StringsContains(models, g) {
+					models = append(models, g)
 				}
 			}
-		} else {
-			models = model.GetGroupEnabledModels(ownerGroups[0])
 		}
-		for _, modelName := range models {
-			if !publishedModelHasBillingConfig(generation, modelName) {
-				continue
-			}
-			userModelNames = append(userModelNames, modelName)
+	} else {
+		models = model.GetGroupEnabledModels(ownerGroups[0])
+	}
+
+	var tokenModelLimit map[string]bool
+	if common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled) {
+		tokenModelLimit = map[string]bool{}
+		if s, ok := common.GetContextKey(c, constant.ContextKeyTokenModelLimit); ok {
+			tokenModelLimit = s.(map[string]bool)
 		}
+	}
+
+	for _, modelName := range models {
+		if tokenModelLimit != nil && !tokenModelLimit[modelName] {
+			continue
+		}
+		if !publishedModelHasBillingConfig(generation, modelName) {
+			continue
+		}
+		userModelNames = append(userModelNames, modelName)
 	}
 
 	ownerByModel := map[string]string{}

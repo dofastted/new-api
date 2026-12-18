@@ -189,13 +189,19 @@ func TestListModelsIncludesTieredBillingModel(t *testing.T) {
 
 func TestListModelsTokenLimitIncludesTieredBillingModel(t *testing.T) {
 	withSelfUseModeDisabled(t)
-	setupModelListControllerTestDB(t)
+	db := setupModelListControllerTestDB(t)
 	publishModelListPricingGeneration(t, map[string]string{
 		"zz-token-tiered-visible-model":      `{"schema_version":1,"mode":"tiered_expr","billing_expr":"tier(\"base\", p * 1 + c * 2)"}`,
 		"zz-token-tiered-empty-expr-model":   "",
 		"zz-token-tiered-missing-expr-model": "",
 		"zz-token-unpriced-model":            "",
 	})
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "default", Model: "zz-token-tiered-visible-model", ChannelId: 1, Enabled: true},
+		{Group: "default", Model: "zz-token-tiered-empty-expr-model", ChannelId: 1, Enabled: true},
+		{Group: "default", Model: "zz-token-tiered-missing-expr-model", ChannelId: 1, Enabled: true},
+		{Group: "default", Model: "zz-token-unpriced-model", ChannelId: 1, Enabled: true},
+	}).Error)
 
 	recorder := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(recorder)
@@ -216,6 +222,45 @@ func TestListModelsTokenLimitIncludesTieredBillingModel(t *testing.T) {
 	require.NotContains(t, ids, "zz-token-tiered-empty-expr-model")
 	require.NotContains(t, ids, "zz-token-tiered-missing-expr-model")
 	require.NotContains(t, ids, "zz-token-unpriced-model")
+}
+
+// A token model limit may only narrow the group's routable models. Listing a
+// limit entry the group cannot route made /v1/models advertise a model that
+// always failed at relay with model_not_found.
+func TestListModelsTokenLimitExcludesModelsTheGroupCannotRoute(t *testing.T) {
+	withSelfUseModeEnabled(t)
+	db := setupModelListControllerTestDB(t)
+	publishModelListPricingGeneration(t, map[string]string{
+		"zz-limit-routable-model":     modelListTestPerRequestConfig,
+		"zz-limit-not-routable-model": modelListTestPerRequestConfig,
+		"zz-limit-other-group-model":  modelListTestPerRequestConfig,
+	})
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "zz-limit-group", Model: "zz-limit-routable-model", ChannelId: 58, Enabled: true},
+		{Group: "zz-limit-group", Model: "zz-limit-disabled-model", ChannelId: 58, Enabled: false},
+		{Group: "zz-other-group", Model: "zz-limit-other-group-model", ChannelId: 59, Enabled: true},
+	}).Error)
+
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
+	common.SetContextKey(ctx, constant.ContextKeyTokenGroup, "zz-limit-group")
+	common.SetContextKey(ctx, constant.ContextKeyTokenModelLimitEnabled, true)
+	common.SetContextKey(ctx, constant.ContextKeyTokenModelLimit, map[string]bool{
+		"zz-limit-routable-model":     true,
+		"zz-limit-not-routable-model": true,
+		"zz-limit-other-group-model":  true,
+		"zz-limit-disabled-model":     true,
+	})
+
+	ListModels(ctx, constant.ChannelTypeOpenAI)
+
+	ids := decodeListModelsResponse(t, recorder)
+	require.Contains(t, ids, "zz-limit-routable-model")
+	require.NotContains(t, ids, "zz-limit-not-routable-model")
+	require.NotContains(t, ids, "zz-limit-other-group-model")
+	require.NotContains(t, ids, "zz-limit-disabled-model")
 }
 
 func TestListModelsAutoIncludesAllProviderAutoRuleGroups(t *testing.T) {
