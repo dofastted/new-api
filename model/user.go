@@ -316,24 +316,19 @@ func GetUserIdByAffCode(affCode string) (int, error) {
 	return user.Id, err
 }
 
-func DeleteUserById(id int) (err error) {
-	if id == 0 {
-		return errors.New("id 为空！")
-	}
-	user := User{Id: id}
-	return user.Delete()
+// GetSessionUser checks the current account, not a potentially stale signed cookie or Redis entry.
+func GetSessionUser(id int) (*User, error) {
+	var user User
+	err := DB.Select("id", "username", "role", "status", "group").First(&user, "id = ?", id).Error
+	return &user, err
+}
+
+func DeleteUserById(id int) error {
+	return (&User{Id: id}).Delete()
 }
 
 func HardDeleteUserById(id int) error {
-	if id == 0 {
-		return errors.New("id 为空！")
-	}
-	return DB.Transaction(func(tx *gorm.DB) error {
-		if err := deleteUserOAuthBindingsByUserId(tx, id); err != nil {
-			return err
-		}
-		return tx.Unscoped().Delete(&User{}, "id = ?", id).Error
-	})
+	return (&User{Id: id}).HardDelete()
 }
 
 func inviteUser(inviterId int) (err error) {
@@ -578,27 +573,54 @@ func (user *User) ClearBinding(bindingType string) error {
 }
 
 func (user *User) Delete() error {
-	if user.Id == 0 {
-		return errors.New("id 为空！")
-	}
-	if err := DB.Delete(user).Error; err != nil {
-		return err
-	}
-
-	// 清除缓存
-	return invalidateUserCache(user.Id)
+	return user.deleteWithCredentials(false)
 }
 
 func (user *User) HardDelete() error {
-	if user.Id == 0 {
+	return user.deleteWithCredentials(true)
+}
+
+func (user *User) deleteWithCredentials(hard bool) error {
+	if user.Id <= 0 {
 		return errors.New("id 为空！")
 	}
-	return DB.Transaction(func(tx *gorm.DB) error {
-		if err := deleteUserOAuthBindingsByUserId(tx, user.Id); err != nil {
+	var keys []string
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		// Serialize with Token.Insert, including when purging a previously soft-deleted account.
+		if err := lockTokenOwner(tx.Unscoped(), user.Id); err != nil {
 			return err
 		}
-		return tx.Unscoped().Delete(user).Error
+		if common.RedisEnabled {
+			if err := tx.Unscoped().Model(&Token{}).Where("user_id = ?", user.Id).Pluck("key", &keys).Error; err != nil {
+				return err
+			}
+		}
+		// API keys must not survive even a soft account deletion. Keep usage and billing records.
+		if err := tx.Unscoped().Where("user_id = ?", user.Id).Delete(&Token{}).Error; err != nil {
+			return err
+		}
+		if hard {
+			if err := deleteUserOAuthBindingsByUserId(tx, user.Id); err != nil {
+				return err
+			}
+			return tx.Unscoped().Delete(user).Error
+		}
+		if err := tx.Unscoped().Model(&User{}).Where("id = ?", user.Id).Update("access_token", nil).Error; err != nil {
+			return err
+		}
+		return tx.Delete(user).Error
 	})
+	if err != nil {
+		return err
+	}
+	user.AccessToken = nil
+	if err := invalidateUserCache(user.Id); err != nil {
+		common.SysError(fmt.Sprintf("failed to invalidate deleted user %d cache: %v", user.Id, err))
+	}
+	if err := invalidateTokenKeys(keys); err != nil {
+		common.SysError(fmt.Sprintf("failed to invalidate deleted user %d token caches: %v", user.Id, err))
+	}
+	return nil
 }
 
 // ValidateAndFill check password & user status

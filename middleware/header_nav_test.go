@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
@@ -69,6 +70,8 @@ func performHeaderNavRequest(t *testing.T, handler gin.HandlerFunc, authenticate
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "/api/test", nil)
 	if authenticated {
+		db := setupSessionTestDB(t)
+		require.NoError(t, db.Create(&model.User{Id: 1, Username: "tester"}).Error)
 		request.Header.Set("New-Api-User", "1")
 		for _, cookie := range cookies {
 			request.AddCookie(cookie)

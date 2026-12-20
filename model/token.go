@@ -9,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/bytedance/gopkg/util/gopool"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type Token struct {
@@ -266,6 +267,12 @@ func GetTokenByKey(key string, fromDB bool) (token *Token, err error) {
 		// Try Redis first
 		token, err := cacheGetTokenByKey(key)
 		if err == nil {
+			// An in-flight cache fill can finish after account deletion. Redis holds
+			// live quota, but must not authorize a credential that no longer exists.
+			var live Token
+			if err := DB.Select("id").Where("id = ? AND user_id = ?", token.Id, token.UserId).Take(&live).Error; err != nil {
+				return nil, err
+			}
 			return token, nil
 		}
 		// Don't return error - fall through to DB
@@ -275,10 +282,17 @@ func GetTokenByKey(key string, fromDB bool) (token *Token, err error) {
 	return token, err
 }
 
+func lockTokenOwner(tx *gorm.DB, userID int) error {
+	return tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").First(&User{}, "id = ?", userID).Error
+}
+
 func (token *Token) Insert() error {
-	var err error
-	err = DB.Create(token).Error
-	return err
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockTokenOwner(tx, token.UserId); err != nil {
+			return err
+		}
+		return tx.Create(token).Error
+	})
 }
 
 // Update Make sure your token's fields is completed, because this will update non-zero values
@@ -492,19 +506,20 @@ func InvalidateUserTokensCache(userId int) error {
 	if userId <= 0 {
 		return errors.New("userId 无效")
 	}
-	var tokens []Token
-	if err := DB.Unscoped().
-		Select("id", commonKeyCol).
-		Where("user_id = ?", userId).
-		Find(&tokens).Error; err != nil {
+	var keys []string
+	if err := DB.Unscoped().Model(&Token{}).Where("user_id = ?", userId).Pluck("key", &keys).Error; err != nil {
 		return err
 	}
+	return invalidateTokenKeys(keys)
+}
+
+func invalidateTokenKeys(keys []string) error {
 	var firstErr error
-	for _, t := range tokens {
-		if t.Key == "" {
+	for _, key := range keys {
+		if key == "" {
 			continue
 		}
-		if err := cacheDeleteToken(t.Key); err != nil && firstErr == nil {
+		if err := cacheDeleteToken(key); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
