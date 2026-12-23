@@ -252,6 +252,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 			break
 		}
+		if fileErr := service.CheckCodexFileReferences(c, bodyStorage); fileErr != nil {
+			newAPIError = fileErr
+			break
+		}
 		t429Retry := 0
 		triedKeyIndexes := make(map[int]struct{})
 		retriedAfter429WithinChannel := false
