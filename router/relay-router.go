@@ -66,11 +66,16 @@ func SetRelayRouter(router *gin.Engine) {
 	{
 		playgroundRouter.POST("/chat/completions", controller.Playground)
 	}
-	relayV1Router := router.Group("/v1")
-	relayV1Router.Use(middleware.RouteTag("relay"))
-	relayV1Router.Use(middleware.SystemPerformanceCheck())
-	relayV1Router.Use(middleware.TokenAuth())
-	relayV1Router.Use(middleware.ModelRequestRateLimit())
+	authenticated := router.Group("", middleware.RouteTag("relay"), middleware.SystemPerformanceCheck(), middleware.TokenAuth(), middleware.ModelRequestRateLimit())
+	authenticated.POST("/ps/mcp", controller.RelayCodexNative)
+	authenticated.POST("/backend-api/ps/mcp", controller.RelayCodexNative)
+	relayV1Router := authenticated.Group("/v1")
+	relayV1Router.POST("/api/codex/ps/mcp", controller.RelayCodexNative)
+	for _, prefix := range []string{"", "/openai/backend-api"} {
+		relayV1Router.POST(prefix+"/ps/mcp", controller.RelayCodexNative)
+		relayV1Router.POST(prefix+"/files", controller.RelayCodexNative)
+		relayV1Router.POST(prefix+"/files/:file_id/uploaded", controller.RelayCodexNative)
+	}
 	{
 		// WebSocket 路由（统一到 Relay）
 		wsRouter := relayV1Router.Group("")
@@ -153,7 +158,6 @@ func SetRelayRouter(router *gin.Engine) {
 		// not implemented
 		httpRouter.POST("/images/variations", controller.RelayNotImplemented)
 		httpRouter.GET("/files", controller.RelayNotImplemented)
-		httpRouter.POST("/files", controller.RelayNotImplemented)
 		httpRouter.DELETE("/files/:id", controller.RelayNotImplemented)
 		httpRouter.GET("/files/:id", controller.RelayNotImplemented)
 		httpRouter.GET("/files/:id/content", controller.RelayNotImplemented)

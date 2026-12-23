@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1158,6 +1159,39 @@ func ProviderGroupChannelSupportsPath(groupName string, channelID int, requestPa
 		return true
 	}
 	return providerRouteTypesContain(ProviderRouteTypesForChannel(channel), ProviderRouteTypeForPath(requestPath))
+}
+
+func CodexNativeModels(group string, channelID int) ([]string, error) {
+	online, err := IsProviderGroupOnline(group)
+	if err != nil || !online {
+		return nil, err
+	}
+	var member ProviderGroupChannel
+	result := DB.Where("group_name = ? AND channel_id = ? AND enabled = ?", group, channelID, true).Limit(1).Find(&member)
+	if result.Error != nil || result.RowsAffected == 0 {
+		return nil, result.Error
+	}
+	if member.RouteTypes != "" {
+		var routes []string
+		if err := common.UnmarshalJsonStr(member.RouteTypes, &routes); err != nil {
+			return nil, err
+		}
+		if len(routes) > 0 && !slices.Contains(normalizeSupportedRouteTypes(routes), ProviderRouteTypeOther) {
+			return nil, nil
+		}
+	}
+	var models []string
+	err = DB.Model(&Ability{}).Where(commonGroupCol+" = ? AND channel_id = ? AND enabled = ?", group, channelID, true).Pluck("model", &models).Error
+	if err != nil {
+		return nil, err
+	}
+	eligible := models[:0]
+	for _, name := range models {
+		if inferRelayModelFamily(name) == relayModelFamilyGPT && !strings.HasPrefix(name, "gpt-image-") {
+			eligible = append(eligible, name)
+		}
+	}
+	return eligible, nil
 }
 
 func advancedCustomSupportsOpenAIChatCompletionsInput(channelID int, requestPath string) bool {
