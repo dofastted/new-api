@@ -143,8 +143,17 @@ func authorizeCodexNative(ctx *gin.Context, channel *model.Channel, requested st
 	}
 	group := common.GetContextKeyString(ctx, constant.ContextKeyUsingGroup)
 	groups := []string{group}
+	requireResponses := false
 	if group == "auto" {
-		groups = GetRequestAutoGroup(ctx, common.GetContextKeyString(ctx, constant.ContextKeyUserGroup))
+		var err error
+		groups, requireResponses, err = model.CodexNativeAutoGroups()
+		if err != nil {
+			return NewServiceTemporarilyUnavailableError(types.ErrorCodeQueryDataError)
+		}
+		if requireResponses && !model.ChannelSupportsRequestPath(channel, "/v1/responses") {
+			return denied
+		}
+		groups = filterRouteAutoGroups(ctx, filterAutoGroupsByRequestFamily(ctx, groups))
 	}
 	limited := common.GetContextKeyBool(ctx, constant.ContextKeyTokenModelLimitEnabled)
 	limits, _ := common.GetContextKeyType[map[string]bool](ctx, constant.ContextKeyTokenModelLimit)
@@ -152,7 +161,7 @@ func authorizeCodexNative(ctx *gin.Context, channel *model.Channel, requested st
 		if accessErr := ProviderGroupAccessError(ctx, candidate); accessErr != nil {
 			return accessErr
 		}
-		models, err := model.CodexNativeModels(candidate, channel.Id)
+		models, err := model.CodexNativeModels(candidate, channel.Id, requireResponses)
 		if err != nil {
 			return NewServiceTemporarilyUnavailableError(types.ErrorCodeQueryDataError)
 		}

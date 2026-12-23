@@ -1161,7 +1161,20 @@ func ProviderGroupChannelSupportsPath(groupName string, channelID int, requestPa
 	return providerRouteTypesContain(ProviderRouteTypesForChannel(channel), ProviderRouteTypeForPath(requestPath))
 }
 
-func CodexNativeModels(group string, channelID int) ([]string, error) {
+func CodexNativeAutoGroups() ([]string, bool, error) {
+	var count int64
+	if err := DB.Model(&ProviderGroupAutoRule{}).Where("route_type = ?", ProviderRouteTypeOther).Count(&count).Error; err != nil {
+		return nil, false, err
+	}
+	routeType := ProviderRouteTypeOther
+	if count == 0 {
+		routeType = ProviderRouteTypeResponses
+	}
+	groups, err := GetProviderAutoGroups(routeType)
+	return groups, routeType == ProviderRouteTypeResponses, err
+}
+
+func CodexNativeModels(group string, channelID int, requireResponses bool) ([]string, error) {
 	online, err := IsProviderGroupOnline(group)
 	if err != nil || !online {
 		return nil, err
@@ -1176,8 +1189,11 @@ func CodexNativeModels(group string, channelID int) ([]string, error) {
 		if err := common.UnmarshalJsonStr(member.RouteTypes, &routes); err != nil {
 			return nil, err
 		}
-		if len(routes) > 0 && !slices.Contains(normalizeSupportedRouteTypes(routes), ProviderRouteTypeOther) {
-			return nil, nil
+		if len(routes) > 0 {
+			allowed := normalizeSupportedRouteTypes(routes)
+			if !slices.Contains(allowed, ProviderRouteTypeOther) || (requireResponses && !slices.Contains(allowed, ProviderRouteTypeResponses)) {
+				return nil, nil
+			}
 		}
 	}
 	var models []string

@@ -223,6 +223,24 @@ func TestCodexNativeAccess(t *testing.T) {
 	assert.EqualValues(t, 1, calls.Load())
 }
 
+func TestCodexNativeAutoResponsesPolicy(t *testing.T) {
+	var calls atomic.Int32
+	engine := nativeRouter(t, func(writer http.ResponseWriter, request *http.Request) {
+		calls.Add(1)
+		_, _ = io.WriteString(writer, `{"jsonrpc":"2.0","id":9007199254740993,"result":{}}`)
+	})
+	require.NoError(t, model.DB.Create(&model.ProviderGroup{Name: "auto", DisplayName: "auto", Status: model.ProviderGroupStatusEnabled, IsAuto: true}).Error)
+	require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", 1).Update("group", "auto").Error)
+	require.NoError(t, model.DB.Create(&model.ProviderGroupAutoRule{RouteType: model.ProviderRouteTypeResponses, CandidateGroup: "codex", Enabled: true}).Error)
+	assert.Equal(t, 200, postNative(engine, "owner", "/v1/ps/mcp", nativeInitialize).Code)
+	require.NoError(t, model.DB.Model(&model.ProviderGroupChannel{}).Where("channel_id = ?", 17).Update("route_types", `["other"]`).Error)
+	assert.Equal(t, 403, postNative(engine, "owner", "/ps/mcp", nativeInitialize).Code)
+	require.NoError(t, model.DB.Model(&model.ProviderGroupChannel{}).Where("channel_id = ?", 17).Update("route_types", `["other","responses"]`).Error)
+	require.NoError(t, model.DB.Create(&model.ProviderGroupAutoRule{RouteType: model.ProviderRouteTypeOther, CandidateGroup: "unrelated", Enabled: true}).Error)
+	assert.Equal(t, 403, postNative(engine, "owner", "/v1/ps/mcp", nativeInitialize).Code)
+	assert.EqualValues(t, 1, calls.Load())
+}
+
 func TestCodexNativeDirectUpload(t *testing.T) {
 	var uploaded atomic.Bool
 	blob := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
