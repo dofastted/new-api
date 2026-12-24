@@ -1,6 +1,8 @@
 package router
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/pricingruntime"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -338,4 +341,60 @@ func TestCodexNativeGatewayResponses(t *testing.T) {
 		assert.Empty(t, response.Header().Get("Location"))
 	}
 	assert.EqualValues(t, 7, calls.Load())
+}
+
+func TestResponsesRetryUsesCurrentBodyLength(t *testing.T) {
+	var attempts []string
+	const body = `{"model":"gpt-6-sol","input":"describe the clip","stream":false,"client_only_field":"dropped by conversion, kept by pass-through"}`
+	engine := nativeRouter(t, func(writer http.ResponseWriter, request *http.Request) {
+		received, err := io.ReadAll(request.Body)
+		assert.NoError(t, err)
+		attempts = append(attempts, request.Header.Get("Authorization"))
+		if len(attempts) == 1 {
+			assert.NotEqual(t, len(body), len(received))
+			writer.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(writer, `{"error":{"message":"Insufficient user quota","type":"new_api_error"}}`)
+			return
+		}
+		assert.Equal(t, body, string(received))
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(writer, `{"id":"resp_1","object":"response","status":"completed","model":"gpt-6-sol","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`)
+	})
+	retries := common.RetryTimes
+	common.RetryTimes = 1
+	t.Cleanup(func() { common.RetryTimes = retries })
+	var first model.Channel
+	require.NoError(t, model.DB.First(&first, 17).Error)
+	setting := `{"pass_through_body_enabled":true}`
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 18, Type: constant.ChannelTypeOpenAI, Key: "pass-through-key", Status: common.ChannelStatusEnabled, Name: "pass-through", BaseURL: first.BaseURL, Group: "codex", Models: "gpt-6-sol", Setting: &setting}).Error)
+	require.NoError(t, model.DB.Create(&model.ProviderGroupChannel{ProviderGroupId: 2, GroupName: "codex", ChannelId: 18, RouteTypes: `["responses"]`, Enabled: true}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "codex", Model: "gpt-6-sol", ChannelId: 18, Enabled: true}).Error)
+	priority := int64(10)
+	require.NoError(t, model.DB.Model(&model.Ability{}).Where("channel_id = ?", 17).Update("priority", priority).Error)
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", 17).Update("priority", priority).Error)
+
+	previousLog := model.LOG_DB
+	model.LOG_DB = model.DB
+	t.Cleanup(func() { model.LOG_DB = previousLog })
+	require.NoError(t, model.DB.AutoMigrate(&model.Log{}))
+	common.MemoryCacheEnabled = true
+	model.InitChannelCache()
+	configJSON, policyJSON := `{"schema_version":1,"mode":"per-request","price":0}`, `{"schema_version":1}`
+	previousPricing := pricingruntime.Global.SwapForTest(&pricingruntime.PricingGeneration{
+		Revision: 1, OfficialSnapshotID: "test", BuiltFromInputsHash: "test",
+		ExactAliases: map[string]string{}, PatternAliases: []pricingruntime.AliasBinding{},
+		Prices: map[string]pricingruntime.ResolvedPrice{"gpt-6-sol": {
+			CanonicalModelID: "gpt-6-sol", Authority: pricingruntime.AuthorityOfficial,
+			ConfigJSON: configJSON, ConfigHash: fmt.Sprintf("%x", sha256.Sum256([]byte(configJSON))),
+		}},
+		ModifierPolicies: map[string]pricingruntime.ModifierPolicy{model.BillingModifierPolicyKeyDefault: {
+			PolicyKey: model.BillingModifierPolicyKeyDefault, SchemaVersion: 1,
+			PolicyJSON: policyJSON, PolicyHash: fmt.Sprintf("%x", sha256.Sum256([]byte(policyJSON))),
+		}},
+	})
+	t.Cleanup(func() { pricingruntime.Global.RestoreForTest(previousPricing) })
+
+	response := postNative(engine, "owner", "/v1/responses", body)
+	assert.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	assert.Equal(t, []string{"Bearer upstream-key", "Bearer pass-through-key"}, attempts)
 }

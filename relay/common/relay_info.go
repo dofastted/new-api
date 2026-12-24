@@ -256,6 +256,8 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 
 	// reset some fields based on channel meta
 	// 重置某些字段，例如模型名称等
+	// The previous attempt's body size must not truncate a pass-through retry.
+	info.UpstreamRequestBodySize = 0
 	if info.Request != nil {
 		info.Request.SetModelName(info.OriginModelName)
 	}
