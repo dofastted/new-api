@@ -33,6 +33,9 @@ const (
 	ProviderRouteTypeAny = "any"
 )
 
+// MaxProviderFailures bounds how often one request may be repeated on a provider.
+const MaxProviderFailures = 10
+
 const (
 	ProviderClientFamilyClaudeCode = "claude_code"
 	ProviderClientFamilyCodex      = "codex"
@@ -79,8 +82,15 @@ type ProviderGroupChannel struct {
 	RouteTypes      string `json:"route_types" gorm:"type:text"`
 	Enabled         bool   `json:"enabled" gorm:"default:true;index"`
 	SortOrder       int    `json:"sort_order" gorm:"default:0;index"`
-	CreatedTime     int64  `json:"created_time" gorm:"bigint"`
-	UpdatedTime     int64  `json:"updated_time" gorm:"bigint"`
+	// MaxConcurrency sends this group's requests to the next provider while the
+	// channel already has that many requests in flight. 0 means unlimited.
+	MaxConcurrency int `json:"max_concurrency" gorm:"default:0"`
+	// MaxFailures is how many failed attempts, upstream 429 included, one request
+	// makes on this provider before switching to the next one. 0 keeps the default
+	// policy: the first failure switches and an upstream 429 is returned as is.
+	MaxFailures int   `json:"max_failures" gorm:"default:0"`
+	CreatedTime int64 `json:"created_time" gorm:"bigint"`
+	UpdatedTime int64 `json:"updated_time" gorm:"bigint"`
 }
 
 type ProviderGroupAutoRule struct {
@@ -715,6 +725,12 @@ func ApplyProviderGroupConfiguration(id int, update ProviderGroupConfigurationUp
 			}
 			if _, exists := seenChannel[item.ChannelId]; exists {
 				return nil, fmt.Errorf("duplicate channel id in membership: %d", item.ChannelId)
+			}
+			if item.MaxConcurrency < 0 {
+				return nil, fmt.Errorf("max concurrency must not be negative: channel %d", item.ChannelId)
+			}
+			if item.MaxFailures < 0 || item.MaxFailures > MaxProviderFailures {
+				return nil, fmt.Errorf("max failures must be between 0 and %d: channel %d", MaxProviderFailures, item.ChannelId)
 			}
 			seenChannel[item.ChannelId] = struct{}{}
 			channelIDs = append(channelIDs, item.ChannelId)

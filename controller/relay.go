@@ -226,6 +226,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 	relayInfo.RetryIndex = 0
 	relayInfo.LastError = nil
+	defer service.ReleaseChannelConcurrency(c)
 
 	exhaustedRetryableChannels := false
 	for {
@@ -291,21 +292,23 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			retriedAfter429WithinChannel = true
 			t429Retry++
 		}
+		service.ReleaseChannelConcurrency(c)
 
 		if len(retryParam.AllowedGroups) == 0 && len(relayInfo.SubscriptionProviderGroups) > 0 {
 			retryParam.AllowedGroups = append([]string(nil), relayInfo.SubscriptionProviderGroups...)
 		}
-		if retriedAfter429WithinChannel {
-			if shouldContinueAfterUpstreamRateLimit(c, channel, newAPIError) {
-				continue
-			}
-			break
-		}
 		if shouldContinueAfterUpstreamRateLimit(c, channel, newAPIError) {
 			continue
 		}
+		failureLimit := retryParam.CountChannelFailure(channel.Id)
+		if retriedAfter429WithinChannel && failureLimit == 0 {
+			break
+		}
 		remainingRetries := retryParam.RemainingRetries()
 		retryableErr := shouldRetry(c, newAPIError, remainingRetries)
+		if isTooManyRequestsError(newAPIError) && failureLimit > 0 && !types.IsSkipRetryError(newAPIError) {
+			retryableErr = canRetryAfterTooManyRequests(c, remainingRetries)
+		}
 		if !retryableErr {
 			if remainingRetries <= 0 && isRetryableChannelFailure(newAPIError) {
 				exhaustedRetryableChannels = true
@@ -410,7 +413,10 @@ func fastTokenCountMetaForPricing(request dto.Request) *types.TokenCountMeta {
 }
 
 func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service.RetryParam) (*model.Channel, *types.NewAPIError) {
-	if info.ChannelMeta == nil {
+	// The first attempt uses the distributor's channel unless it turned out to be at
+	// a limit; a token pinned to one channel has nowhere else to go.
+	_, specificChannel := c.Get("specific_channel_id")
+	if info.ChannelMeta == nil && (specificChannel || !retryParam.IsChannelExcluded(c.GetInt("channel_id"))) {
 		autoBan := c.GetBool("auto_ban")
 		autoBanInt := 1
 		if !autoBan {
@@ -523,7 +529,15 @@ func tryAcquireSelectedChannelSlot(c *gin.Context, channel *model.Channel) bool 
 	if service.IsChannelRateLimited(channel.Id) {
 		return false
 	}
-	return service.TryAcquireChannelSlot(channel.Id, selectedChannelRateLimitRPM(c, channel))
+	if !service.TryAcquireChannelConcurrency(c, channel.Id) {
+		logger.LogInfo(c, fmt.Sprintf("channel #%d reached its concurrency limit", channel.Id))
+		return false
+	}
+	if !service.TryAcquireChannelSlot(channel.Id, selectedChannelRateLimitRPM(c, channel)) {
+		service.ReleaseChannelConcurrency(c)
+		return false
+	}
+	return true
 }
 
 func selectedChannelRateLimitRPM(c *gin.Context, channel *model.Channel) int {
@@ -668,6 +682,15 @@ func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) b
 		return false
 	}
 	return operation_setting.ShouldRetryByStatusCode(code)
+}
+
+// canRetryAfterTooManyRequests applies to providers with a failure limit, whose
+// upstream 429 counts as a failure instead of being returned to the client.
+func canRetryAfterTooManyRequests(c *gin.Context, retryTimes int) bool {
+	if _, ok := c.Get("specific_channel_id"); ok {
+		return false
+	}
+	return retryTimes > 0 && !service.ShouldSkipRetryAfterChannelAffinityFailure(c)
 }
 
 func isRetryableChannelFailure(openaiErr *types.NewAPIError) bool {
@@ -880,6 +903,7 @@ func RelayTask(c *gin.Context) {
 		Retry:         common.GetPointer(0),
 		AllowedGroups: relayInfo.SubscriptionProviderGroups,
 	}
+	defer service.ReleaseChannelConcurrency(c)
 
 	for {
 		if retryParam.GetRetry() > common.RetryTimes {
@@ -955,20 +979,24 @@ func RelayTask(c *gin.Context) {
 		if taskErr == nil {
 			break
 		}
+		service.ReleaseChannelConcurrency(c)
 
-		if retriedAfter429WithinChannel {
-			if shouldContinueAfterTaskUpstreamRateLimit(c, channel, taskErr) {
-				continue
-			}
-			break
-		}
 		if shouldContinueAfterTaskUpstreamRateLimit(c, channel, taskErr) {
 			continue
+		}
+		failureLimit := retryParam.CountChannelFailure(channel.Id)
+		if retriedAfter429WithinChannel && failureLimit == 0 {
+			break
 		}
 		if len(retryParam.AllowedGroups) == 0 && len(relayInfo.SubscriptionProviderGroups) > 0 {
 			retryParam.AllowedGroups = append([]string(nil), relayInfo.SubscriptionProviderGroups...)
 		}
-		if !shouldRetryTaskRelay(c, channel.Id, taskErr, retryParam.RemainingRetries()) {
+		remainingRetries := retryParam.RemainingRetries()
+		retryableErr := shouldRetryTaskRelay(c, channel.Id, taskErr, remainingRetries)
+		if isTooManyRequestsTaskError(taskErr) && !taskErr.LocalError && failureLimit > 0 {
+			retryableErr = canRetryAfterTooManyRequests(c, remainingRetries)
+		}
+		if !retryableErr {
 			break
 		}
 		service.PrepareRetryAfterChannelFailure(retryParam, channel)

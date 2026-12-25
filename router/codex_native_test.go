@@ -343,6 +343,32 @@ func TestCodexNativeGatewayResponses(t *testing.T) {
 	assert.EqualValues(t, 7, calls.Load())
 }
 
+// enableFreeResponsesRelay adds what a full relay needs on top of nativeRouter:
+// the log table, a zero price for gpt-6-sol, and the channel cache.
+func enableFreeResponsesRelay(t *testing.T) {
+	t.Helper()
+	previousLog := model.LOG_DB
+	model.LOG_DB = model.DB
+	t.Cleanup(func() { model.LOG_DB = previousLog })
+	require.NoError(t, model.DB.AutoMigrate(&model.Log{}))
+	configJSON, policyJSON := `{"schema_version":1,"mode":"per-request","price":0}`, `{"schema_version":1}`
+	previousPricing := pricingruntime.Global.SwapForTest(&pricingruntime.PricingGeneration{
+		Revision: 1, OfficialSnapshotID: "test", BuiltFromInputsHash: "test",
+		ExactAliases: map[string]string{}, PatternAliases: []pricingruntime.AliasBinding{},
+		Prices: map[string]pricingruntime.ResolvedPrice{"gpt-6-sol": {
+			CanonicalModelID: "gpt-6-sol", Authority: pricingruntime.AuthorityOfficial,
+			ConfigJSON: configJSON, ConfigHash: fmt.Sprintf("%x", sha256.Sum256([]byte(configJSON))),
+		}},
+		ModifierPolicies: map[string]pricingruntime.ModifierPolicy{model.BillingModifierPolicyKeyDefault: {
+			PolicyKey: model.BillingModifierPolicyKeyDefault, SchemaVersion: 1,
+			PolicyJSON: policyJSON, PolicyHash: fmt.Sprintf("%x", sha256.Sum256([]byte(policyJSON))),
+		}},
+	})
+	t.Cleanup(func() { pricingruntime.Global.RestoreForTest(previousPricing) })
+	common.MemoryCacheEnabled = true
+	model.InitChannelCache()
+}
+
 func TestResponsesRetryUsesCurrentBodyLength(t *testing.T) {
 	var attempts []string
 	const body = `{"model":"gpt-6-sol","input":"describe the clip","stream":false,"client_only_field":"dropped by conversion, kept by pass-through"}`
@@ -373,26 +399,7 @@ func TestResponsesRetryUsesCurrentBodyLength(t *testing.T) {
 	require.NoError(t, model.DB.Model(&model.Ability{}).Where("channel_id = ?", 17).Update("priority", priority).Error)
 	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", 17).Update("priority", priority).Error)
 
-	previousLog := model.LOG_DB
-	model.LOG_DB = model.DB
-	t.Cleanup(func() { model.LOG_DB = previousLog })
-	require.NoError(t, model.DB.AutoMigrate(&model.Log{}))
-	common.MemoryCacheEnabled = true
-	model.InitChannelCache()
-	configJSON, policyJSON := `{"schema_version":1,"mode":"per-request","price":0}`, `{"schema_version":1}`
-	previousPricing := pricingruntime.Global.SwapForTest(&pricingruntime.PricingGeneration{
-		Revision: 1, OfficialSnapshotID: "test", BuiltFromInputsHash: "test",
-		ExactAliases: map[string]string{}, PatternAliases: []pricingruntime.AliasBinding{},
-		Prices: map[string]pricingruntime.ResolvedPrice{"gpt-6-sol": {
-			CanonicalModelID: "gpt-6-sol", Authority: pricingruntime.AuthorityOfficial,
-			ConfigJSON: configJSON, ConfigHash: fmt.Sprintf("%x", sha256.Sum256([]byte(configJSON))),
-		}},
-		ModifierPolicies: map[string]pricingruntime.ModifierPolicy{model.BillingModifierPolicyKeyDefault: {
-			PolicyKey: model.BillingModifierPolicyKeyDefault, SchemaVersion: 1,
-			PolicyJSON: policyJSON, PolicyHash: fmt.Sprintf("%x", sha256.Sum256([]byte(policyJSON))),
-		}},
-	})
-	t.Cleanup(func() { pricingruntime.Global.RestoreForTest(previousPricing) })
+	enableFreeResponsesRelay(t)
 
 	response := postNative(engine, "owner", "/v1/responses", body)
 	assert.Equal(t, http.StatusOK, response.Code, response.Body.String())

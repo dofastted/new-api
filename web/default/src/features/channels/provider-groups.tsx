@@ -72,6 +72,7 @@ import { getChannels, searchChannels } from '@/features/channels/api'
 import { NumericSpinnerInput } from '@/features/channels/components/numeric-spinner-input'
 import { CHANNEL_TYPES } from '@/features/channels/constants'
 import {
+  MAX_PROVIDER_FAILURES,
   PROVIDER_GROUP_STATUS,
   createProviderGroup,
   deleteProviderGroup,
@@ -93,6 +94,8 @@ type MembershipState = {
   enabled: boolean
   priority: number
   weight: number
+  maxConcurrency: number
+  maxFailures: number
   sortOrder: number
   channel: ProviderGroupChannelInfo
 }
@@ -158,6 +161,8 @@ function buildMembershipState(
       enabled: member.enabled,
       priority: member.priority ?? 0,
       weight: member.weight ?? 0,
+      maxConcurrency: member.max_concurrency,
+      maxFailures: member.max_failures,
       sortOrder: index,
       channel: member.channel,
     }
@@ -174,6 +179,8 @@ function membershipSnapshot(
       id: Number(id),
       priority: value.priority,
       weight: value.weight,
+      maxConcurrency: value.maxConcurrency,
+      maxFailures: value.maxFailures,
       sortOrder: value.sortOrder,
     }))
     .sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id)
@@ -826,6 +833,8 @@ function ProviderGroupDetail({
             route_types: '',
             enabled: true,
             sort_order: index,
+            max_concurrency: state?.maxConcurrency ?? 0,
+            max_failures: state?.maxFailures ?? 0,
           }
         })
       }
@@ -964,6 +973,8 @@ function ProviderGroupDetail({
           enabled: true,
           priority: appendPriority,
           weight: current[channelId]?.weight ?? 0,
+          maxConcurrency: current[channelId]?.maxConcurrency ?? 0,
+          maxFailures: current[channelId]?.maxFailures ?? 0,
           sortOrder: orderedIds.length - 1,
           channel: {
             id: channel.id,
@@ -1174,6 +1185,11 @@ function ProviderGroupDetail({
                     count: selectedChannels.length,
                   })}
                 </p>
+                <p className='text-muted-foreground text-xs'>
+                  {t(
+                    'A request moves to the next provider once this one reaches its concurrency limit or fails the set number of times for that request. 0 means no concurrency limit and the default retry policy.'
+                  )}
+                </p>
               </div>
 
               <div ref={addProviderInputRef}>
@@ -1243,6 +1259,33 @@ function ProviderGroupDetail({
                             ID {channel.id} · {getChannelTypeLabel(channel)} ·{' '}
                             {parseModelCount(channel.models)} {t('model(s)')}
                           </div>
+                        </div>
+                        <div className='flex flex-wrap items-center gap-2'>
+                          <label className='flex items-center gap-1 text-[11px]'>
+                            <span className='text-muted-foreground'>
+                              {t('Concurrency limit')}
+                            </span>
+                            <NumericSpinnerInput
+                              value={membership[channel.id]?.maxConcurrency}
+                              onChange={(maxConcurrency) =>
+                                updateMembership(channel.id, { maxConcurrency })
+                              }
+                              min={0}
+                            />
+                          </label>
+                          <label className='flex items-center gap-1 text-[11px]'>
+                            <span className='text-muted-foreground'>
+                              {t('Failures before switching')}
+                            </span>
+                            <NumericSpinnerInput
+                              value={membership[channel.id]?.maxFailures}
+                              onChange={(maxFailures) =>
+                                updateMembership(channel.id, { maxFailures })
+                              }
+                              min={0}
+                              max={MAX_PROVIDER_FAILURES}
+                            />
+                          </label>
                         </div>
                         {advancedTiersOpen && (
                           <div className='flex flex-wrap items-center gap-2'>

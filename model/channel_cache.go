@@ -22,7 +22,15 @@ type cachedAbility struct {
 }
 
 var group2model2abilities map[string]map[string][]cachedAbility // enabled abilities
-var channelsIDM map[int]*Channel                                // all channels include disabled
+// ProviderChannelLimits is when a provider group stops using one of its channels
+// for a request and moves on to the next one. Zero values set no limit.
+type ProviderChannelLimits struct {
+	MaxConcurrency int
+	MaxFailures    int
+}
+
+var group2channelLimits map[string]map[int]ProviderChannelLimits // memberships with a limit set
+var channelsIDM map[int]*Channel                                 // all channels include disabled
 // channel2advancedCustomConfig caches parsed Advanced Custom (type 58) configs so
 // path-aware selection avoids re-parsing JSON per request. Refreshed on full sync.
 var channel2advancedCustomConfig map[int]*dto.AdvancedCustomConfig
@@ -80,8 +88,21 @@ func InitChannelCache() {
 		}
 	}
 
+	newGroup2channelLimits := make(map[string]map[int]ProviderChannelLimits)
+	if providerGroupTableReady(&ProviderGroupChannel{}) {
+		var limitedMembers []ProviderGroupChannel
+		DB.Where("max_concurrency > 0 OR max_failures > 0").Find(&limitedMembers)
+		for _, member := range limitedMembers {
+			if newGroup2channelLimits[member.GroupName] == nil {
+				newGroup2channelLimits[member.GroupName] = make(map[int]ProviderChannelLimits)
+			}
+			newGroup2channelLimits[member.GroupName][member.ChannelId] = member.limits()
+		}
+	}
+
 	channelSyncLock.Lock()
 	group2model2abilities = newGroup2model2abilities
+	group2channelLimits = newGroup2channelLimits
 	for i, channel := range newChannelId2channel {
 		if channel.ChannelInfo.IsMultiKey {
 			channel.Keys = channel.GetKeys()
@@ -98,6 +119,24 @@ func InitChannelCache() {
 	channel2advancedCustomConfig = newChannel2advancedCustomConfig
 	channelSyncLock.Unlock()
 	common.SysLog("channels synced from database")
+}
+
+func (member ProviderGroupChannel) limits() ProviderChannelLimits {
+	return ProviderChannelLimits{MaxConcurrency: member.MaxConcurrency, MaxFailures: member.MaxFailures}
+}
+
+func GetProviderChannelLimits(group string, channelID int) ProviderChannelLimits {
+	if common.MemoryCacheEnabled {
+		channelSyncLock.RLock()
+		defer channelSyncLock.RUnlock()
+		return group2channelLimits[group][channelID]
+	}
+	if !providerGroupTableReady(&ProviderGroupChannel{}) {
+		return ProviderChannelLimits{}
+	}
+	var member ProviderGroupChannel
+	DB.Where("group_name = ? AND channel_id = ?", group, channelID).Limit(1).Find(&member)
+	return member.limits()
 }
 
 func SyncChannelCache(frequency int) {

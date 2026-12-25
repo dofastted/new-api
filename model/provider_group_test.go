@@ -697,6 +697,47 @@ func TestApplyProviderGroupConfigurationUpdatesMetadataAndMembersAtomically(t *t
 	assert.Equal(t, "cfg-group", channelB.Group)
 }
 
+func TestApplyProviderGroupConfigurationSavesProviderLimits(t *testing.T) {
+	clearProviderGroupTestTables(t)
+	memoryCache := common.MemoryCacheEnabled
+	t.Cleanup(func() {
+		common.MemoryCacheEnabled = memoryCache
+		InitChannelCache()
+	})
+	common.MemoryCacheEnabled = true
+
+	channel := Channel{Id: 9612, Type: 1, Key: "sk-a", Status: common.ChannelStatusEnabled, Name: "channel-a", Models: "gpt-5.5", Group: "limit-group"}
+	require.NoError(t, DB.Create(&ProviderGroup{Id: 9611, Name: "limit-group", DisplayName: "limit-group", Status: ProviderGroupStatusEnabled, UsageRatio: 1}).Error)
+	require.NoError(t, DB.Create(&channel).Error)
+
+	result, err := ApplyProviderGroupConfiguration(9611, ProviderGroupConfigurationUpdate{
+		Members: &[]ProviderGroupChannel{{ChannelId: 9612, MaxConcurrency: 100, MaxFailures: 2}},
+	})
+	require.NoError(t, err)
+	require.Len(t, result.Members, 1)
+	assert.Equal(t, 100, result.Members[0].MaxConcurrency)
+	assert.Equal(t, 2, result.Members[0].MaxFailures)
+
+	// Editing the channel itself resyncs its memberships and must keep the limits.
+	require.NoError(t, SyncProviderGroupChannelsForChannel(channel))
+	InitChannelCache()
+	want := ProviderChannelLimits{MaxConcurrency: 100, MaxFailures: 2}
+	assert.Equal(t, want, GetProviderChannelLimits("limit-group", 9612))
+	assert.Equal(t, ProviderChannelLimits{}, GetProviderChannelLimits("other-group", 9612))
+	common.MemoryCacheEnabled = false
+	assert.Equal(t, want, GetProviderChannelLimits("limit-group", 9612))
+
+	for _, invalid := range []ProviderGroupChannel{
+		{ChannelId: 9612, MaxConcurrency: -1},
+		{ChannelId: 9612, MaxFailures: -1},
+		{ChannelId: 9612, MaxFailures: MaxProviderFailures + 1},
+	} {
+		_, err := ApplyProviderGroupConfiguration(9611, ProviderGroupConfigurationUpdate{Members: &[]ProviderGroupChannel{invalid}})
+		assert.Error(t, err)
+	}
+	assert.Equal(t, want, GetProviderChannelLimits("limit-group", 9612))
+}
+
 func TestApplyProviderGroupConfigurationRejectsInvalidStatusWithoutPartialWrite(t *testing.T) {
 	clearProviderGroupTestTables(t)
 

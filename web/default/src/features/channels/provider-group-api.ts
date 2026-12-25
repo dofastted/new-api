@@ -23,6 +23,8 @@ export const PROVIDER_GROUP_STATUS = {
   enabled: 1,
 } as const
 
+export const MAX_PROVIDER_FAILURES = 10
+
 export const PROVIDER_ROUTE_TYPES = [
   'completions',
   'responses',
@@ -56,6 +58,10 @@ export type ProviderGroupChannel = {
   route_types: string
   enabled: boolean
   sort_order: number
+  /** Requests in flight before the group moves on; 0 means unlimited. */
+  max_concurrency: number
+  /** Failed attempts per request before switching; 0 keeps the default policy. */
+  max_failures: number
   created_time?: number
   updated_time?: number
 }
