@@ -25,6 +25,14 @@ type RetryParam struct {
 	AllowedGroups         []string
 	FallbackToAllGroups   bool
 	resetNextTry          bool
+	channelFailures       map[int]int
+	// repeatChannelID is the channel the next attempt stays on because it has not
+	// used up its group's failure limit; 0 selects a channel as usual.
+	repeatChannelID int
+	// Where the auto walk stood when it first skipped a rate-limited channel, so
+	// waiting for a slot reconsiders the groups passed since then.
+	limitedAutoCursor   int
+	limitedAutoFallback bool
 }
 
 func (p *RetryParam) GetRetry() int {
@@ -44,6 +52,10 @@ func (p *RetryParam) RemainingRetries() int {
 		return 0
 	}
 	remaining := common.RetryTimes - p.GetRetry()
+	if p.repeatChannelID != 0 {
+		// Repeating a provider is not a switch, so it has its own allowance.
+		remaining++
+	}
 	if p.TokenGroup != "auto" {
 		return remaining
 	}
@@ -96,6 +108,22 @@ func (p *RetryParam) ResetRetryNextTry() {
 	p.resetNextTry = true
 }
 
+// CountChannelFailure counts a failed attempt on the channel and decides whether
+// the next attempt stays on it. It returns the failure limit the selected provider
+// group sets for the channel; 0 means none is set and the first failure switches.
+func (p *RetryParam) CountChannelFailure(channelID int) int {
+	limit := model.GetProviderChannelLimits(selectedProviderGroup(p.Ctx), channelID).MaxFailures
+	if p.channelFailures == nil {
+		p.channelFailures = make(map[int]int)
+	}
+	p.channelFailures[channelID]++
+	p.repeatChannelID = 0
+	if p.channelFailures[channelID] < limit && !model.IsChannelCircuitOpen(channelID) {
+		p.repeatChannelID = channelID
+	}
+	return limit
+}
+
 func (p *RetryParam) ExcludeChannel(channelID int) {
 	p.ExcludeFailedChannel(channelID)
 }
@@ -117,6 +145,10 @@ func (p *RetryParam) ExcludeRateLimitedChannel(channelID int) bool {
 	}
 	if p.RateLimitedChannelIds == nil {
 		p.RateLimitedChannelIds = make(map[int]struct{})
+		if p.TokenGroup == "auto" {
+			p.limitedAutoCursor = autoGroupCursor(p.Ctx)
+			p.limitedAutoFallback = autoFallbackActive(p.Ctx)
+		}
 	}
 	p.RateLimitedChannelIds[channelID] = struct{}{}
 	p.syncExcludedChannelIds()
@@ -126,6 +158,10 @@ func (p *RetryParam) ExcludeRateLimitedChannel(channelID int) bool {
 func (p *RetryParam) ResetRateLimitedChannelExclusions() {
 	if p == nil {
 		return
+	}
+	if p.TokenGroup == "auto" && p.RateLimitedChannelIds != nil {
+		setAutoGroupCursor(p.Ctx, p.limitedAutoCursor)
+		common.SetContextKey(p.Ctx, constant.ContextKeyAutoGroupFallback, p.limitedAutoFallback)
 	}
 	p.RateLimitedChannelIds = nil
 	p.syncExcludedChannelIds()
@@ -200,6 +236,14 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 	var err error
 	selectGroup := param.TokenGroup
 	userGroup := common.GetContextKeyString(param.Ctx, constant.ContextKeyUserGroup)
+
+	if repeatID := param.repeatChannelID; repeatID != 0 {
+		param.repeatChannelID = 0
+		channel, err = model.CacheGetChannel(repeatID)
+		if err == nil && channel.Status == common.ChannelStatusEnabled {
+			return channel, selectedProviderGroup(param.Ctx), nil
+		}
+	}
 
 	if param.TokenGroup == "auto" {
 		autoGroups := GetRequestAutoGroup(param.Ctx, userGroup)
@@ -306,8 +350,9 @@ func resetAutoGroupRetryState(param *RetryParam) {
 	setAutoGroupCursor(param.Ctx, 0)
 }
 
-// PrepareRetryAfterChannelFailure excludes the failed channel and keeps an auto
-// token's ordered walk moving: while the current provider group has retries
+// PrepareRetryAfterChannelFailure leaves a channel that CountChannelFailure keeps
+// selectable, and otherwise excludes the failed channel and keeps an auto token's
+// ordered walk moving: while the current provider group has retries
 // left the next attempt takes its next channel, and once that budget is spent
 // the cursor moves past the group and the budget starts again on the next one.
 // The group is looked up in the chain the walk is actually on, so a group the
@@ -316,6 +361,10 @@ func resetAutoGroupRetryState(param *RetryParam) {
 // the relay loop's own guard ended the request mid-walk.
 func PrepareRetryAfterChannelFailure(param *RetryParam, channel *model.Channel) {
 	if param == nil || channel == nil {
+		return
+	}
+	if param.repeatChannelID == channel.Id {
+		param.ResetRetryNextTry()
 		return
 	}
 	param.ExcludeChannel(channel.Id)
