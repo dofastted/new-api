@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -112,6 +113,10 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 					c.Set("image_generation_call_size", streamResponse.Response.GetSize())
 				}
 			}
+		case "response.failed", "response.error", "error":
+			// The event is already forwarded and the HTTP status is sent, so only record it:
+			// without this a failed turn is logged as a normal EOF.
+			sr.Error(responsesStreamFailure(streamResponse, data))
 		case "response.output_text.delta":
 			// 处理输出文本
 			responseTextBuilder.WriteString(streamResponse.Delta)
@@ -147,4 +152,36 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 
 	return usage, nil
+}
+
+// responsesStreamFailure reads the upstream error out of a failed Responses stream event.
+// The details sit in response.error, in error, or at the top level, often without a type.
+func responsesStreamFailure(event dto.ResponsesStreamResponse, data string) error {
+	var oaiErr *types.OpenAIError
+	if event.Response != nil {
+		oaiErr = event.Response.GetOpenAIError()
+	}
+	if oaiErr == nil {
+		var body struct {
+			Error   any    `json:"error"`
+			Code    any    `json:"code"`
+			Message string `json:"message"`
+		}
+		if err := common.UnmarshalJsonStr(data, &body); err != nil {
+			return fmt.Errorf("%s: %w", event.Type, err)
+		}
+		oaiErr = dto.GetOpenAIError(body.Error)
+		if oaiErr == nil {
+			oaiErr = &types.OpenAIError{Code: body.Code, Message: body.Message}
+		}
+	}
+
+	parts := []string{event.Type}
+	if code := common.Interface2String(oaiErr.Code); code != "" {
+		parts = append(parts, code)
+	}
+	if oaiErr.Message != "" {
+		parts = append(parts, oaiErr.Message)
+	}
+	return errors.New(strings.Join(parts, ": "))
 }
