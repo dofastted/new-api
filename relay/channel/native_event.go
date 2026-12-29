@@ -6,14 +6,23 @@ import "bytes"
 // oversized event, even if its terminating CRLF is split across reads.
 const maxObservedBytes = 1 << 20
 
+type observationIssues uint8
+
+const (
+	observationGap observationIssues = 1 << iota
+	observationOversize
+	observationDecode
+	observationPanic
+)
+
 type eventParser struct {
 	line, data                 []byte
 	event                      string
 	skip, hasLine, cr, started bool
 }
 
-func (p *eventParser) feed(chunk []byte, observe func(string, []byte) error) bool {
-	ok := true
+func (p *eventParser) feed(chunk []byte, observe func(string, []byte) error) observationIssues {
+	var issues observationIssues
 	for len(chunk) > 0 {
 		if p.cr {
 			p.cr = false
@@ -31,7 +40,7 @@ func (p *eventParser) feed(chunk []byte, observe func(string, []byte) error) boo
 			p.hasLine = true
 			if len(p.data)+len(p.line)+n > maxObservedBytes {
 				p.skip = true
-				ok = false
+				issues |= observationOversize
 			}
 			if !p.skip {
 				p.line = append(p.line, chunk[:n]...)
@@ -46,7 +55,7 @@ func (p *eventParser) feed(chunk []byte, observe func(string, []byte) error) boo
 			if !p.skip && len(p.data) > 0 {
 				data := p.data[:len(p.data)-1]
 				if len(data) > 0 && !bytes.Equal(data, []byte("[DONE]")) && observe(p.event, data) != nil {
-					ok = false
+					issues |= observationDecode
 				}
 			}
 			p.data = p.data[:0]
@@ -71,5 +80,5 @@ func (p *eventParser) feed(chunk []byte, observe func(string, []byte) error) boo
 		p.hasLine = false
 		p.line = p.line[:0]
 	}
-	return ok
+	return issues
 }
