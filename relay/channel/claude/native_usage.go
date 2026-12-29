@@ -34,6 +34,7 @@ func newNativeUsage(c *gin.Context, info *relaycommon.RelayInfo) (func(string, [
 		if r.Type == "" {
 			r.Type = event
 		}
+		observeClaudeStreamSearch(c, &r)
 		if r.Type == "message_start" && r.Message != nil && r.Message.Model != "" {
 			info.UpstreamModelName = r.Message.Model
 		}
