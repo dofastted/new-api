@@ -12,22 +12,29 @@ BG_STATE_DIR=${BG_STATE_DIR:-/var/lib/newapi-bluegreen}
 BG_STATE_FILE="$BG_STATE_DIR/state"
 BG_LOCK_FILE="$BG_STATE_DIR/lock"
 BG_OPERATION_DIR="$BG_STATE_DIR/operations"
+BG_DRAIN_STATUS_DIR=${BG_DRAIN_STATUS_DIR:-$BG_STATE_DIR/drain-status}
 BG_COMPOSE_PROJECT=${BG_COMPOSE_PROJECT:-newapi-bluegreen}
 BG_COMPOSE_FILE=${BG_COMPOSE_FILE:-compose.bluegreen.yml}
 BG_SERVICE=${BG_SERVICE:-newapi-app}
 BG_CONTAINER_PREFIX=${BG_CONTAINER_PREFIX:-newapi-bluegreen}
 BG_BLUE_PORT=${BG_BLUE_PORT:-3001}
 BG_GREEN_PORT=${BG_GREEN_PORT:-3002}
+BG_BIND_ADDRESS=${BG_BIND_ADDRESS:-127.0.0.1}
 BG_HEALTH_PATH=${BG_HEALTH_PATH:-/api/status}
 BG_HEALTH_TIMEOUT=${BG_HEALTH_TIMEOUT:-120}
 BG_DRAIN_TIMEOUT=${BG_DRAIN_TIMEOUT:-900}
 BG_DRAIN_STABLE_SECONDS=${BG_DRAIN_STABLE_SECONDS:-3}
+BG_DRAIN_STATUS_MAX_AGE=${BG_DRAIN_STATUS_MAX_AGE:-2}
 BG_STOP_TIMEOUT=${BG_STOP_TIMEOUT:-12}
 BG_SHUTDOWN_TIMEOUT_SECONDS=${BG_SHUTDOWN_TIMEOUT_SECONDS:-9}
 BG_SHUTDOWN_CANCEL_AFTER_SECONDS=${BG_SHUTDOWN_CANCEL_AFTER_SECONDS:-4}
+BG_SHUTDOWN_FLUSH_RESERVE_SECONDS=${BG_SHUTDOWN_FLUSH_RESERVE_SECONDS:-2}
 BG_LEGACY_FLUSH_WAIT=${BG_LEGACY_FLUSH_WAIT:-8}
 BG_LEADER_GATE_FILE=${BG_LEADER_GATE_FILE:-$BG_STATE_DIR/leader-active}
 BG_LEADER_WAIT_TIMEOUT=${BG_LEADER_WAIT_TIMEOUT:-30}
+BG_BLUE_NODE_NAME=${BG_BLUE_NODE_NAME:-newapi-blue}
+BG_GREEN_NODE_NAME=${BG_GREEN_NODE_NAME:-newapi-green}
+BG_NGINX_UPSTREAM_HOST=${BG_NGINX_UPSTREAM_HOST:-127.0.0.1}
 BG_NGINX_TEST_COMMAND=${BG_NGINX_TEST_COMMAND:-nginx -t}
 BG_NGINX_RELOAD_COMMAND=${BG_NGINX_RELOAD_COMMAND:-nginx -s reload}
 
@@ -72,6 +79,8 @@ load_state() {
   GREEN_IMAGE=$(state_get green_image)
   BLUE_IMAGE_ID=$(state_get blue_image_id)
   GREEN_IMAGE_ID=$(state_get green_image_id)
+  BLUE_NODE_NAME=$(state_get blue_node_name)
+  GREEN_NODE_NAME=$(state_get green_node_name)
   BLUE_DRAIN_STATUS=$(state_get blue_drain_status)
   GREEN_DRAIN_STATUS=$(state_get green_drain_status)
   CANDIDATE_COLOR=$(state_get candidate_color)
@@ -98,6 +107,8 @@ blue_image=$BLUE_IMAGE
 green_image=$GREEN_IMAGE
 blue_image_id=$BLUE_IMAGE_ID
 green_image_id=$GREEN_IMAGE_ID
+blue_node_name=$BLUE_NODE_NAME
+green_node_name=$GREEN_NODE_NAME
 blue_drain_status=$BLUE_DRAIN_STATUS
 green_drain_status=$GREEN_DRAIN_STATUS
 candidate_color=$CANDIDATE_COLOR
@@ -121,7 +132,7 @@ port_for() {
 }
 
 drain_status_file() {
-  printf '%s/drain-%s.status\n' "$BG_STATE_DIR" "$1"
+  printf '%s/drain-%s.status\n' "$BG_DRAIN_STATUS_DIR" "$1"
 }
 
 image_for() {
@@ -140,6 +151,36 @@ container_image_id() {
   docker inspect --format '{{.Image}}' "$1"
 }
 
+container_node_name() {
+  local container=$1 configured
+  configured=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$container" 2>/dev/null |
+    sed -nE 's/^NODE_NAME=(.*)$/\1/p' | head -n1)
+  if [[ -n $configured ]]; then
+    printf '%s\n' "$configured"
+    return 0
+  fi
+  docker inspect --format '{{.Config.Hostname}}' "$container"
+}
+
+node_name_for() {
+  if [[ $1 == blue ]]; then printf '%s\n' "$BG_BLUE_NODE_NAME"; else printf '%s\n' "$BG_GREEN_NODE_NAME"; fi
+}
+
+validate_node_names() {
+  local active_name other_name
+  if [[ $ACTIVE_COLOR == blue ]]; then
+    active_name=${BLUE_NODE_NAME:-}
+    other_name=${GREEN_NODE_NAME:-}
+  else
+    active_name=${GREEN_NODE_NAME:-}
+    other_name=${BLUE_NODE_NAME:-}
+  fi
+  [[ -n $active_name ]] || die "NODE_NAME is missing for active color $ACTIVE_COLOR"
+  if [[ -n $other_name && $active_name == "$other_name" ]]; then
+    die 'blue and green instances must use different NODE_NAME values'
+  fi
+}
+
 set_color_value() {
   local color=$1 field=$2 value=$3
   case "$color:$field" in
@@ -151,6 +192,8 @@ set_color_value() {
     green:image) GREEN_IMAGE=$value ;;
     blue:image_id) BLUE_IMAGE_ID=$value ;;
     green:image_id) GREEN_IMAGE_ID=$value ;;
+    blue:node_name) BLUE_NODE_NAME=$value ;;
+    green:node_name) GREEN_NODE_NAME=$value ;;
     blue:drain_status) BLUE_DRAIN_STATUS=$value ;;
     green:drain_status) GREEN_DRAIN_STATUS=$value ;;
     *) die "invalid state field: $color:$field" ;;
@@ -176,6 +219,8 @@ initialise_state() {
   GREEN_IMAGE=
   BLUE_IMAGE_ID=
   GREEN_IMAGE_ID=
+  BLUE_NODE_NAME=
+  GREEN_NODE_NAME=
   BLUE_DRAIN_STATUS=legacy
   GREEN_DRAIN_STATUS=legacy
   set_color_value "$ACTIVE_COLOR" container "$BG_INITIAL_CONTAINER"
@@ -188,6 +233,12 @@ initialise_state() {
   local initial_image_id
   initial_image_id=$(container_image_id "$BG_INITIAL_CONTAINER") || die 'cannot read initial container image id'
   set_color_value "$ACTIVE_COLOR" image_id "$initial_image_id"
+  local initial_node_name=${BG_INITIAL_NODE_NAME:-}
+  if [[ -z $initial_node_name ]]; then
+    initial_node_name=$(container_node_name "$BG_INITIAL_CONTAINER") || die 'cannot read initial container NODE_NAME'
+  fi
+  [[ -n $initial_node_name ]] || die 'BG_INITIAL_NODE_NAME is required when the initial container has no hostname'
+  set_color_value "$ACTIVE_COLOR" node_name "$initial_node_name"
   CANDIDATE_COLOR=
   DRAINING_COLOR=
   ROLLBACK_COLOR=
@@ -199,7 +250,9 @@ initialise_state() {
     mkdir -p "$(dirname "$BG_LEADER_GATE_FILE")"
     : >"$BG_LEADER_GATE_FILE"
   fi
+  mkdir -p "$BG_DRAIN_STATUS_DIR"
   detect_drain_status "$ACTIVE_COLOR"
+  validate_node_names
   write_state
   log "initialized state with active color $ACTIVE_COLOR"
 }
@@ -221,22 +274,33 @@ run_schema_check() {
 }
 
 start_container() {
-  local color=$1 image=$2 container port desired_id actual_id status_file
+  local color=$1 image=$2 container port desired_id actual_id status_file desired_node_name actual_node_name
   container=$(container_for "$color")
   port=$(port_for "$color")
   status_file=$(drain_status_file "$color")
+  desired_node_name=$(node_name_for "$color")
   [[ -n $container ]] || die "no container name configured for $color"
   [[ -n $port ]] || die "no port configured for $color"
   [[ -n $image ]] || die "no image configured for $color"
+  set_color_value "$color" node_name "$desired_node_name"
+  validate_node_names
+  mkdir -p "$BG_DRAIN_STATUS_DIR"
   desired_id=$(docker_image_id "$image") || die "cannot inspect requested image: $image"
   set_color_value "$color" image_id "$desired_id"
   if docker inspect "$container" >/dev/null 2>&1; then
     actual_id=$(container_image_id "$container") || die "cannot inspect container image: $container"
+    actual_node_name=$(container_node_name "$container") || die "cannot inspect container NODE_NAME: $container"
     if [[ $actual_id != "$desired_id" ]]; then
       if [[ $(docker inspect --format '{{.State.Running}}' "$container") == true ]]; then
         die "running container $container has image $actual_id, expected $desired_id"
       fi
       log "removing stopped $color container with stale image: $container"
+      docker rm "$container" >/dev/null
+    elif [[ $actual_node_name != "$desired_node_name" ]]; then
+      if [[ $(docker inspect --format '{{.State.Running}}' "$container") == true ]]; then
+        die "running container $container has NODE_NAME $actual_node_name, expected $desired_node_name"
+      fi
+      log "removing stopped $color container with stale NODE_NAME: $container"
       docker rm "$container" >/dev/null
     fi
   fi
@@ -252,18 +316,22 @@ start_container() {
     export NEW_API_IMAGE=$image
     compose_prefix
     docker compose "${COMPOSE_ARGS[@]}" run -d --no-deps \
-      --name "$container" -p "127.0.0.1:${port}:3000" \
-      -v "$(dirname "$BG_LEADER_GATE_FILE"):/run/newapi-bluegreen:rw" \
-      -e NODE_TYPE=slave -e NODE_NAME="newapi-${color}" -e PORT=3000 \
+      --name "$container" -p "${BG_BIND_ADDRESS}:${port}:3000" \
+      -v "$(dirname "$BG_LEADER_GATE_FILE"):/run/newapi-bluegreen:ro" \
+      -v "$BG_DRAIN_STATUS_DIR:/run/newapi-drain:rw" \
+      -e NODE_TYPE=slave -e NODE_NAME="$desired_node_name" -e PORT=3000 \
       -e NEW_API_LEADER_ELECTION=true \
       -e NEW_API_LEADER_WAIT_FOR_HANDOVER=true \
       -e NEW_API_LEADER_ACTIVATION_FILE=/run/newapi-bluegreen/leader-active \
-      -e NEW_API_DRAIN_STATUS_FILE="/run/newapi-bluegreen/drain-${color}.status" \
+      -e NEW_API_DRAIN_STATUS_FILE="/run/newapi-drain/drain-${color}.status" \
       -e SHUTDOWN_TIMEOUT_SECONDS="$BG_SHUTDOWN_TIMEOUT_SECONDS" \
+      -e SHUTDOWN_FLUSH_RESERVE_SECONDS="$BG_SHUTDOWN_FLUSH_RESERVE_SECONDS" \
       -e SHUTDOWN_CANCEL_AFTER_SECONDS="$BG_SHUTDOWN_CANCEL_AFTER_SECONDS" "$BG_SERVICE" >/dev/null
   fi
   actual_id=$(container_image_id "$container") || die "cannot inspect started container image: $container"
   [[ $actual_id == "$desired_id" ]] || die "container $container started with unexpected image $actual_id, expected $desired_id"
+  actual_node_name=$(container_node_name "$container") || die "cannot inspect started container NODE_NAME: $container"
+  [[ $actual_node_name == "$desired_node_name" ]] || die "container $container started with NODE_NAME $actual_node_name, expected $desired_node_name"
   # Blue-green containers are stopped by this script after drain. They must not
   # restart behind the operator's back during that state transition.
   docker update --restart=no "$container" >/dev/null
@@ -345,7 +413,7 @@ activate_leader_gate() {
 
 current_nginx_port() {
   [[ -f $BG_NGINX_INCLUDE ]] || return 0
-  sed -nE 's/^server 127\.0\.0\.1:([0-9]+);$/\1/p' "$BG_NGINX_INCLUDE" | head -n1
+  sed -nE 's/^server [^:]+:([0-9]+);$/\1/p' "$BG_NGINX_INCLUDE" | head -n1
 }
 
 update_nginx() {
@@ -354,7 +422,7 @@ update_nginx() {
   temporary=$(mktemp "${BG_NGINX_INCLUDE}.tmp.XXXXXX")
   backup=$(mktemp "${BG_NGINX_INCLUDE}.bak.XXXXXX")
   if [[ -f $BG_NGINX_INCLUDE ]]; then cp -p "$BG_NGINX_INCLUDE" "$backup"; else : >"$backup"; fi
-  printf 'server 127.0.0.1:%s;\n' "$port" >"$temporary"
+  printf 'server %s:%s;\n' "$BG_NGINX_UPSTREAM_HOST" "$port" >"$temporary"
   chmod 644 "$temporary"
   if [[ -n ${BG_TEST_KILL_SCRIPT_SIGNAL:-} && ${BG_TEST_KILL_PHASE:-} == before_include ]]; then
     kill -"$BG_TEST_KILL_SCRIPT_SIGNAL" "$$"
@@ -399,7 +467,9 @@ update_nginx() {
 
 connection_count() {
   local port=$1
-  ss -Htan state established "sport = :$port" 2>/dev/null | awk 'BEGIN {count=0} $1 == "ESTAB" || $1 == "ESTABLISHED" {count++} END {print count + 0}'
+  local output
+  output=$(ss -Htan state established "sport = :$port" 2>/dev/null) || return 1
+  awk 'BEGIN {count=0} NF >= 4 {count++} END {print count + 0}' <<<"$output"
 }
 
 drain_status_for() {
@@ -412,7 +482,7 @@ detect_drain_status() {
   if [[ -r $file ]]; then
     ready=$(awk -F= '$1 == "ready" {print $2; exit}' "$file")
     active=$(awk -F= '$1 == "active" {print $2; exit}' "$file")
-    if [[ $ready == true && $active =~ ^[0-9]+$ ]]; then
+    if [[ $ready == true && $active =~ ^[0-9]+$ ]] && status_file_is_fresh "$file"; then
       set_color_value "$color" drain_status supported
       return 0
     fi
@@ -427,7 +497,16 @@ app_active_count() {
   ready=$(awk -F= '$1 == "ready" {print $2; exit}' "$file")
   active=$(awk -F= '$1 == "active" {print $2; exit}' "$file")
   [[ $ready == true && $active =~ ^[0-9]+$ ]] || return 1
+  status_file_is_fresh "$file" || return 1
   printf '%s\n' "$active"
+}
+
+status_file_is_fresh() {
+  local file=$1 updated now
+  updated=$(awk -F= '$1 == "updated_unix_seconds" {print $2; exit}' "$file")
+  [[ $updated =~ ^[0-9]+$ ]] || return 1
+  now=$(date +%s)
+  (( updated <= now && now - updated <= BG_DRAIN_STATUS_MAX_AGE ))
 }
 
 nginx_old_workers_drained() {
@@ -440,17 +519,24 @@ nginx_old_workers_drained() {
 }
 
 wait_for_drain() {
-  local color=$1 port=$2 deadline count stable=0 drain_status
+  local color=$1 port=$2 deadline count stable=0 drain_status kill_triggered=0
   drain_status=$(drain_status_for "$color")
   deadline=$((SECONDS + BG_DRAIN_TIMEOUT))
   while (( SECONDS < deadline )); do
+    if [[ -n ${BG_TEST_KILL_SCRIPT_SIGNAL:-} && ${BG_TEST_KILL_PHASE:-} == drain && $kill_triggered == 0 ]]; then
+      kill_triggered=1
+      kill -"$BG_TEST_KILL_SCRIPT_SIGNAL" "$$"
+    fi
     if [[ $drain_status == supported ]]; then
       if count=$(app_active_count "$color"); then
         log "draining $color with application active requests=$count"
-        if [[ $count == 0 ]]; then
+        if [[ $count == 0 ]] && nginx_old_workers_drained; then
           ((stable += 1))
           (( stable >= BG_DRAIN_STABLE_SECONDS )) && return 0
         else
+          if [[ $count == 0 ]]; then
+            log "application requests drained, but old Nginx workers are still active for $color"
+          fi
           stable=0
         fi
       else
@@ -458,7 +544,12 @@ wait_for_drain() {
         stable=0
       fi
     else
-      count=$(connection_count "$port")
+      if ! count=$(connection_count "$port"); then
+        log "cannot read established connections for legacy $color. Treating it as not drained"
+        stable=0
+        sleep 1
+        continue
+      fi
       log "draining legacy $color, established upstream connections=$count"
       if [[ $count == 0 ]] && nginx_old_workers_drained; then
         ((stable += 1))
@@ -578,6 +669,8 @@ deploy() {
   run_schema_check "$image"
   set_color_value "$new_color" container "${BG_CONTAINER_PREFIX}-${new_color}"
   set_color_value "$new_color" image "$image"
+  set_color_value "$new_color" node_name "$(node_name_for "$new_color")"
+  validate_node_names
   CANDIDATE_COLOR=$new_color
   write_state
   start_container "$new_color" "$image"
@@ -601,7 +694,7 @@ switch_command() {
 
 rollback() {
   recover_pending_switch
-  local target=${1:-${DRAINING_COLOR:-$ROLLBACK_COLOR}} container port image
+  local target=${1:-${DRAINING_COLOR:-$ROLLBACK_COLOR}} container port image switch_result=0
   [[ $target == blue || $target == green ]] || die 'no rollback color available'
   [[ $target != "$ACTIVE_COLOR" ]] || die "$target is already active"
   container=$(container_for "$target")
@@ -613,7 +706,16 @@ rollback() {
   detect_drain_status "$target"
   write_state
   run_smoke "$target"
-  switch_traffic "$target"
+  switch_result=0
+  switch_traffic "$target" || switch_result=$?
+  if [[ $switch_result == 0 ]]; then
+    return 0
+  fi
+  if [[ $switch_result == 2 && $ACTIVE_COLOR == "$target" ]]; then
+    log "rollback traffic is active on $target. The previous color remains available for continue-drain"
+    return 0
+  fi
+  return 1
 }
 
 continue_drain() {
@@ -668,7 +770,12 @@ status() {
     printf '%s_drain_status=%s\n' "$color" "$drain_status"
     printf '%s_status=%s\n' "$color" "$running"
     if [[ $running == running && -n $port ]]; then
-      printf '%s_connections=%s\n' "$color" "$(connection_count "$port")"
+      local connection_count_value
+      if connection_count_value=$(connection_count "$port"); then
+        printf '%s_connections=%s\n' "$color" "$connection_count_value"
+      else
+        printf '%s_connections=unavailable\n' "$color"
+      fi
       if active_count=$(app_active_count "$color"); then printf '%s_active_requests=%s\n' "$color" "$active_count"; fi
     fi
   done

@@ -21,32 +21,45 @@ environment file stay outside the public repository.
    all other private values through a private runtime env file. Both colors
    must use the same database and Redis. Set `SQL_MAX_OPEN_CONNS` and
    `SQL_MAX_IDLE_CONNS` explicitly so the two pools fit the database limit.
-   Enable `NEW_API_LEADER_ELECTION` and mount the script state directory at
-   `/run/newapi-bluegreen` so the database lease can move primary duties to the
-   candidate. The gate stays absent until the first legacy master has stopped.
+   Enable `NEW_API_LEADER_ELECTION`. Mount only the leader gate directory
+   read-only at `/run/newapi-bluegreen` and mount the separate drain status
+   directory read-write at `/run/newapi-drain`. The script state and lock
+   directory must not be mounted into New API. The gate stays absent until the
+   first legacy master has stopped.
 4. Set `NODE_TYPE=master` only on the existing color. The candidate always
    receives `NODE_TYPE=slave` from the script. The slave serves normal HTTP
    billing traffic and therefore still needs the shared database and Redis.
    Startup migrations remain master-only. Primary maintenance acquires the
    database lease before running and releases it at the beginning of shutdown.
+   Configure different stable `NODE_NAME` values for blue and green. The
+   script rejects a deployment when both colors would use the same value.
 5. Change only the two New API Nginx locations so their `proxy_pass` points to
    a named upstream. Put `include /private/path/newapi-upstream.conf;` inside
    that upstream. Preserve the existing request, WebSocket, buffering, and
    timeout directives. Do not change other sites in the shared Nginx file.
+   `BG_BIND_ADDRESS` defaults to `127.0.0.1`. Keep it when Nginx shares the
+   host namespace with the containers. If Nginx runs in another network
+   namespace, set it to a reachable bind address and set
+   `BG_NGINX_UPSTREAM_HOST` to the corresponding address written in the
+   private include.
 6. Run `nginx -t` once after this private bootstrap. The script repeats this
    check before every reload.
 
 The existing Nginx workers may retain HTTP/2, keepalive, or streaming
 connections to the old port after reload. The script never treats a fixed
 grace period as a successful drain. A current New API build publishes a
-loopback-only status file with readiness, draining state, and the number of
-active HTTP and WebSocket handlers. The script sends TERM only after that
-number has stayed at zero for `BG_DRAIN_STABLE_SECONDS`. If the file is
-missing, unreadable, or not ready, the script treats the instance as legacy
-and requires zero `ESTABLISHED` upstream connections plus no old Nginx worker
-in the shutting-down state. `TIME-WAIT` sockets are excluded. The optional
-`BG_NGINX_OLD_WORKER_CHECK_COMMAND` can provide the worker check for a custom
-Nginx process layout.
+loopback-only status file every 500 milliseconds with readiness, draining
+state, an update timestamp, and the number of active HTTP and WebSocket
+handlers. The script sends TERM only after that number has stayed at zero for
+`BG_DRAIN_STABLE_SECONDS`. A supported status file older than
+`BG_DRAIN_STATUS_MAX_AGE`, which defaults to two seconds, is treated as
+unavailable. A failed status write removes the previous file so an old
+`active=0` value cannot be reused. If the file is missing, unreadable, or not
+ready for a legacy instance, the script requires zero `ESTABLISHED` upstream
+connections plus no old Nginx worker in the shutting-down state. `TIME-WAIT`
+sockets are excluded. A failed `ss` command is treated as not drained. The
+optional `BG_NGINX_OLD_WORKER_CHECK_COMMAND` can provide the worker check for a
+custom Nginx process layout.
 
 The default `BG_DRAIN_TIMEOUT` is 900 seconds. A timeout leaves the old
 container running and keeps rollback available. The lock is released while
@@ -60,6 +73,8 @@ export BG_STATE_DIR=/private/state/newapi-bluegreen
 export BG_COMPOSE_FILE=/private/deploy/compose.bluegreen.yml
 export BG_RUNTIME_ENV_FILE=/private/config/newapi-runtime.env
 export BG_NGINX_INCLUDE=/private/nginx/newapi-upstream.conf
+export BG_LEADER_DIR=/private/state/newapi-bluegreen
+export BG_DRAIN_STATUS_DIR=/private/state/newapi-bluegreen/drain-status
 export BG_INITIAL_COLOR=blue
 export BG_INITIAL_CONTAINER=newapi-app-current
 export BG_INITIAL_PORT=3001
@@ -81,9 +96,10 @@ API container.
 
 `deploy` runs the binary's read-only schema compatibility preflight before it
 starts the candidate. The preflight refuses missing tables, missing columns,
-incompatible column families, incompatible nullability, and the unique
-`quota_data` bucket index required for concurrent dashboard writes. A failed
-preflight stops the blue-green path and requires the normal maintenance
+incompatible column families, and incompatible nullability. `quota_data`
+retains the schema used by `origin/main`, including its node dimension, and
+does not require a blue-green-only unique index or startup deduplication. A
+failed preflight stops the blue-green path and requires the normal maintenance
 migration procedure with a backup and a rollback plan.
 
 `deploy` starts the candidate and runs the direct health check. It leaves
@@ -104,13 +120,13 @@ the same Nginx switch and drain sequence. It does not run a migration.
 The long blue-green drain happens before TERM and can use up to
 `BG_DRAIN_TIMEOUT`, which defaults to 900 seconds. After TERM, New API uses a
 short bounded shutdown. It rejects new requests immediately, keeps active
-requests for four seconds, cancels remaining request contexts at
-`SHUTDOWN_CANCEL_AFTER_SECONDS`, and gives request settlement and batch or
-dashboard flushes one shared nine-second deadline from `SHUTDOWN_TIMEOUT_SECONDS`.
+requests until `SHUTDOWN_CANCEL_AFTER_SECONDS`, gives request and background-
+task draining the first seven seconds by default, and reserves two seconds
+for batch and dashboard flushing. The two phases share the nine-second
+`SHUTDOWN_TIMEOUT_SECONDS` budget.
 The example Compose file gives Docker a twelve-second stop grace period so the
 application deadline has a small external margin. The script uses the same
-four and nine-second application values and waits up to twelve seconds for the
-container to exit.
+four, two, nine, and twelve-second application values.
 
 Mutating commands detach automatically so an SSH disconnect does not cancel
 them. Use `BG_FOREGROUND=1` when an attached log is preferred. The lock covers
@@ -125,12 +141,13 @@ TERM and activates the leader gate only after the legacy color has stopped.
 `SHUTDOWN_TIMEOUT_SECONDS` applies to ordinary TERM handling. It does not
 shorten the blue-green pre-TERM drain. Keep the private runtime environment,
 Compose stop grace period, and script values aligned when changing the four or
-nine-second defaults.
+nine-second defaults. Keep `SHUTDOWN_FLUSH_RESERVE_SECONDS` aligned with the
+reserved flush window as well.
 
 The `BG_TEST_KILL_SCRIPT_SIGNAL` and `BG_TEST_KILL_PHASE` variables are test
 hooks for the local regression script. They are intended for rehearsal only.
 The supported phases are `before_include`, `after_include`, `before_reload`,
-and `after_reload`. After an interrupted operation, run `status` and then
+`after_reload`, and `drain`. After an interrupted operation, run `status` and then
 `continue-drain` or `rollback` as appropriate. Recovery re-runs `nginx -t`,
 reloads the expected include, and verifies the node through the public entry
 point before finalizing state.
@@ -142,8 +159,11 @@ reloaded the new include.
 
 `NEW_API_DRAIN_STATUS_FILE` is an internal file path mounted only into the
 application containers. Do not expose it through an HTTP route or the shared
-Nginx ingress. The status writer updates it atomically. A status read failure
-keeps the old instance in the pre-TERM drain phase.
+Nginx ingress. The status directory is the only writable host directory
+mounted into the application. The leader gate is read-only, and the script
+state and lock directory remain outside the container. The status writer
+updates the file atomically on a 500 millisecond timer. A status read failure
+or stale timestamp keeps the old instance in the pre-TERM drain phase.
 
 ## Resource guardrails
 

@@ -37,6 +37,8 @@ if [[ $command == inspect ]]; then
     *Config.Image*) printf '%s\n' "$configured_image" ;;
     *State.Running*) printf '%s\n' "$running" ;;
     *State.Status*) [[ $running == true ]] && echo running || echo exited ;;
+    *Config.Env*) printf 'NODE_NAME=%s\n' "$node_name" ;;
+    *Config.Hostname*) printf '%s\n' "$node_name" ;;
     *'.Image'*) printf '%s\n' "$image_id" ;;
     *) exit 1 ;;
   esac
@@ -47,7 +49,7 @@ case $command in
   start)
     target=$1
     source "$root/$target"
-    printf 'configured_image=%q\nrunning=true\nimage_id=%q\n' "$configured_image" "$image_id" >"$root/$target"
+    printf 'configured_image=%q\nrunning=true\nimage_id=%q\nnode_name=%q\n' "$configured_image" "$image_id" "$node_name" >"$root/$target"
     ;;
   rm)
     rm -f "$root/$1"
@@ -58,7 +60,7 @@ case $command in
     while [[ $# -gt 0 && $1 == --* ]]; do shift; done
     target=$1
     source "$root/$target"
-    printf 'configured_image=%q\nrunning=false\nimage_id=%q\n' "$configured_image" "$image_id" >"$root/$target"
+    printf 'configured_image=%q\nrunning=false\nimage_id=%q\nnode_name=%q\n' "$configured_image" "$image_id" "$node_name" >"$root/$target"
     ;;
   compose)
     if [[ $* == *'run --rm --no-deps'* ]]; then
@@ -67,11 +69,20 @@ case $command in
     fi
     target=
     image=${NEW_API_IMAGE:?}
+    node_name=
     while [[ $# -gt 0 ]]; do
-      if [[ $1 == --name ]]; then target=$2; shift 2; else shift; fi
+      if [[ $1 == --name ]]; then
+        target=$2
+        shift 2
+      elif [[ $1 == -e && $2 == NODE_NAME=* ]]; then
+        node_name=${2#NODE_NAME=}
+        shift 2
+      else
+        shift
+      fi
     done
     [[ -n $target ]]
-    printf 'configured_image=%q\nrunning=true\nimage_id=%q\n' "$image" "id-$image" >"$root/$target"
+    printf 'configured_image=%q\nrunning=true\nimage_id=%q\nnode_name=%q\n' "$image" "id-$image" "$node_name" >"$root/$target"
     echo fake-container
     ;;
   *)
@@ -101,12 +112,15 @@ CURL
 cat >"$BIN/ss" <<'SS'
 #!/usr/bin/env bash
 port=$(sed -nE 's/.*:([0-9]+).*/\1/p' <<<"$*")
-if [[ ${FAKE_TIME_WAIT_PORT:-} == "$port" ]]; then
-  echo 'TIME-WAIT fake fake'
+if [[ ${FAKE_SS_FAILURE_PORT:-} == "$port" ]]; then
+  exit 1
+fi
+if [[ ${FAKE_TIME_WAIT_PORT:-} == "$port" && $* != *'state established'* ]]; then
+  echo 'TIME-WAIT 0 0 127.0.0.1:'"$port"' 127.0.0.1:44483'
 fi
 if [[ ${FAKE_HOLD_PORT:-} == "$port" ]]; then
   if [[ -z ${FAKE_HOLD_UNTIL:-} || $(date +%s) -lt ${FAKE_HOLD_UNTIL} ]]; then
-    echo 'ESTAB fake fake'
+    echo '0 0 127.0.0.1:'"$port"' 127.0.0.1:44483'
   fi
 fi
 SS
@@ -134,16 +148,18 @@ services:
 COMPOSE
 
 old_image=old-v1
-printf 'configured_image=%q\nrunning=true\nimage_id=%q\n' "$old_image" "id-$old_image" >"$ROOT/docker/old"
+printf 'configured_image=%q\nrunning=true\nimage_id=%q\nnode_name=host-old\n' "$old_image" "id-$old_image" >"$ROOT/docker/old"
 
 export PATH="$BIN:$PATH"
 export FAKE_DOCKER_ROOT="$ROOT/docker"
 export BG_STATE_DIR="$ROOT/state"
+export BG_DRAIN_STATUS_DIR="$ROOT/state/drain-status"
 export BG_COMPOSE_FILE="$ROOT/compose.yml"
 export BG_NGINX_INCLUDE="$ROOT/nginx/upstream.conf"
 export BG_INITIAL_COLOR=blue
 export BG_INITIAL_CONTAINER=old
 export BG_INITIAL_PORT=3001
+export BG_INITIAL_NODE_NAME=newapi-blue
 export BG_INITIAL_LEGACY_ACTIVE=no
 export BG_CONTAINER_PREFIX=test-bg
 export BG_TRAFFIC_URL=http://traffic.test/status
@@ -162,42 +178,81 @@ run() {
 }
 
 run init
+export BG_BLUE_NODE_NAME=newapi-blue BG_GREEN_NODE_NAME=newapi-blue
+if run deploy duplicate-node >/dev/null 2>&1; then
+  echo 'duplicate NODE_NAME was accepted' >&2
+  exit 1
+fi
+unset BG_BLUE_NODE_NAME BG_GREEN_NODE_NAME
 run deploy v2
 export FAKE_TIME_WAIT_PORT=3001
 run switch green
 unset FAKE_TIME_WAIT_PORT
 
-cat >"$BG_STATE_DIR/drain-green.status" <<'STATUS'
+export FAKE_HOLD_PORT=3002
+if run switch blue >/dev/null 2>&1; then
+  echo 'legacy established connection was treated as zero' >&2
+  exit 1
+fi
+unset FAKE_HOLD_PORT
+export FAKE_SS_FAILURE_PORT=3002
+if run continue-drain >/dev/null 2>&1; then
+  echo 'ss failure was treated as drained' >&2
+  exit 1
+fi
+unset FAKE_SS_FAILURE_PORT
+run continue-drain
+
+run deploy active-status
+cat >"$BG_DRAIN_STATUS_DIR/drain-blue.status" <<'STATUS'
 ready=true
 active=1
 draining=false
+updated_unix_seconds=0
 STATUS
-sed 's/^green_drain_status=.*/green_drain_status=supported/' "$BG_STATE_DIR/state" >"$BG_STATE_DIR/state.next"
+sed 's/^blue_drain_status=.*/blue_drain_status=supported/' "$BG_STATE_DIR/state" >"$BG_STATE_DIR/state.next"
 mv "$BG_STATE_DIR/state.next" "$BG_STATE_DIR/state"
-if run switch blue >/dev/null 2>&1; then
+if run switch green >/dev/null 2>&1; then
   echo 'default drain accepted an active application request' >&2
   exit 1
 fi
-printf 'ready=true\nactive=0\ndraining=true\n' >"$BG_STATE_DIR/drain-green.status"
+printf 'ready=true\nactive=0\ndraining=true\nupdated_unix_seconds=%s\n' "$(date +%s)" >"$BG_DRAIN_STATUS_DIR/drain-blue.status"
 run continue-drain
 
 export BG_DRAIN_TIMEOUT=8
 run deploy long-stream
-cat >"$BG_STATE_DIR/drain-blue.status" <<'STATUS'
+cat >"$BG_DRAIN_STATUS_DIR/drain-green.status" <<'STATUS'
 ready=true
 active=1
 draining=true
+updated_unix_seconds=0
 STATUS
-sed 's/^blue_drain_status=.*/blue_drain_status=supported/' "$BG_STATE_DIR/state" >"$BG_STATE_DIR/state.next"
+sed 's/^green_drain_status=.*/green_drain_status=supported/' "$BG_STATE_DIR/state" >"$BG_STATE_DIR/state.next"
 mv "$BG_STATE_DIR/state.next" "$BG_STATE_DIR/state"
 (
   sleep 5
-  printf 'ready=true\nactive=0\ndraining=true\n' >"$BG_STATE_DIR/drain-blue.status"
+  printf 'ready=true\nactive=0\ndraining=true\nupdated_unix_seconds=%s\n' "$(date +%s)" >"$BG_DRAIN_STATUS_DIR/drain-green.status"
 ) &
 drain_release_pid=$!
-run switch green
+run switch blue
 wait "$drain_release_pid"
 export BG_DRAIN_TIMEOUT=2
+
+run deploy stale-status
+cat >"$BG_DRAIN_STATUS_DIR/drain-blue.status" <<'STATUS'
+ready=true
+active=0
+draining=true
+updated_unix_seconds=0
+STATUS
+sed 's/^blue_drain_status=.*/blue_drain_status=supported/' "$BG_STATE_DIR/state" >"$BG_STATE_DIR/state.next"
+mv "$BG_STATE_DIR/state.next" "$BG_STATE_DIR/state"
+if run switch green >/dev/null 2>&1; then
+  echo 'stale zero active status was accepted' >&2
+  exit 1
+fi
+printf 'ready=true\nactive=0\ndraining=true\nupdated_unix_seconds=%s\n' "$(date +%s)" >"$BG_DRAIN_STATUS_DIR/drain-blue.status"
+run continue-drain
 
 run deploy v3
 run switch blue
@@ -256,11 +311,22 @@ fi
 unset BG_TEST_KILL_SCRIPT_SIGNAL BG_TEST_KILL_PHASE
 run continue-drain
 
+run deploy during-drain
+export BG_TEST_KILL_SCRIPT_SIGNAL=TERM BG_TEST_KILL_PHASE=drain
+if run switch blue >/dev/null 2>&1; then
+  echo 'during-drain kill unexpectedly completed' >&2
+  exit 1
+fi
+unset BG_TEST_KILL_SCRIPT_SIGNAL BG_TEST_KILL_PHASE
+run continue-drain
+run rollback green
+
 run deploy timeout
-cat >"$BG_STATE_DIR/drain-green.status" <<'STATUS'
+cat >"$BG_DRAIN_STATUS_DIR/drain-green.status" <<'STATUS'
 ready=true
 active=1
 draining=true
+updated_unix_seconds=0
 STATUS
 sed 's/^green_drain_status=.*/green_drain_status=supported/' "$BG_STATE_DIR/state" >"$BG_STATE_DIR/state.next"
 mv "$BG_STATE_DIR/state.next" "$BG_STATE_DIR/state"
@@ -268,21 +334,24 @@ if run switch blue >/dev/null 2>&1; then
   echo 'drain timeout unexpectedly completed' >&2
   exit 1
 fi
-printf 'ready=true\nactive=0\ndraining=true\n' >"$BG_STATE_DIR/drain-green.status"
+printf 'ready=true\nactive=0\ndraining=true\nupdated_unix_seconds=%s\n' "$(date +%s)" >"$BG_DRAIN_STATUS_DIR/drain-green.status"
 run continue-drain
 
 run deploy rollback
-cat >"$BG_STATE_DIR/drain-blue.status" <<'STATUS'
+cat >"$BG_DRAIN_STATUS_DIR/drain-blue.status" <<'STATUS'
 ready=true
 active=1
 draining=true
+updated_unix_seconds=0
 STATUS
 sed 's/^blue_drain_status=.*/blue_drain_status=supported/' "$BG_STATE_DIR/state" >"$BG_STATE_DIR/state.next"
 mv "$BG_STATE_DIR/state.next" "$BG_STATE_DIR/state"
 run switch green >/tmp/newapi-bluegreen-switch.log 2>&1 &
 switch_pid=$!
 sleep 1
+export BG_NGINX_OLD_WORKER_CHECK_COMMAND='false'
 run rollback
+unset BG_NGINX_OLD_WORKER_CHECK_COMMAND
 wait "$switch_pid" || true
 
 grep -q '^active_color=blue$' "$BG_STATE_DIR/state"
@@ -290,4 +359,26 @@ grep -q '^candidate_color=$' "$BG_STATE_DIR/state"
 grep -q '^blue_image=timeout$' "$BG_STATE_DIR/state"
 grep -q '^green_image=rollback$' "$BG_STATE_DIR/state"
 [[ $(sed -nE 's/.*:([0-9]+);/\1/p' "$BG_NGINX_INCLUDE") == 3001 ]]
+
+# A slow upload can still be held by an old Nginx worker after the application
+# reports zero active requests.  The supported status path must wait for that
+# worker before it sends TERM.
+active_color=$(sed -nE 's/^active_color=(blue|green)$/\1/p' "$BG_STATE_DIR/state")
+if [[ $active_color == blue ]]; then
+  slow_upload_target=green
+else
+  slow_upload_target=blue
+fi
+run deploy slow-upload-worker
+export BG_DRAIN_STATUS_MAX_AGE=10
+printf 'ready=true\nactive=0\ndraining=true\nupdated_unix_seconds=%s\n' "$(date +%s)" >"$BG_DRAIN_STATUS_DIR/drain-$active_color.status"
+sed "s/^${active_color}_drain_status=.*/${active_color}_drain_status=supported/" "$BG_STATE_DIR/state" >"$BG_STATE_DIR/state.next"
+mv "$BG_STATE_DIR/state.next" "$BG_STATE_DIR/state"
+export BG_NGINX_OLD_WORKER_CHECK_COMMAND='false'
+if run switch "$slow_upload_target" >/dev/null 2>&1; then
+  echo 'supported drain ignored a live old Nginx worker' >&2
+  exit 1
+fi
+unset BG_NGINX_OLD_WORKER_CHECK_COMMAND
+run continue-drain
 printf 'newapi-bluegreen script regression tests passed\n'
