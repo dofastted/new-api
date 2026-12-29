@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -137,4 +139,35 @@ func TestBillingSessionDrainAccountingScenarios(t *testing.T) {
 		assert.Zero(t, funding.refunds)
 		assert.False(t, session.NeedsRefund())
 	})
+}
+
+func TestDrainFlushesWalletRefundOnce(t *testing.T) {
+	const userID = 98001
+	require.NoError(t, model.DB.Unscoped().Where("id = ?", userID).Delete(&model.User{}).Error)
+	previousBatchEnabled := common.BatchUpdateEnabled
+	common.BatchUpdateEnabled = true
+	t.Cleanup(func() {
+		common.BatchUpdateEnabled = previousBatchEnabled
+		_ = model.DB.Unscoped().Where("id = ?", userID).Delete(&model.User{}).Error
+	})
+	require.NoError(t, model.DB.Create(&model.User{
+		Id:       userID,
+		Username: "drain_wallet_refund",
+		AffCode:  "drain-wallet-refund",
+		Quota:    12,
+		Status:   common.UserStatusEnabled,
+	}).Error)
+
+	session := &BillingSession{
+		relayInfo:     &relaycommon.RelayInfo{UserId: userID, IsPlayground: true},
+		funding:       &WalletFunding{userId: userID, consumed: 8},
+		tokenConsumed: 8,
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	session.Refund(c)
+	session.Refund(c)
+	require.Equal(t, 12, getUserQuota(t, userID))
+	require.NoError(t, model.FlushBatchUpdates())
+	require.NoError(t, model.FlushBatchUpdates())
+	require.Equal(t, 20, getUserQuota(t, userID))
 }

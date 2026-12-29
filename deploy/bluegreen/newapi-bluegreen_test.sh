@@ -101,7 +101,11 @@ CURL
 cat >"$BIN/ss" <<'SS'
 #!/usr/bin/env bash
 port=$(sed -nE 's/.*:([0-9]+).*/\1/p' <<<"$*")
-[[ ${FAKE_HOLD_PORT:-} == "$port" ]] && echo 'ESTAB fake fake'
+if [[ ${FAKE_HOLD_PORT:-} == "$port" ]]; then
+  if [[ -z ${FAKE_HOLD_UNTIL:-} || $(date +%s) -lt ${FAKE_HOLD_UNTIL} ]]; then
+    echo 'ESTAB fake fake'
+  fi
+fi
 SS
 
 cat >"$BIN/flock" <<'FLOCK'
@@ -158,11 +162,20 @@ run() {
 run init
 run deploy v2
 run switch green
-run deploy v3
+
+export BG_DRAIN_TIMEOUT=8 FAKE_HOLD_PORT=3002 FAKE_HOLD_UNTIL=$(( $(date +%s) + 5 ))
+run deploy long-stream
 run switch blue
-run deploy v4
+unset FAKE_HOLD_PORT FAKE_HOLD_UNTIL
+export BG_DRAIN_TIMEOUT=2
+
+run deploy v3
 run switch green
+run deploy v4
+run switch blue
 run deploy v5
+run switch green
+run deploy v6
 run switch blue
 
 if run deploy bad >/dev/null 2>&1; then

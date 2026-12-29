@@ -92,6 +92,17 @@ available for rollback. `continue-drain` is safe to repeat.
 `rollback` starts the previous color if it is stopped, checks it, and performs
 the same Nginx switch and drain sequence. It does not run a migration.
 
+The long blue-green drain happens before TERM and can use up to
+`BG_DRAIN_TIMEOUT`, which defaults to 900 seconds. After TERM, New API uses a
+short bounded shutdown. It rejects new requests immediately, keeps active
+requests for four seconds, cancels remaining request contexts at
+`SHUTDOWN_CANCEL_AFTER_SECONDS`, and gives request settlement and batch or
+dashboard flushes one shared nine-second deadline from `SHUTDOWN_TIMEOUT_SECONDS`.
+The example Compose file gives Docker a twelve-second stop grace period so the
+application deadline has a small external margin. The script uses the same
+four and nine-second application values and waits up to twelve seconds for the
+container to exit.
+
 Mutating commands detach automatically so an SSH disconnect does not cancel
 them. Use `BG_FOREGROUND=1` when an attached log is preferred. The lock covers
 state transitions and container replacement. It is released while waiting for
@@ -101,6 +112,11 @@ For a legacy master whose shutdown does not flush the five-second batch window,
 keep `BG_INITIAL_LEGACY_ACTIVE=yes` and set `BG_LEGACY_FLUSH_WAIT` above the
 configured batch interval. The first cutover waits this period before sending
 TERM and activates the leader gate only after the legacy color has stopped.
+
+`SHUTDOWN_TIMEOUT_SECONDS` applies to ordinary TERM handling. It does not
+shorten the blue-green pre-TERM drain. Keep the private runtime environment,
+Compose stop grace period, and script values aligned when changing the four or
+nine-second defaults.
 
 The `BG_TEST_KILL_SCRIPT_SIGNAL` and `BG_TEST_KILL_PHASE` variables are test
 hooks for the local regression script. They are intended for rehearsal only.

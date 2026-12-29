@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -98,12 +99,38 @@ func (tracker *requestTracker) wait() {
 	tracker.mu.Unlock()
 }
 
+func (tracker *requestTracker) waitContext(ctx context.Context) error {
+	for {
+		tracker.mu.Lock()
+		active := tracker.active
+		tracker.mu.Unlock()
+		if active == 0 {
+			return nil
+		}
+
+		timer := time.NewTimer(10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				<-timer.C
+			}
+			return fmt.Errorf("shutdown deadline reached with %d active HTTP requests", active)
+		case <-timer.C:
+		}
+	}
+}
+
 func (tracker *requestTracker) beginDrainAndWait() {
 	tracker.beginDrain()
 	tracker.wait()
 }
 
 var activeHTTPRequests = newRequestTracker()
+
+const (
+	defaultShutdownCancelAfter = 4 * time.Second
+	defaultShutdownTimeout     = 9 * time.Second
+)
 
 func main() {
 	if os.Getenv("NEW_API_SCHEMA_CHECK") == "true" {
@@ -284,7 +311,15 @@ func main() {
 	// Log startup success message
 	common.LogStartupSuccess(startTime, port)
 
-	httpServer := &http.Server{Addr: ":" + port, Handler: server}
+	requestContext, cancelRequests := context.WithCancel(context.Background())
+	defer cancelRequests()
+	httpServer := &http.Server{
+		Addr:    ":" + port,
+		Handler: server,
+		BaseContext: func(net.Listener) context.Context {
+			return requestContext
+		},
+	}
 	serverErr := make(chan error, 1)
 	go func() {
 		if serveErr := httpServer.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
@@ -299,7 +334,7 @@ func main() {
 		common.FatalLog("failed to start HTTP server: " + serveErr.Error())
 	case signalValue := <-signalChannel:
 		common.SysLog("graceful shutdown requested by signal: " + signalValue.String())
-		gracefulShutdown(httpServer)
+		gracefulShutdown(httpServer, cancelRequests)
 	}
 	signal.Stop(signalChannel)
 }
@@ -323,36 +358,109 @@ func nodeIdentityMiddleware() gin.HandlerFunc {
 	}
 }
 
-func gracefulShutdown(httpServer *http.Server) {
+func shutdownDurations() (time.Duration, time.Duration) {
+	totalSeconds := common.GetEnvOrDefault("SHUTDOWN_TIMEOUT_SECONDS", int(defaultShutdownTimeout/time.Second))
+	if totalSeconds <= 0 {
+		totalSeconds = int(defaultShutdownTimeout / time.Second)
+	}
+	total := time.Duration(totalSeconds) * time.Second
+	cancelSeconds := common.GetEnvOrDefault("SHUTDOWN_CANCEL_AFTER_SECONDS", int(defaultShutdownCancelAfter/time.Second))
+	if cancelSeconds < 0 {
+		cancelSeconds = 0
+	}
+	cancelAfter := time.Duration(cancelSeconds) * time.Second
+	if cancelAfter >= total {
+		cancelAfter = total / 2
+	}
+	return cancelAfter, total
+}
+
+func flushUntilDeadline(ctx context.Context, flush func() error) error {
+	var lastErr error
+	for {
+		result := make(chan error, 1)
+		go func() { result <- flush() }()
+		select {
+		case err := <-result:
+			if err == nil {
+				return nil
+			}
+			lastErr = err
+		case <-ctx.Done():
+			if lastErr != nil {
+				return fmt.Errorf("shutdown flush deadline reached after error: %w", lastErr)
+			}
+			return fmt.Errorf("shutdown flush deadline reached: %w", ctx.Err())
+		}
+
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				<-timer.C
+			}
+			return fmt.Errorf("shutdown flush deadline reached after error: %w", lastErr)
+		case <-timer.C:
+		}
+	}
+}
+
+func serveUntilStopped(httpServer *http.Server, cancelRequests context.CancelFunc, tracker *requestTracker, cancelAfter time.Duration, total time.Duration, flush func() error) error {
+	if cancelRequests == nil {
+		return errors.New("shutdown request cancel function is required")
+	}
+	if tracker == nil {
+		return errors.New("shutdown request tracker is required")
+	}
+	if flush == nil {
+		return errors.New("shutdown flush function is required")
+	}
+	if total <= 0 {
+		return errors.New("shutdown timeout must be positive")
+	}
+	if cancelAfter < 0 || cancelAfter >= total {
+		return errors.New("shutdown cancel timeout must be less than total timeout")
+	}
+
+	shutdownContext, cancel := context.WithTimeout(context.Background(), total)
+	defer cancel()
+	cancelTimer := time.AfterFunc(cancelAfter, cancelRequests)
+	defer cancelTimer.Stop()
+
+	shutdownErr := httpServer.Shutdown(shutdownContext)
+	trackerErr := tracker.waitContext(shutdownContext)
+	if trackerErr != nil {
+		if shutdownErr != nil {
+			return errors.Join(shutdownErr, trackerErr)
+		}
+		return trackerErr
+	}
+	if shutdownErr != nil {
+		return shutdownErr
+	}
+	return flushUntilDeadline(shutdownContext, flush)
+}
+
+func gracefulShutdown(httpServer *http.Server, cancelRequests context.CancelFunc) {
 	activeHTTPRequests.beginDrain()
 	common.BeginShutdown()
 	service.ReleaseNodeLeadership()
 
-	shutdownSeconds := common.GetEnvOrDefault("SHUTDOWN_TIMEOUT_SECONDS", 900)
-	if shutdownSeconds <= 0 {
-		shutdownSeconds = 900
-	}
-	shutdownContext, cancel := context.WithTimeout(context.Background(), time.Duration(shutdownSeconds)*time.Second)
-	shutdownErr := httpServer.Shutdown(shutdownContext)
-	cancel()
-	if shutdownErr != nil {
-		common.SysError("HTTP server drain timeout, continuing to wait for active requests: " + shutdownErr.Error())
-	}
-
-	activeHTTPRequests.wait()
-	for {
+	cancelAfter, total := shutdownDurations()
+	err := serveUntilStopped(httpServer, cancelRequests, activeHTTPRequests, cancelAfter, total, func() error {
 		batchErr := model.FlushBatchUpdates()
 		quotaDataErr := model.FlushQuotaDataCache()
-		if batchErr == nil && quotaDataErr == nil {
-			break
-		}
 		if batchErr != nil {
 			common.SysError("batch accounting flush failed during shutdown: " + batchErr.Error())
 		}
 		if quotaDataErr != nil {
 			common.SysError("dashboard quota cache flush failed during shutdown: " + quotaDataErr.Error())
 		}
-		time.Sleep(time.Second)
+		return errors.Join(batchErr, quotaDataErr)
+	})
+	if err != nil {
+		common.SysError("graceful shutdown did not finish before deadline: " + err.Error())
+		return
 	}
 	if err := model.CloseDB(); err != nil {
 		common.SysError("failed to close database after graceful shutdown: " + err.Error())

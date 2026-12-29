@@ -24,8 +24,9 @@ BG_DRAIN_TIMEOUT=${BG_DRAIN_TIMEOUT:-900}
 BG_DRAIN_STABLE_SECONDS=${BG_DRAIN_STABLE_SECONDS:-3}
 BG_DRAIN_PRE_STOP_WAIT=${BG_DRAIN_PRE_STOP_WAIT:-5}
 BG_DRAIN_CONNECTION_MODE=${BG_DRAIN_CONNECTION_MODE:-graceful}
-BG_STOP_TIMEOUT=${BG_STOP_TIMEOUT:-60}
-BG_SHUTDOWN_TIMEOUT_SECONDS=${BG_SHUTDOWN_TIMEOUT_SECONDS:-900}
+BG_STOP_TIMEOUT=${BG_STOP_TIMEOUT:-12}
+BG_SHUTDOWN_TIMEOUT_SECONDS=${BG_SHUTDOWN_TIMEOUT_SECONDS:-9}
+BG_SHUTDOWN_CANCEL_AFTER_SECONDS=${BG_SHUTDOWN_CANCEL_AFTER_SECONDS:-4}
 BG_LEGACY_FLUSH_WAIT=${BG_LEGACY_FLUSH_WAIT:-8}
 BG_LEADER_GATE_FILE=${BG_LEADER_GATE_FILE:-$BG_STATE_DIR/leader-active}
 BG_LEADER_WAIT_TIMEOUT=${BG_LEADER_WAIT_TIMEOUT:-30}
@@ -204,7 +205,8 @@ run_schema_check() {
   log "running read-only schema compatibility check for $image"
   docker compose "${COMPOSE_ARGS[@]}" run --rm --no-deps \
     -e NEW_API_SCHEMA_CHECK=true -e NODE_TYPE=slave \
-    -e SHUTDOWN_TIMEOUT_SECONDS="$BG_SHUTDOWN_TIMEOUT_SECONDS" "$BG_SERVICE"
+    -e SHUTDOWN_TIMEOUT_SECONDS="$BG_SHUTDOWN_TIMEOUT_SECONDS" \
+    -e SHUTDOWN_CANCEL_AFTER_SECONDS="$BG_SHUTDOWN_CANCEL_AFTER_SECONDS" "$BG_SERVICE"
 }
 
 start_container() {
@@ -242,7 +244,8 @@ start_container() {
       -e NEW_API_LEADER_ELECTION=true \
       -e NEW_API_LEADER_WAIT_FOR_HANDOVER=true \
       -e NEW_API_LEADER_ACTIVATION_FILE=/run/newapi-bluegreen/leader-active \
-      -e SHUTDOWN_TIMEOUT_SECONDS="$BG_SHUTDOWN_TIMEOUT_SECONDS" "$BG_SERVICE" >/dev/null
+      -e SHUTDOWN_TIMEOUT_SECONDS="$BG_SHUTDOWN_TIMEOUT_SECONDS" \
+      -e SHUTDOWN_CANCEL_AFTER_SECONDS="$BG_SHUTDOWN_CANCEL_AFTER_SECONDS" "$BG_SERVICE" >/dev/null
   fi
   actual_id=$(container_image_id "$container") || die "cannot inspect started container image: $container"
   [[ $actual_id == "$desired_id" ]] || die "container $container started with unexpected image $actual_id, expected $desired_id"
