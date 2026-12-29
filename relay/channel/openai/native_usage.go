@@ -85,11 +85,12 @@ func (s *nativeUsage) responses(event string, data []byte) error {
 	switch chunk.Type {
 	case "response.failed", "response.error", "error":
 		s.info.StreamStatus.RecordError(responsesStreamFailure(chunk.ResponsesStreamResponse, string(data)).Error())
-	case "response.completed":
+		fallthrough
+	case "response.completed", "response.incomplete":
 		if chunk.Response != nil {
 			s.captureResponse(chunk.Response)
 		}
-	case "response.output_text.delta":
+	case "response.output_text.delta", "response.function_call_arguments.delta", "response.reasoning_summary_text.delta":
 		s.text.WriteString(chunk.Delta)
 		s.foldText()
 	case dto.ResponsesOutputTypeItemDone:
@@ -187,6 +188,9 @@ func (s *nativeUsage) chat(event string, data []byte) error {
 
 func (s *nativeUsage) finishChat() *dto.Usage {
 	if !s.info.IsStream || service.ValidUsage(&s.usage) {
+		return &s.usage
+	}
+	if s.text.Len() == 0 && s.counted == 0 && s.tools == 0 {
 		return &s.usage
 	}
 	usage := service.ResponseText2Usage(s.c, s.text.String(), s.info.UpstreamModelName, s.info.GetEstimatePromptTokens())

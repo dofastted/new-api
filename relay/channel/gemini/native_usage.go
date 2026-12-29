@@ -21,7 +21,6 @@ func NewNativeUsage(c *gin.Context, info *relaycommon.RelayInfo) (observe func(e
 	var usage dto.Usage
 	var text strings.Builder
 	var counted, images int
-	var received bool
 
 	observe = func(event string, data []byte) error {
 		var response struct {
@@ -37,19 +36,33 @@ func NewNativeUsage(c *gin.Context, info *relaycommon.RelayInfo) (observe func(e
 		if len(response.Candidates) == 0 && response.PromptFeedback != nil && response.PromptFeedback.BlockReason != nil {
 			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, fmt.Sprintf("gemini_block_reason=%s", *response.PromptFeedback.BlockReason))
 		}
-		if !info.IsStream || response.UsageMetadata.TotalTokenCount != 0 {
-			usage = buildUsageFromGeminiMetadata(response.UsageMetadata, info.GetEstimatePromptTokens())
+		metadata := response.UsageMetadata
+		if !info.IsStream || metadata.TotalTokenCount > 0 || metadata.PromptTokenCount > 0 ||
+			metadata.ToolUsePromptTokenCount > 0 || metadata.CandidatesTokenCount > 0 || metadata.ThoughtsTokenCount > 0 {
+			usage = buildUsageFromGeminiMetadata(metadata, info.GetEstimatePromptTokens())
+			if usage.TotalTokens == 0 {
+				usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+			}
 		}
 		if !info.IsStream {
 			return nil
 		}
-		received = true
 		for _, candidate := range response.Candidates {
 			for _, part := range candidate.Content.Parts {
 				if part.InlineData != nil && part.InlineData.MimeType != "" {
 					images++
 				}
 				text.WriteString(part.Text)
+				if call := part.FunctionCall; call != nil {
+					text.WriteString(call.FunctionName)
+					if call.Arguments != nil {
+						args, err := common.Marshal(call.Arguments)
+						if err != nil {
+							return err
+						}
+						text.Write(args)
+					}
+				}
 				// Fold long streams without dropping the prefix on disconnect.
 				if text.Len() >= 64<<10 {
 					counted += service.EstimateTokenByModel(info.UpstreamModelName, text.String())
@@ -61,17 +74,21 @@ func NewNativeUsage(c *gin.Context, info *relaycommon.RelayInfo) (observe func(e
 	}
 
 	finish = func() *dto.Usage {
-		if !info.IsStream || !received || usage.CompletionTokens > 0 {
+		if !info.IsStream || usage.CompletionTokens > 0 || (images == 0 && text.Len() == 0 && counted == 0) {
 			return &usage
 		}
 		if images > 0 {
 			usage.CompletionTokens = images * 1400
+			usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 			return &usage
 		}
 		fallback := service.ResponseText2Usage(c, text.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
-		fallback.CompletionTokens += counted
-		fallback.TotalTokens += counted
-		return fallback
+		if usage.PromptTokens == 0 {
+			usage.PromptTokens = fallback.PromptTokens
+		}
+		usage.CompletionTokens = fallback.CompletionTokens + counted
+		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+		return &usage
 	}
 	return observe, finish
 }

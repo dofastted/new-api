@@ -15,6 +15,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestNativeClaudeCacheOnlyQuota(t *testing.T) {
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Set("native_response_committed", true)
+	info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatClaude, OriginModelName: "claude-3-7-sonnet", StartTime: time.Now(), PriceData: capturedPerTokenPriceDataForTest(t, "claude-3-7-sonnet", types.PriceData{ModelRatio: 1, CompletionRatio: 2, CacheRatio: .1, CacheCreationRatio: 1.25, GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1}})}
+	usage := &dto.Usage{UsageSemantic: "anthropic", PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 100, CachedCreationTokens: 4}}
+	summary := calculateTextQuotaSummary(ctx, info, usage)
+	require.Equal(t, 15, summary.Quota)
+	require.Zero(t, summary.PromptTokens)
+	require.Zero(t, calculateTextQuotaSummary(ctx, info, &dto.Usage{UsageSemantic: "anthropic"}).Quota)
+}
+
 func TestCalculateTextQuotaSummaryUnifiedForClaudeSemantic(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()

@@ -170,3 +170,102 @@ func TestNativeClaudeReadFailure(t *testing.T) {
 		assert.False(t, info.StreamStatus.IsNormalEnd())
 	}
 }
+
+func TestNativeClaudeNoEstimatedPromptForUnstartedTurn(t *testing.T) {
+	const ping = ": waiting\r\n\r\nevent: ping\ndata: {\"type\":\"ping\"}\n\n"
+	const failed = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n"
+	const start = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":17,\"output_tokens\":1,\"cache_read_input_tokens\":9}}}\n\n"
+	for _, tc := range []struct {
+		name, body            string
+		broken                bool
+		prompt, output, cache int
+	}{
+		{"error before start", ping + failed, false, 0, 0, 0},
+		{"only keepalives", ping, false, 0, 0, 0},
+		{"cut before start", ping, true, 0, 0, 0},
+		{"error after usage", start + failed, false, 17, 1, 9},
+		{"cut after usage", start, true, 17, 1, 9},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, w, info := nativeClaude(t)
+			info.SetEstimatePromptTokens(123456)
+			var body io.Reader = strings.NewReader(tc.body)
+			if tc.broken {
+				body = io.MultiReader(body, iotest.ErrReader(io.ErrUnexpectedEOF))
+			}
+			resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(body)}
+			result, err := new(Adaptor).DoResponse(c, resp, info)
+			require.Nil(t, err)
+			assert.Equal(t, tc.body, w.Body.String())
+			usage := result.(*dto.Usage)
+			assert.Equal(t, tc.prompt, usage.PromptTokens)
+			assert.Equal(t, tc.output, usage.CompletionTokens)
+			assert.Equal(t, tc.prompt+tc.output, usage.TotalTokens)
+			assert.Equal(t, tc.cache, usage.PromptTokensDetails.CachedTokens)
+			assert.True(t, info.StreamStatus.HasErrors() || !info.StreamStatus.IsNormalEnd())
+		})
+	}
+}
+
+func TestNativeClaudeCancelledTurn(t *testing.T) {
+	for _, tc := range []struct {
+		name, event   string
+		input, output int
+	}{
+		{"keepalive", `{"type":"ping"}`, 0, 0},
+		{"reported", `{"type":"message_start","message":{"usage":{"input_tokens":13,"output_tokens":2}}}`, 13, 2},
+		{"text", `{"type":"content_block_delta","delta":{"text":"partial text"}}`, 31, -1},
+		{"thinking", `{"type":"content_block_delta","delta":{"thinking":"partial thought"}}`, 31, -1},
+		{"tool input", `{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"value\":42"}}`, 31, -1},
+		{"initial content", `{"type":"content_block_start","content_block":{"type":"text","text":"initial text"}}`, 31, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, w, info := nativeClaude(t)
+			info.SetEstimatePromptTokens(31)
+			ctx, cancel := context.WithCancel(c.Request.Context())
+			defer cancel()
+			c.Request = c.Request.WithContext(ctx)
+			r, writer := io.Pipe()
+			body := "data: " + tc.event + "\n\n"
+			go func() {
+				_, _ = io.WriteString(writer, body)
+				cancel()
+				_ = writer.CloseWithError(context.Canceled)
+			}()
+			resp := &http.Response{StatusCode: 200, Header: make(http.Header), Body: r}
+			result, err := new(Adaptor).DoResponse(c, resp, info)
+			require.Nil(t, err)
+			assert.Equal(t, body, w.Body.String())
+			assert.Equal(t, relaycommon.StreamEndReasonClientGone, info.StreamStatus.EndReason)
+			usage := result.(*dto.Usage)
+			assert.Equal(t, tc.input, usage.PromptTokens)
+			if tc.output < 0 {
+				assert.Positive(t, usage.CompletionTokens)
+			} else {
+				assert.Equal(t, tc.output, usage.CompletionTokens)
+			}
+			assert.Equal(t, usage.PromptTokens+usage.CompletionTokens, usage.TotalTokens)
+		})
+	}
+}
+
+func TestNativeClaudePreservesCacheOnlyUsage(t *testing.T) {
+	c, _, info := nativeClaude(t)
+	info.SetEstimatePromptTokens(123456)
+	body := "data: " + `{"type":"message_start","message":{"usage":{"cache_read_input_tokens":10,"input_tokens":0}}}` + "\n\ndata: {\"type\":\"error\"}\n\n"
+	result, err := new(Adaptor).DoResponse(c, &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, info)
+	require.Nil(t, err)
+	usage := result.(*dto.Usage)
+	assert.Zero(t, usage.PromptTokens)
+	assert.Equal(t, 10, usage.PromptTokensDetails.CachedTokens)
+	assert.True(t, info.StreamStatus.HasErrors())
+	c, _, info = nativeClaude(t)
+	info.SetEstimatePromptTokens(123456)
+	partial := strings.Replace(body, `data: {"type":"error"}`, `data: {"type":"content_block_delta","delta":{"text":"partial result"}}`, 1)
+	result, err = new(Adaptor).DoResponse(c, &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(partial))}, info)
+	require.Nil(t, err)
+	usage = result.(*dto.Usage)
+	assert.Zero(t, usage.PromptTokens)
+	assert.Equal(t, 10, usage.PromptTokensDetails.CachedTokens)
+	assert.Positive(t, usage.CompletionTokens)
+}

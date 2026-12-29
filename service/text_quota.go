@@ -187,6 +187,11 @@ func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInf
 	summary.CacheCreationTokens = usage.PromptTokensDetails.CachedCreationTokens
 	summary.CacheCreationTokens5m = usage.ClaudeCacheCreation5mTokens
 	summary.CacheCreationTokens1h = usage.ClaudeCacheCreation1hTokens
+	// Anthropic reports cache usage separately from uncached input. A
+	// cache-only turn can have zero ordinary input and output tokens.
+	if ctx.GetBool("native_response_committed") && summary.IsClaudeUsageSemantic && summary.TotalTokens == 0 {
+		summary.TotalTokens = summary.CacheTokens + cacheWriteTokensTotal(summary)
+	}
 	summary.ImageTokens = usage.PromptTokensDetails.ImageTokens
 	summary.AudioTokens = usage.PromptTokensDetails.AudioTokens
 	legacyClaudeDerived := isLegacyClaudeDerivedOpenAIUsage(relayInfo, usage)
@@ -330,7 +335,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 
 	var tieredResult *billingexpr.TieredResult
 	tieredBillingApplied := false
-	if originUsage != nil {
+	if originUsage != nil && (summary.TotalTokens > 0 || !ctx.GetBool("native_response_committed")) {
 		var tieredUsedVars map[string]bool
 		if expr, ok := frozenTieredBillingExpr(relayInfo); ok {
 			tieredUsedVars = billingexpr.UsedVars(expr)
