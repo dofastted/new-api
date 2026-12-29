@@ -3300,6 +3300,8 @@
     "Pass request body directly to upstream": "Передать тело запроса напрямую вышестоящему серверу",
     "Pass specified request headers to upstream": "Передать указанные заголовки запроса вышестоящему серверу",
     "Pass Through Body": "Передача тела запроса",
+    "Pass Through Response": "Передавать ответ без изменений",
+    "Forward same-protocol responses byte for byte without adding SSE heartbeats. Protocol conversion or content rewriting restores normal processing. Can be combined with request body pass-through.": "При совпадении протоколов ответ передаётся побайтно без добавления сигналов поддержания соединения SSE. При преобразовании протокола или изменении содержимого используется обычная обработка. Можно включить вместе с прямой передачей тела запроса.",
     "Pass Through Headers": "Передать заголовки",
     "Pass through the anthropic-beta header for beta features": "Проброс заголовка anthropic-beta для бета-функций",
     "Pass through the include field for usage obfuscation": "Проброс поля include для обфускации использования",

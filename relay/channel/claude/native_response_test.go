@@ -1,0 +1,172 @@
+package claude
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"testing/iotest"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/dto"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/types"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func nativeClaude(t *testing.T) (*gin.Context, *httptest.ResponseRecorder, *relaycommon.RelayInfo) {
+	t.Helper()
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader("{}"))
+	var settings dto.ChannelSettings
+	require.NoError(t, common.UnmarshalJsonStr(`{"pass_through_response_enabled":true,"pass_through_body_enabled":true}`, &settings))
+	info := &relaycommon.RelayInfo{IsStream: true, RelayFormat: types.RelayFormatClaude, ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeAnthropic, ApiType: constant.APITypeAnthropic, ChannelSetting: settings, ApiKey: "channel"}}
+	return c, w, info
+}
+
+func TestNativeClaudeResponse(t *testing.T) {
+	old := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = old })
+	c, w, info := nativeClaude(t)
+	body := ": hello\r\nid: 42\r\nretry: 30\r\nevent: custom\r\ndata:{\"type\":\"ping\"}\r\n\r\ndata: broken\n\n" +
+		`data: {"type":"message_start","message":{"model":"claude","usage":{"input_tokens":12,"cache_read_input_tokens":4}}}` + "\n\n" +
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\ndata: \"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":7}}\n\n: 尾"
+	resp := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream; charset=utf-8"}, "Connection": {"X-Private"}, "X-Private": {"hidden"}, "Request-Id": {"fixture"}}, Body: io.NopCloser(strings.NewReader(body))}
+	usage, apiErr := new(Adaptor).DoResponse(c, resp, info)
+	assert.Equal(t, body, w.Body.String())
+	require.Nil(t, apiErr)
+	assert.Equal(t, 19, usage.(*dto.Usage).TotalTokens)
+	assert.Equal(t, 4, usage.(*dto.Usage).PromptTokensDetails.CachedTokens)
+	assert.Equal(t, "claude_stop_reason=refusal", common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason))
+	assert.Equal(t, resp.Header.Get("Content-Type"), w.Header().Get("Content-Type"))
+	assert.Equal(t, "fixture", w.Header().Get("Request-Id"))
+	assert.Empty(t, w.Header().Get("X-Private"))
+}
+
+func TestNativeClaudeRequest(t *testing.T) {
+	c, _, info := nativeClaude(t)
+	c.Request.Header = http.Header{"User-Agent": {"client"}, "X-App": {"cli"}, "X-Stainless-Os": {"example"}, "Connection": {"X-Stainless-Os"}, "X-Api-Key": {"client"}, "Authorization": {"private"}, "Cookie": {"private"}, "X-Forwarded-For": {"private"}, "X-Stainless-Secret": {"private"}}
+	h := http.Header{}
+	require.NoError(t, new(Adaptor).SetupRequestHeader(c, &h, info))
+	assert.Equal(t, "client", h.Get("User-Agent"))
+	assert.Equal(t, "cli", h.Get("X-App"))
+	assert.Equal(t, "channel", h.Get("X-Api-Key"))
+	for _, k := range []string{"X-Stainless-Os", "Authorization", "Cookie", "X-Forwarded-For", "X-Stainless-Secret"} {
+		assert.Empty(t, h.Get(k), k)
+	}
+	info.RequestURLPath = "/v1/messages/count_tokens"
+	path, err := new(Adaptor).GetRequestURL(info)
+	require.NoError(t, err)
+	assert.Equal(t, info.RequestURLPath, path)
+}
+
+func TestNativeClaudeCancelBeforeHeaders(t *testing.T) {
+	c, _, info := nativeClaude(t)
+	prev := service.GetHttpClient()
+	service.SetHttpClientForTest(http.DefaultClient)
+	t.Cleanup(func() { service.SetHttpClientForTest(prev) })
+	info.ChannelBaseUrl = "https://example.invalid"
+	ctx, cancel := context.WithCancel(c.Request.Context())
+	cancel()
+	c.Request = c.Request.WithContext(ctx)
+	_, err := new(Adaptor).DoRequest(c, info, strings.NewReader("{}"))
+	var apiErr *types.NewAPIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, 499, apiErr.StatusCode)
+	assert.True(t, types.IsSkipRetryError(apiErr))
+	assert.False(t, types.IsRecordErrorLog(apiErr))
+}
+
+func TestNativeClaudeShapeAndFallback(t *testing.T) {
+	old := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = old })
+	const start = `{"type":"message_start","message":{"model":"claude","id":"fixture","container":null,"stop_details":null,"diagnostics":{},"usage":{"input_tokens":12,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"inference_geo":"fixture","speed":"standard","output_tokens":1}}}`
+	const delta = `{"type":"message_delta","usage":{"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens_details":{},"output_tokens":7}}`
+	body := "event: message_start\ndata: " + start + "\n\nevent: message_delta\ndata: " + delta + "\n\n"
+	for _, tc := range []struct {
+		name     string
+		settings dto.ChannelSettings
+		native   bool
+	}{
+		{"default", dto.ChannelSettings{}, false},
+		{"body only", dto.ChannelSettings{PassThroughBodyEnabled: true}, false},
+		{"response only", dto.ChannelSettings{PassThroughResponseEnabled: true}, true},
+		{"thinking", dto.ChannelSettings{PassThroughResponseEnabled: true, ThinkingToContent: true}, false},
+		{"format", dto.ChannelSettings{PassThroughResponseEnabled: true, ForceFormat: true}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, w, info := nativeClaude(t)
+			info.ChannelSetting = tc.settings
+			result, apiErr := new(Adaptor).DoResponse(c, &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, info)
+			require.Nil(t, apiErr)
+			assert.Equal(t, 19, result.(*dto.Usage).TotalTokens)
+			if tc.native {
+				assert.Equal(t, body, w.Body.String())
+				return
+			}
+			assert.Contains(t, w.Body.String(), "\n\n\n")
+		})
+	}
+}
+
+func TestNativeClaudeTransport(t *testing.T) {
+	const terminal = "event: message_delta\r\ndata: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":10,\"output_tokens\":6}}\r\n\r\n"
+	body := []byte(": 🌊\r\n\r\ndata: " + strings.Repeat("x", (1<<20)+1) + "\r\n\r\n" + terminal + "event: unfinished\r\ndata: {")
+	for _, coding := range []string{"identity", "gzip", "transport decompressed"} {
+		t.Run(coding, func(t *testing.T) {
+			c, w, info := nativeClaude(t)
+			var b bytes.Buffer
+			h := http.Header{"Content-Length": {"1"}, "Transfer-Encoding": {"chunked"}, "Set-Cookie": {"private"}, "Content-Type": {"text/event-stream"}}
+			if coding != "identity" {
+				h.Set("Content-Encoding", "gzip")
+			}
+			if coding == "gzip" {
+				z := gzip.NewWriter(&b)
+				_, err := z.Write(body)
+				require.NoError(t, err)
+				require.NoError(t, z.Close())
+			} else {
+				b.Write(body)
+			}
+			resp := &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(io.MultiReader(bytes.NewReader(b.Next(3)), &b)), Uncompressed: coding == "transport decompressed"}
+			result, err := new(Adaptor).DoResponse(c, resp, info)
+			require.Nil(t, err)
+			assert.True(t, w.Flushed)
+			assert.Equal(t, sha256.Sum256(body), sha256.Sum256(w.Body.Bytes()))
+			for _, k := range []string{"Content-Encoding", "Content-Length", "Transfer-Encoding", "Set-Cookie"} {
+				assert.Empty(t, w.Header().Get(k))
+			}
+			assert.Equal(t, 16, result.(*dto.Usage).TotalTokens)
+		})
+	}
+}
+
+func TestNativeClaudeReadFailure(t *testing.T) {
+	for _, prefix := range []string{"", "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11,\"output_tokens\":1}}}\n\n: partial"} {
+		c, w, info := nativeClaude(t)
+		resp := &http.Response{StatusCode: 200, Header: http.Header{"Request-Id": {"test"}}, Body: io.NopCloser(io.MultiReader(strings.NewReader(prefix), iotest.ErrReader(io.ErrUnexpectedEOF)))}
+		usage, apiErr := new(Adaptor).DoResponse(c, resp, info)
+		if prefix == "" {
+			require.NotNil(t, apiErr)
+			assert.False(t, c.Writer.Written())
+			assert.Empty(t, w.Header().Get("Request-Id"))
+			continue
+		}
+		require.Nil(t, apiErr)
+		assert.Equal(t, prefix, w.Body.String())
+		assert.Equal(t, 12, usage.(*dto.Usage).TotalTokens)
+		assert.False(t, info.StreamStatus.IsNormalEnd())
+	}
+}

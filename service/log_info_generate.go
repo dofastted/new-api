@@ -60,6 +60,9 @@ func GenerateTextOtherInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, m
 
 	adminInfo := make(map[string]interface{})
 	adminInfo["use_channel"] = ctx.GetStringSlice("use_channel")
+	if relayInfo.ChannelMeta != nil && relayInfo.ChannelSetting.PassThroughResponseEnabled {
+		adminInfo["native_response"] = ctx.GetBool("native_response_committed")
+	}
 	isMultiKey := common.GetContextKeyBool(ctx, constant.ContextKeyChannelIsMultiKey)
 	if isMultiKey {
 		adminInfo["is_multi_key"] = true
@@ -107,6 +110,9 @@ func appendStreamStatus(relayInfo *relaycommon.RelayInfo, other map[string]inter
 	streamInfo := map[string]interface{}{
 		"status":     status,
 		"end_reason": string(ss.EndReason),
+	}
+	if ss.EndReason == relaycommon.StreamEndReasonClientGone {
+		streamInfo["status_code"] = 499
 	}
 	if ss.EndError != nil {
 		streamInfo["end_error"] = ss.EndError.Error()

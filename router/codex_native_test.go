@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/pricingruntime"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -47,6 +48,8 @@ func nativeRouter(t *testing.T, upstream http.HandlerFunc) *gin.Engine {
 	require.NoError(t, err)
 	service.SetHttpClientForTest(server.Client())
 	t.Cleanup(func() {
+		// Async relay metrics still read RedisEnabled after ServeHTTP returns.
+		require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 3*time.Second, time.Millisecond)
 		model.DB, common.RedisEnabled, common.MemoryCacheEnabled = previousDB, redis, memory
 		common.SQLitePath, common.IsMasterNode = previousPath, master
 		common.SetMainDatabaseType(mainType)
@@ -404,4 +407,30 @@ func TestResponsesRetryUsesCurrentBodyLength(t *testing.T) {
 	response := postNative(engine, "owner", "/v1/responses", body)
 	assert.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	assert.Equal(t, []string{"Bearer upstream-key", "Bearer pass-through-key"}, attempts)
+}
+
+func TestNativeResponsesRoundTrip(t *testing.T) {
+	const requestBody = `{ "model":"gpt-6-sol", "input":"test", "stream":true, "extra":9007199254740993 }`
+	const body = ": ping\r\nid: foo\r\nretry: 12\r\nevent: response.failed\r\ndata: {\"type\":\"response.failed\",\"error\":{\"message\":\"fixture\"}}\r\n\r\ndata: invalid\n\n: tail"
+	var calls atomic.Int32
+	engine := nativeRouter(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		got, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		assert.Equal(t, requestBody, string(got))
+		assert.Empty(t, r.Header.Get("Cookie"))
+		assert.Empty(t, r.Header.Get("X-Kin-Account-Ref"))
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		for _, s := range []string{body[:4], body[4:]} {
+			_, err = w.Write([]byte(s))
+			assert.NoError(t, err)
+			w.(http.Flusher).Flush()
+		}
+	})
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", 17).Updates(map[string]any{"setting": `{"pass_through_body_enabled":true,"pass_through_response_enabled":true}`, "header_override": `{"*":""}`}).Error)
+	enableFreeResponsesRelay(t)
+	r := postNative(engine, "owner", "/v1/responses", requestBody)
+	assert.Equal(t, http.StatusOK, r.Code)
+	assert.Equal(t, body, r.Body.String())
+	assert.EqualValues(t, 1, calls.Load())
 }
