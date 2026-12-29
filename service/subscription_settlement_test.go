@@ -210,6 +210,15 @@ func TestSubscriptionSettlementPostgres(t *testing.T) {
 		assert.Equal(t, 20, getUserQuota(t, 5))
 		assert.Equal(t, 5, getLastLog(t).Quota)
 	})
+	t.Run("drain outstanding refund", func(t *testing.T) {
+		session, _, err := start(6, 0)
+		require.NoError(t, err)
+		require.Equal(t, int64(6), getSubscriptionUsed(t, 6))
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		session.Refund(c)
+		WaitForBillingRefunds()
+		require.Equal(t, int64(5), getSubscriptionUsed(t, 6))
+	})
 	t.Run("legacy settlement", func(t *testing.T) {
 		_, info, err := start(6, 1)
 		require.NoError(t, err)
@@ -254,4 +263,33 @@ func TestTaskSubscriptionShortfallRefund(t *testing.T) {
 	RefundTaskQuota(context.Background(), task, "fixture")
 	assert.Equal(t, int64(5), getSubscriptionUsed(t, 1))
 	assert.Equal(t, 5, getLastLog(t).Quota)
+}
+
+func TestDrainFlushesWalletRefundOnce(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	pool.SetMaxOpenConns(1)
+	old, batch := model.DB, common.BatchUpdateEnabled
+	model.DB, common.BatchUpdateEnabled = db, true
+	t.Cleanup(func() {
+		model.DB, common.BatchUpdateEnabled = old, batch
+		assert.NoError(t, pool.Close())
+	})
+	require.NoError(t, db.AutoMigrate(&model.User{}))
+	seedUser(t, 1, 12)
+	session := &BillingSession{
+		relayInfo:     &relaycommon.RelayInfo{UserId: 1, IsPlayground: true},
+		funding:       &WalletFunding{userId: 1, consumed: 8},
+		tokenConsumed: 8,
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	session.Refund(c)
+	session.Refund(c)
+	WaitForBillingRefunds()
+	require.Equal(t, 12, getUserQuota(t, 1))
+	model.FlushBatchUpdates()
+	model.FlushBatchUpdates()
+	require.Equal(t, 20, getUserQuota(t, 1))
 }

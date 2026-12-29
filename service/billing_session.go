@@ -69,6 +69,13 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	return tokenErr
 }
 
+var billingRefunds sync.WaitGroup
+
+// WaitForBillingRefunds waits for refunds scheduled by drained HTTP handlers.
+func WaitForBillingRefunds() {
+	billingRefunds.Wait()
+}
+
 // Refund 退还所有预扣费，幂等安全，异步执行。
 func (s *BillingSession) Refund(c *gin.Context) {
 	s.mu.Lock()
@@ -94,7 +101,9 @@ func (s *BillingSession) Refund(c *gin.Context) {
 	subscriptionId := s.relayInfo.SubscriptionId
 	funding := s.funding
 
+	billingRefunds.Add(1)
 	gopool.Go(func() {
+		defer billingRefunds.Done()
 		// 1) 退还资金来源
 		if err := funding.Refund(); err != nil {
 			common.SysLog("error refunding billing source: " + err.Error())

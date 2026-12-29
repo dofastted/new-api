@@ -6,10 +6,13 @@ import (
 	"embed"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -223,9 +226,56 @@ func main() {
 	// Log startup success message
 	common.LogStartupSuccess(startTime, port)
 
-	err = server.Run(":" + port)
+	stop, unregister := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer unregister()
+	listener, err := net.Listen("tcp", ":"+port)
 	if err != nil {
 		common.FatalLog("failed to start HTTP server: " + err.Error())
+		return
+	}
+	// Reserve part of a typical ten-second stop window for cancellation and billing.
+	if err := serveUntilStopped(stop, listener, server.Handler(), 4*time.Second, 9*time.Second, func() {
+		service.WaitForBillingRefunds()
+		model.FlushBatchUpdates()
+	}); err != nil {
+		common.SysError("HTTP server stopped: " + err.Error())
+	}
+}
+
+func serveUntilStopped(stop context.Context, listener net.Listener, handler http.Handler, grace, limit time.Duration, flush func()) error {
+	// Keep active requests alive during the initial drain. If the upstream is
+	// stalled, the existing request cancellation path settles partial usage.
+	requests, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	server := &http.Server{
+		Handler:     handler,
+		BaseContext: func(net.Listener) context.Context { return requests },
+	}
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(listener) }()
+	select {
+	case err := <-served:
+		return err
+	case <-stop.Done():
+	}
+	shutdown, done := context.WithTimeout(context.Background(), limit)
+	defer done()
+	interrupt := time.AfterFunc(grace, cancel)
+	defer interrupt.Stop()
+	if err := server.Shutdown(shutdown); err != nil {
+		return err
+	}
+	// Only wait for asynchronous refunds once handlers have finished scheduling them.
+	flushed := make(chan struct{})
+	go func() {
+		flush()
+		close(flushed)
+	}()
+	select {
+	case <-flushed:
+		return nil
+	case <-shutdown.Done():
+		return shutdown.Err()
 	}
 }
 
