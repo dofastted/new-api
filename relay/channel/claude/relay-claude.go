@@ -791,6 +791,25 @@ func FormatClaudeResponseInfo(claudeResponse *dto.ClaudeResponse, oaiResponse *d
 	return true
 }
 
+// Claude reports cumulative server-tool counters. A repeated delta must not
+// charge the same search twice, and an interrupted turn may only have a start.
+func observeClaudeStreamSearch(c *gin.Context, response *dto.ClaudeResponse) {
+	var usage *dto.ClaudeUsage
+	switch response.Type {
+	case "message_start":
+		if response.Message != nil {
+			usage = response.Message.Usage
+		}
+	case "message_delta":
+		usage = response.Usage
+	}
+	if usage != nil && usage.ServerToolUse != nil {
+		if calls := usage.ServerToolUse.WebSearchRequests; calls > c.GetInt("claude_web_search_requests") {
+			c.Set("claude_web_search_requests", calls)
+		}
+	}
+}
+
 func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo, data string) *types.NewAPIError {
 	var claudeResponse dto.ClaudeResponse
 	err := common.UnmarshalJsonStr(data, &claudeResponse)
@@ -801,6 +820,7 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	if claudeError := claudeResponse.GetClaudeError(); claudeError != nil && claudeError.Type != "" {
 		return types.WithClaudeError(*claudeError, http.StatusInternalServerError)
 	}
+	observeClaudeStreamSearch(c, &claudeResponse)
 	if claudeResponse.StopReason != "" {
 		maybeMarkClaudeRefusal(c, claudeResponse.StopReason)
 	}
