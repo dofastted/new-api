@@ -74,7 +74,8 @@ API container.
 
 `deploy` runs the binary's read-only schema compatibility preflight before it
 starts the candidate. The preflight refuses missing tables, missing columns,
-incompatible column families, and incompatible nullability. A failed
+incompatible column families, incompatible nullability, and the unique
+`quota_data` bucket index required for concurrent dashboard writes. A failed
 preflight stops the blue-green path and requires the normal maintenance
 migration procedure with a backup and a rollback plan.
 

@@ -60,6 +60,9 @@ func checkSchemaModels(db *gorm.DB, models []any) error {
 				return fmt.Errorf("table %q column %q has incompatible nullability", statement.Schema.Table, field.DBName)
 			}
 		}
+		if statement.Schema.Table == "quota_data" && !db.Migrator().HasIndex(model, quotaDataBucketIndexName) {
+			return fmt.Errorf("table %q is missing unique index %q required for concurrent dashboard writes", statement.Schema.Table, quotaDataBucketIndexName)
+		}
 	}
 	return nil
 }

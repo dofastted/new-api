@@ -15,17 +15,110 @@ import (
 // QuotaData 柱状图数据
 type QuotaData struct {
 	Id        int    `json:"id"`
-	UserID    int    `json:"user_id" gorm:"index"`
-	Username  string `json:"username" gorm:"index:idx_qdt_model_user_name,priority:2;size:64;default:''"`
-	ModelName string `json:"model_name" gorm:"index:idx_qdt_model_user_name,priority:1;size:64;default:''"`
-	CreatedAt int64  `json:"created_at" gorm:"bigint;index:idx_qdt_created_at,priority:2"`
-	UseGroup  string `json:"use_group" gorm:"index;size:64;default:''"`
-	TokenID   int    `json:"token_id" gorm:"index;default:0"`
-	ChannelID int    `json:"channel_id" gorm:"index;default:0"`
-	NodeName  string `json:"node_name" gorm:"index;size:64;default:''"`
+	UserID    int    `json:"user_id" gorm:"index;uniqueIndex:uk_quota_data_bucket,priority:1"`
+	Username  string `json:"username" gorm:"index:idx_qdt_model_user_name,priority:2;size:64;default:'';uniqueIndex:uk_quota_data_bucket,priority:2"`
+	ModelName string `json:"model_name" gorm:"index:idx_qdt_model_user_name,priority:1;size:64;default:'';uniqueIndex:uk_quota_data_bucket,priority:3"`
+	CreatedAt int64  `json:"created_at" gorm:"bigint;index:idx_qdt_created_at,priority:2;uniqueIndex:uk_quota_data_bucket,priority:4"`
+	UseGroup  string `json:"use_group" gorm:"index;size:64;default:'';uniqueIndex:uk_quota_data_bucket,priority:5"`
+	TokenID   int    `json:"token_id" gorm:"index;default:0;uniqueIndex:uk_quota_data_bucket,priority:6"`
+	ChannelID int    `json:"channel_id" gorm:"index;default:0;uniqueIndex:uk_quota_data_bucket,priority:7"`
+	NodeName  string `json:"node_name" gorm:"index;size:64;default:'';uniqueIndex:uk_quota_data_bucket,priority:8"`
 	TokenUsed int    `json:"token_used" gorm:"default:0"`
 	Count     int    `json:"count" gorm:"default:0"`
 	Quota     int    `json:"quota" gorm:"default:0"`
+}
+
+const quotaDataBucketIndexName = "uk_quota_data_bucket"
+
+type quotaDataBucketKey struct {
+	UserID    int
+	Username  string
+	ModelName string
+	CreatedAt int64
+	UseGroup  string
+	TokenID   int
+	ChannelID int
+	NodeName  string
+}
+
+type quotaDataDuplicateBucket struct {
+	quotaDataBucketKey
+	DuplicateCount int64 `gorm:"column:duplicate_count"`
+}
+
+func quotaDataBucketKeyFromRow(row *QuotaData) quotaDataBucketKey {
+	return quotaDataBucketKey{
+		UserID:    row.UserID,
+		Username:  row.Username,
+		ModelName: row.ModelName,
+		CreatedAt: row.CreatedAt,
+		UseGroup:  row.UseGroup,
+		TokenID:   row.TokenID,
+		ChannelID: row.ChannelID,
+		NodeName:  row.NodeName,
+	}
+}
+
+func quotaDataBucketScope(db *gorm.DB, key quotaDataBucketKey) *gorm.DB {
+	return db.Table("quota_data").Where(
+		"user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
+		key.UserID, key.Username, key.ModelName, key.CreatedAt, key.UseGroup, key.TokenID, key.ChannelID, key.NodeName,
+	)
+}
+
+// deduplicateQuotaDataBuckets makes the historical check-then-insert rows safe
+// to migrate to the unique bucket index without dropping their totals.
+func deduplicateQuotaDataBuckets() error {
+	if DB == nil || !DB.Migrator().HasTable(&QuotaData{}) {
+		return nil
+	}
+
+	duplicates := make([]quotaDataDuplicateBucket, 0)
+	err := DB.Model(&QuotaData{}).
+		Select("user_id, username, model_name, created_at, use_group, token_id, channel_id, node_name, COUNT(*) AS duplicate_count").
+		Group("user_id, username, model_name, created_at, use_group, token_id, channel_id, node_name").
+		Having("COUNT(*) > ?", 1).
+		Scan(&duplicates).Error
+	if err != nil {
+		return err
+	}
+
+	for _, duplicate := range duplicates {
+		key := duplicate.quotaDataBucketKey
+		err := DB.Transaction(func(tx *gorm.DB) error {
+			rows := make([]QuotaData, 0, duplicate.DuplicateCount)
+			if err := quotaDataBucketScope(tx, key).Order("id ASC").Find(&rows).Error; err != nil {
+				return err
+			}
+			if len(rows) < 2 {
+				return nil
+			}
+
+			merged := rows[0]
+			for _, row := range rows[1:] {
+				merged.Count += row.Count
+				merged.Quota += row.Quota
+				merged.TokenUsed += row.TokenUsed
+			}
+			if err := tx.Model(&QuotaData{}).Where("id = ?", merged.Id).Updates(map[string]interface{}{
+				"count":      merged.Count,
+				"quota":      merged.Quota,
+				"token_used": merged.TokenUsed,
+			}).Error; err != nil {
+				return err
+			}
+
+			ids := make([]int, 0, len(rows)-1)
+			for _, row := range rows[1:] {
+				ids = append(ids, row.Id)
+			}
+			return tx.Where("id IN ?", ids).Delete(&QuotaData{}).Error
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type QuotaDataLogParams struct {
@@ -130,10 +223,7 @@ func FlushQuotaDataCache() error {
 	// 3. 如果没有数据，就插入数据
 	for key, quotaData := range CacheQuotaData {
 		quotaDataDB := &QuotaData{}
-		queryErr := DB.Table("quota_data").
-			Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
-				quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.CreatedAt, quotaData.UseGroup, quotaData.TokenID, quotaData.ChannelID, quotaData.NodeName).
-			First(quotaDataDB).Error
+		queryErr := quotaDataBucketScope(DB, quotaDataBucketKeyFromRow(quotaData)).First(quotaDataDB).Error
 		if queryErr != nil && !errors.Is(queryErr, gorm.ErrRecordNotFound) {
 			flushErr = errors.Join(flushErr, queryErr)
 			continue
@@ -148,7 +238,22 @@ func FlushQuotaDataCache() error {
 			}
 		} else {
 			if err := DB.Table("quota_data").Create(quotaData).Error; err != nil {
-				flushErr = errors.Join(flushErr, err)
+				var concurrentQuotaData QuotaData
+				lookupErr := quotaDataBucketScope(DB, quotaDataBucketKeyFromRow(quotaData)).First(&concurrentQuotaData).Error
+				if lookupErr == nil {
+					if mergeErr := increaseQuotaData(quotaData); mergeErr == nil {
+						flushed[key] = struct{}{}
+						continue
+					} else {
+						flushErr = errors.Join(flushErr, err, mergeErr)
+						continue
+					}
+				}
+				if !errors.Is(lookupErr, gorm.ErrRecordNotFound) {
+					flushErr = errors.Join(flushErr, err, lookupErr)
+				} else {
+					flushErr = errors.Join(flushErr, err)
+				}
 				continue
 			}
 		}
@@ -166,9 +271,7 @@ func FlushQuotaDataCache() error {
 }
 
 func increaseQuotaData(quotaData *QuotaData) error {
-	return DB.Table("quota_data").
-		Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
-			quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.CreatedAt, quotaData.UseGroup, quotaData.TokenID, quotaData.ChannelID, quotaData.NodeName).
+	return quotaDataBucketScope(DB, quotaDataBucketKeyFromRow(quotaData)).
 		Updates(map[string]interface{}{
 			"count":      gorm.Expr("count + ?", quotaData.Count),
 			"quota":      gorm.Expr("quota + ?", quotaData.Quota),
