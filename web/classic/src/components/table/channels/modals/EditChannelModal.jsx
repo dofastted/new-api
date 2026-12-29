@@ -2530,7 +2530,21 @@ const EditChannelModal = (props) => {
 
                   <Form.Switch field='thinking_to_content' label={t('思考内容转换')} checkedText={t('开')} uncheckedText={t('关')} onChange={(value) => handleChannelSettingsChange('thinking_to_content', value)} extraText={t('将 reasoning_content 转换为 <think> 标签拼接到内容中')} />
                   <Form.Switch field='pass_through_body_enabled' label={t('透传请求体')} checkedText={t('开')} uncheckedText={t('关')} onChange={(value) => handleChannelSettingsChange('pass_through_body_enabled', value)} extraText={t('启用请求体透传功能')} />
-                  <Form.Switch field='pass_through_response_enabled' label={t('透传响应')} checkedText={t('开')} uncheckedText={t('关')} onChange={(value) => handleChannelSettingsChange('pass_through_response_enabled', value)} extraText={t('同协议时逐字节转发响应，不注入 SSE 心跳。需要转换协议或改写内容时回退到常规处理。可与请求体透传同时开启。')} />
+                  <Form.Switch
+                    field='pass_through_response_enabled'
+                    label={t('透传响应')}
+                    checkedText={t('开')}
+                    uncheckedText={t('关')}
+                    onChange={(value) =>
+                      handleChannelSettingsChange(
+                        'pass_through_response_enabled',
+                        value,
+                      )
+                    }
+                    extraText={t(
+                      '同协议时逐字节转发响应，不注入 SSE 心跳。需要转换协议或改写内容时回退到常规处理。可与请求体透传同时开启。',
+                    )}
+                  />
 
                   <Form.Input field='proxy' label={t('代理地址')} placeholder={t('例如: socks5://user:pass@host:port')} onChange={(value) => handleChannelSettingsChange('proxy', value)} showClear extraText={t('用于配置网络代理，支持 socks5 协议')} />
 

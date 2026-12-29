@@ -3294,7 +3294,9 @@ export function ChannelMutateDrawer({
                           render={({ field }) => (
                             <FormItem className='flex items-center justify-between gap-4 px-4 py-3'>
                               <div className='space-y-0.5'>
-                                <FormLabel>{t('Pass Through Response')}</FormLabel>
+                                <FormLabel>
+                                  {t('Pass Through Response')}
+                                </FormLabel>
                                 <FormDescription>
                                   {t(
                                     'Forward same-protocol responses byte for byte without adding SSE heartbeats. Protocol conversion or content rewriting restores normal processing. Can be combined with request body pass-through.'
