@@ -159,6 +159,12 @@ func appendBillingInfo(relayInfo *relaycommon.RelayInfo, other map[string]interf
 		// Compute "this request" subscription consumed + remaining
 		consumed := relayInfo.SubscriptionPreConsumed + relayInfo.SubscriptionPostDelta
 		usedFinal := relayInfo.SubscriptionAmountUsedAfterPreConsume + relayInfo.SubscriptionPostDelta
+		if relayInfo.SubscriptionShortfall > 0 {
+			other["subscription_requested"] = consumed + relayInfo.SubscriptionShortfall
+			other["subscription_shortfall"] = relayInfo.SubscriptionShortfall
+			// Concurrent reservations can make the precharge snapshot stale.
+			usedFinal = relayInfo.SubscriptionAmountTotal
+		}
 		if consumed < 0 {
 			consumed = 0
 		}
@@ -174,7 +180,7 @@ func appendBillingInfo(relayInfo *relaycommon.RelayInfo, other map[string]interf
 			other["subscription_used"] = usedFinal
 			other["subscription_remain"] = remain
 		}
-		if consumed > 0 {
+		if consumed > 0 || relayInfo.SubscriptionShortfall > 0 {
 			other["subscription_consumed"] = consumed
 		}
 		// Wallet quota is not deducted when billed from subscription.

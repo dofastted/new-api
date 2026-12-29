@@ -108,6 +108,8 @@ type TaskPrivateData struct {
 	SubscriptionId int                 `json:"subscription_id,omitempty"` // 订阅 ID，用于订阅退款
 	TokenId        int                 `json:"token_id,omitempty"`        // 令牌 ID，用于令牌额度退款
 	BillingContext *TaskBillingContext `json:"billing_context,omitempty"` // 计费参数快照（用于轮询阶段重新计算）
+	// Quota records usage. Only the charged part can be returned on failure.
+	SubscriptionShortfall int `json:"subscription_shortfall,omitempty"`
 }
 
 // TaskBillingContext freezes the complete submit-time billing decision plus
@@ -255,6 +257,7 @@ func InitTask(platform constant.TaskPlatform, relayInfo *commonRelay.RelayInfo) 
 		}
 	}
 	if relayInfo != nil {
+		privateData.SubscriptionShortfall = int(relayInfo.SubscriptionShortfall)
 		decision := relayInfo.PriceData.BillingDecision
 		otherRatios := make(map[string]float64, len(relayInfo.PriceData.OtherRatios))
 		for key, ratio := range relayInfo.PriceData.OtherRatios {
