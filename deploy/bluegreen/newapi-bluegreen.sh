@@ -22,8 +22,13 @@ BG_HEALTH_PATH=${BG_HEALTH_PATH:-/api/status}
 BG_HEALTH_TIMEOUT=${BG_HEALTH_TIMEOUT:-120}
 BG_DRAIN_TIMEOUT=${BG_DRAIN_TIMEOUT:-900}
 BG_DRAIN_STABLE_SECONDS=${BG_DRAIN_STABLE_SECONDS:-3}
+BG_DRAIN_PRE_STOP_WAIT=${BG_DRAIN_PRE_STOP_WAIT:-5}
+BG_DRAIN_CONNECTION_MODE=${BG_DRAIN_CONNECTION_MODE:-graceful}
 BG_STOP_TIMEOUT=${BG_STOP_TIMEOUT:-60}
 BG_SHUTDOWN_TIMEOUT_SECONDS=${BG_SHUTDOWN_TIMEOUT_SECONDS:-900}
+BG_LEGACY_FLUSH_WAIT=${BG_LEGACY_FLUSH_WAIT:-8}
+BG_LEADER_GATE_FILE=${BG_LEADER_GATE_FILE:-$BG_STATE_DIR/leader-active}
+BG_LEADER_WAIT_TIMEOUT=${BG_LEADER_WAIT_TIMEOUT:-30}
 BG_NGINX_TEST_COMMAND=${BG_NGINX_TEST_COMMAND:-nginx -t}
 BG_NGINX_RELOAD_COMMAND=${BG_NGINX_RELOAD_COMMAND:-nginx -s reload}
 
@@ -66,11 +71,15 @@ load_state() {
   GREEN_PORT=$(state_get green_port)
   BLUE_IMAGE=$(state_get blue_image)
   GREEN_IMAGE=$(state_get green_image)
+  BLUE_IMAGE_ID=$(state_get blue_image_id)
+  GREEN_IMAGE_ID=$(state_get green_image_id)
   CANDIDATE_COLOR=$(state_get candidate_color)
   DRAINING_COLOR=$(state_get draining_color)
   ROLLBACK_COLOR=$(state_get rollback_color)
   PENDING_COLOR=$(state_get pending_color)
   PENDING_PORT=$(state_get pending_port)
+  PENDING_PHASE=$(state_get pending_phase)
+  LEGACY_ACTIVE=$(state_get legacy_active)
 }
 
 write_state() {
@@ -86,11 +95,15 @@ blue_port=$BLUE_PORT
 green_port=$GREEN_PORT
 blue_image=$BLUE_IMAGE
 green_image=$GREEN_IMAGE
+blue_image_id=$BLUE_IMAGE_ID
+green_image_id=$GREEN_IMAGE_ID
 candidate_color=$CANDIDATE_COLOR
 draining_color=$DRAINING_COLOR
 rollback_color=$ROLLBACK_COLOR
 pending_color=$PENDING_COLOR
 pending_port=$PENDING_PORT
+pending_phase=$PENDING_PHASE
+legacy_active=$LEGACY_ACTIVE
 STATE
   chmod 600 "$temporary"
   mv -f "$temporary" "$BG_STATE_FILE"
@@ -108,6 +121,18 @@ image_for() {
   if [[ $1 == blue ]]; then printf '%s' "$BLUE_IMAGE"; else printf '%s' "$GREEN_IMAGE"; fi
 }
 
+image_id_for() {
+  if [[ $1 == blue ]]; then printf '%s' "$BLUE_IMAGE_ID"; else printf '%s' "$GREEN_IMAGE_ID"; fi
+}
+
+docker_image_id() {
+  docker image inspect --format '{{.Id}}' "$1"
+}
+
+container_image_id() {
+  docker inspect --format '{{.Image}}' "$1"
+}
+
 set_color_value() {
   local color=$1 field=$2 value=$3
   case "$color:$field" in
@@ -117,6 +142,8 @@ set_color_value() {
     green:port) GREEN_PORT=$value ;;
     blue:image) BLUE_IMAGE=$value ;;
     green:image) GREEN_IMAGE=$value ;;
+    blue:image_id) BLUE_IMAGE_ID=$value ;;
+    green:image_id) GREEN_IMAGE_ID=$value ;;
     *) die "invalid state field: $color:$field" ;;
   esac
 }
@@ -138,6 +165,8 @@ initialise_state() {
   GREEN_PORT=$BG_GREEN_PORT
   BLUE_IMAGE=
   GREEN_IMAGE=
+  BLUE_IMAGE_ID=
+  GREEN_IMAGE_ID=
   set_color_value "$ACTIVE_COLOR" container "$BG_INITIAL_CONTAINER"
   set_color_value "$ACTIVE_COLOR" port "$BG_INITIAL_PORT"
   local initial_image=${BG_INITIAL_IMAGE:-}
@@ -145,11 +174,20 @@ initialise_state() {
     initial_image=$(docker inspect --format '{{.Config.Image}}' "$BG_INITIAL_CONTAINER") || die 'cannot read initial container image'
   fi
   set_color_value "$ACTIVE_COLOR" image "$initial_image"
+  local initial_image_id
+  initial_image_id=$(container_image_id "$BG_INITIAL_CONTAINER") || die 'cannot read initial container image id'
+  set_color_value "$ACTIVE_COLOR" image_id "$initial_image_id"
   CANDIDATE_COLOR=
   DRAINING_COLOR=
   ROLLBACK_COLOR=
   PENDING_COLOR=
   PENDING_PORT=
+  PENDING_PHASE=
+  LEGACY_ACTIVE=${BG_INITIAL_LEGACY_ACTIVE:-yes}
+  if [[ $LEGACY_ACTIVE == no ]]; then
+    mkdir -p "$(dirname "$BG_LEADER_GATE_FILE")"
+    : >"$BG_LEADER_GATE_FILE"
+  fi
   write_state
   log "initialized state with active color $ACTIVE_COLOR"
 }
@@ -170,11 +208,24 @@ run_schema_check() {
 }
 
 start_container() {
-  local color=$1 image=$2 container port
+  local color=$1 image=$2 container port desired_id actual_id
   container=$(container_for "$color")
   port=$(port_for "$color")
   [[ -n $container ]] || die "no container name configured for $color"
   [[ -n $port ]] || die "no port configured for $color"
+  [[ -n $image ]] || die "no image configured for $color"
+  desired_id=$(docker_image_id "$image") || die "cannot inspect requested image: $image"
+  set_color_value "$color" image_id "$desired_id"
+  if docker inspect "$container" >/dev/null 2>&1; then
+    actual_id=$(container_image_id "$container") || die "cannot inspect container image: $container"
+    if [[ $actual_id != "$desired_id" ]]; then
+      if [[ $(docker inspect --format '{{.State.Running}}' "$container") == true ]]; then
+        die "running container $container has image $actual_id, expected $desired_id"
+      fi
+      log "removing stopped $color container with stale image: $container"
+      docker rm "$container" >/dev/null
+    fi
+  fi
   if docker inspect "$container" >/dev/null 2>&1; then
     if [[ $(docker inspect --format '{{.State.Running}}' "$container") == true ]]; then
       log "$color container already running: $container"
@@ -182,14 +233,19 @@ start_container() {
     fi
     docker start "$container" >/dev/null
   else
-    [[ -n $image ]] || die "no image configured for $color"
     export NEW_API_IMAGE=$image
     compose_prefix
     docker compose "${COMPOSE_ARGS[@]}" run -d --no-deps \
       --name "$container" -p "127.0.0.1:${port}:3000" \
+      -v "$(dirname "$BG_LEADER_GATE_FILE"):/run/newapi-bluegreen:ro" \
       -e NODE_TYPE=slave -e NODE_NAME="newapi-${color}" -e PORT=3000 \
+      -e NEW_API_LEADER_ELECTION=true \
+      -e NEW_API_LEADER_WAIT_FOR_HANDOVER=true \
+      -e NEW_API_LEADER_ACTIVATION_FILE=/run/newapi-bluegreen/leader-active \
       -e SHUTDOWN_TIMEOUT_SECONDS="$BG_SHUTDOWN_TIMEOUT_SECONDS" "$BG_SERVICE" >/dev/null
   fi
+  actual_id=$(container_image_id "$container") || die "cannot inspect started container image: $container"
+  [[ $actual_id == "$desired_id" ]] || die "container $container started with unexpected image $actual_id, expected $desired_id"
   # Blue-green containers are stopped by this script after drain. They must not
   # restart behind the operator's back during that state transition.
   docker update --restart=no "$container" >/dev/null
@@ -220,6 +276,20 @@ health_check() {
   return 1
 }
 
+leader_ready() {
+  local color=$1 port=$2 deadline=$((SECONDS + BG_LEADER_WAIT_TIMEOUT)) headers
+  [[ ${BG_LEADER_ELECTION:-1} != 1 ]] && return 0
+  while (( SECONDS < deadline )); do
+    headers=$(curl --silent --show-error --fail --max-time 5 -D - -o /dev/null "http://127.0.0.1:${port}${BG_HEALTH_PATH}" || true)
+    if grep -Eiq '^X-New-API-Leader:[[:space:]]*true[[:space:]]*$' <<<"$headers"; then
+      log "$color holds the primary lease"
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
 run_smoke() {
   local color=$1 port
   port=$(port_for "$color")
@@ -227,6 +297,32 @@ run_smoke() {
     log "running smoke command against $color"
     BG_PORT=$port BG_COLOR=$color bash -c "$BG_SMOKE_COMMAND"
   fi
+}
+
+verify_traffic() {
+  local color=$1 port deadline headers
+  port=$(port_for "$color")
+  [[ -n ${BG_VERIFY_TRAFFIC_COMMAND:-} || -n ${BG_TRAFFIC_URL:-} ]] || die 'BG_TRAFFIC_URL or BG_VERIFY_TRAFFIC_COMMAND is required to verify the Nginx backend after reload'
+  log "verifying Nginx traffic reaches $color"
+  deadline=$((SECONDS + BG_LEADER_WAIT_TIMEOUT))
+  while (( SECONDS < deadline )); do
+    if [[ -n ${BG_VERIFY_TRAFFIC_COMMAND:-} ]]; then
+      if BG_PORT=$port BG_COLOR=$color bash -c "$BG_VERIFY_TRAFFIC_COMMAND"; then
+        return
+      fi
+    elif headers=$(curl --silent --show-error --fail --max-time 10 -D - -o /dev/null "$BG_TRAFFIC_URL"); then
+      if grep -Eiq "^X-New-API-Node:[[:space:]]*newapi-${color}[[:space:]]*$" <<<"$headers"; then
+        return
+      fi
+    fi
+    sleep 1
+  done
+  die "Nginx traffic did not reach $color within ${BG_LEADER_WAIT_TIMEOUT}s"
+}
+
+activate_leader_gate() {
+  mkdir -p "$(dirname "$BG_LEADER_GATE_FILE")"
+  : >"$BG_LEADER_GATE_FILE"
 }
 
 current_nginx_port() {
@@ -242,15 +338,43 @@ update_nginx() {
   if [[ -f $BG_NGINX_INCLUDE ]]; then cp -p "$BG_NGINX_INCLUDE" "$backup"; else : >"$backup"; fi
   printf 'server 127.0.0.1:%s;\n' "$port" >"$temporary"
   chmod 644 "$temporary"
+  if [[ -n ${BG_TEST_KILL_SCRIPT_SIGNAL:-} && ${BG_TEST_KILL_PHASE:-} == before_include ]]; then
+    kill -"$BG_TEST_KILL_SCRIPT_SIGNAL" "$$"
+  fi
+  if [[ -n ${BG_TEST_BEFORE_INCLUDE_COMMAND:-} ]]; then
+    BG_PORT=$port bash -c "$BG_TEST_BEFORE_INCLUDE_COMMAND"
+  fi
   mv -f "$temporary" "$BG_NGINX_INCLUDE"
+  PENDING_PHASE=include_written
+  write_state
+  if [[ -n ${BG_TEST_KILL_SCRIPT_SIGNAL:-} && ${BG_TEST_KILL_PHASE:-} == after_include ]]; then
+    kill -"$BG_TEST_KILL_SCRIPT_SIGNAL" "$$"
+  fi
+  if [[ -n ${BG_TEST_AFTER_INCLUDE_COMMAND:-} ]]; then
+    BG_PORT=$port bash -c "$BG_TEST_AFTER_INCLUDE_COMMAND"
+  fi
   if ! bash -c "$BG_NGINX_TEST_COMMAND"; then
     mv -f "$backup" "$BG_NGINX_INCLUDE"
     return 1
+  fi
+  if [[ -n ${BG_TEST_BEFORE_NGINX_RELOAD_COMMAND:-} ]]; then
+    BG_PORT=$port bash -c "$BG_TEST_BEFORE_NGINX_RELOAD_COMMAND"
+  fi
+  if [[ -n ${BG_TEST_KILL_SCRIPT_SIGNAL:-} && ${BG_TEST_KILL_PHASE:-} == before_reload ]]; then
+    kill -"$BG_TEST_KILL_SCRIPT_SIGNAL" "$$"
   fi
   if ! bash -c "$BG_NGINX_RELOAD_COMMAND"; then
     mv -f "$backup" "$BG_NGINX_INCLUDE"
     bash -c "$BG_NGINX_TEST_COMMAND" >/dev/null 2>&1 || true
     return 1
+  fi
+  if [[ -n ${BG_TEST_AFTER_NGINX_RELOAD_COMMAND:-} ]]; then
+    BG_PORT=$port bash -c "$BG_TEST_AFTER_NGINX_RELOAD_COMMAND"
+  fi
+  PENDING_PHASE=reloaded
+  write_state
+  if [[ -n ${BG_TEST_KILL_SCRIPT_SIGNAL:-} && ${BG_TEST_KILL_PHASE:-} == after_reload ]]; then
+    kill -"$BG_TEST_KILL_SCRIPT_SIGNAL" "$$"
   fi
   rm -f "$backup"
 }
@@ -262,6 +386,19 @@ connection_count() {
 
 wait_for_drain() {
   local port=$1 deadline count stable=0
+  if [[ $BG_DRAIN_CONNECTION_MODE != connections ]]; then
+    deadline=$((SECONDS + BG_DRAIN_PRE_STOP_WAIT))
+    while (( SECONDS < deadline )); do
+      count=$(connection_count "$port")
+      log "waiting for Nginx keepalive grace on port $port, upstream connections=$count"
+      sleep 1
+    done
+    count=$(connection_count "$port")
+    if [[ $count != 0 ]]; then
+      log "upstream TCP connections remain on port $port. The application graceful shutdown will drain active handlers and close idle keepalive connections"
+    fi
+    return 0
+  fi
   deadline=$((SECONDS + BG_DRAIN_TIMEOUT))
   while (( SECONDS < deadline )); do
     count=$(connection_count "$port")
@@ -279,31 +416,68 @@ wait_for_drain() {
 
 recover_pending_switch() {
   [[ -n $PENDING_COLOR ]] || return 0
-  local current old_color
-  current=$(current_nginx_port || true)
-  if [[ $current == "$PENDING_PORT" ]]; then
-    log "recovering completed Nginx switch to pending color $PENDING_COLOR"
-    old_color=$ACTIVE_COLOR
-    ACTIVE_COLOR=$PENDING_COLOR
-    ACTIVE_PORT=$PENDING_PORT
-    DRAINING_COLOR=$old_color
-    ROLLBACK_COLOR=$old_color
-    CANDIDATE_COLOR=
-  else
-    log "discarding unapplied pending switch for $PENDING_COLOR"
-  fi
+  local old_color=$ACTIVE_COLOR pending_color=$PENDING_COLOR pending_port=$PENDING_PORT
+  log "recovering pending Nginx switch for $pending_color from phase ${PENDING_PHASE:-unknown}"
+  health_check "$pending_port" || die "pending candidate $pending_color is not healthy"
+  update_nginx "$pending_port" || die 'pending switch recovery could not validate or reload Nginx'
+  verify_traffic "$pending_color"
+  ACTIVE_COLOR=$pending_color
+  ACTIVE_PORT=$pending_port
+  DRAINING_COLOR=$old_color
+  ROLLBACK_COLOR=$old_color
+  CANDIDATE_COLOR=
   PENDING_COLOR=
   PENDING_PORT=
+  PENDING_PHASE=
   write_state
 }
 
+drain_and_stop() {
+  local old_color=$1 expected_active=$2 old_container old_port
+  old_container=$(container_for "$old_color")
+  old_port=$(port_for "$old_color")
+  if ! wait_for_drain "$old_port"; then
+    log "drain timeout for $old_color. It remains running for rollback or continue-drain"
+    return 2
+  fi
+  if [[ $LEGACY_ACTIVE == yes ]]; then
+    log "waiting ${BG_LEGACY_FLUSH_WAIT}s for the legacy batch updater after connections reached zero"
+    sleep "$BG_LEGACY_FLUSH_WAIT"
+  fi
+
+  flock 9
+  load_state
+  if [[ $ACTIVE_COLOR != "$expected_active" || $DRAINING_COLOR != "$old_color" ]]; then
+    flock -u 9
+    log "drain for $old_color was superseded by another switch"
+    return 0
+  fi
+  if ! stop_container_gracefully "$old_container"; then
+    flock -u 9
+    log "old container did not exit within ${BG_STOP_TIMEOUT}s. It remains running for rollback"
+    return 3
+  fi
+  if [[ $LEGACY_ACTIVE == yes ]]; then
+    activate_leader_gate
+    LEGACY_ACTIVE=no
+  fi
+  if ! leader_ready "$expected_active" "$ACTIVE_PORT"; then
+    log "active color $expected_active is serving traffic but has not acquired the primary lease"
+    flock -u 9
+    return 4
+  fi
+  DRAINING_COLOR=
+  write_state
+  flock -u 9
+  log "drain completed for $old_color"
+}
+
 switch_traffic() {
-  local new_color=$1 old_color old_container old_port new_port
+  local new_color=$1 old_color old_port new_port
   [[ $new_color == blue || $new_color == green ]] || die 'switch color must be blue or green'
   [[ $new_color != "$ACTIVE_COLOR" ]] || die "$new_color is already active"
   new_port=$(port_for "$new_color")
   old_color=$ACTIVE_COLOR
-  old_container=$(container_for "$old_color")
   old_port=$(port_for "$old_color")
   health_check "$new_port" || die "health check failed for $new_color"
   run_smoke "$new_color"
@@ -318,6 +492,7 @@ switch_traffic() {
     write_state
     die 'Nginx test or reload failed, traffic was left on the previous color'
   fi
+  verify_traffic "$new_color"
 
   ACTIVE_COLOR=$new_color
   ACTIVE_PORT=$new_port
@@ -326,19 +501,13 @@ switch_traffic() {
   ROLLBACK_COLOR=$old_color
   PENDING_COLOR=
   PENDING_PORT=
+  PENDING_PHASE=
   write_state
 
-  if ! wait_for_drain "$old_port"; then
-    log "drain timeout for $old_color. It remains running for rollback"
-    exit 2
-  fi
-  if ! stop_container_gracefully "$old_container"; then
-    log "old container did not exit within ${BG_STOP_TIMEOUT}s. It remains running for rollback"
-    exit 3
-  fi
-  DRAINING_COLOR=
-  write_state
-  log "switch completed, active color is $ACTIVE_COLOR"
+  # Nginx has switched and the state is durable. Rollback must be able to
+  # acquire the lock while the previous listener is being drained.
+  flock -u 9
+  drain_and_stop "$old_color" "$new_color"
 }
 
 deploy() {
@@ -353,6 +522,7 @@ deploy() {
   CANDIDATE_COLOR=$new_color
   write_state
   start_container "$new_color" "$image"
+  write_state
   if ! health_check "$(port_for "$new_color")"; then
     log "candidate $new_color failed health check. It remains available for inspection"
     exit 4
@@ -383,6 +553,29 @@ rollback() {
   switch_traffic "$target"
 }
 
+continue_drain() {
+  recover_pending_switch
+  [[ -n $DRAINING_COLOR ]] || die 'no draining color is recorded'
+  local expected_active=$ACTIVE_COLOR draining_color=$DRAINING_COLOR
+  flock -u 9
+  drain_and_stop "$draining_color" "$expected_active"
+}
+
+abandon_candidate() {
+  recover_pending_switch
+  [[ -n $CANDIDATE_COLOR ]] || {
+    log 'no candidate is recorded'
+    return 0
+  }
+  [[ $CANDIDATE_COLOR != "$ACTIVE_COLOR" && $CANDIDATE_COLOR != "$DRAINING_COLOR" ]] || die 'cannot abandon active or draining color'
+  local color=$CANDIDATE_COLOR container
+  container=$(container_for "$color")
+  stop_container_gracefully "$container" || die "candidate $color did not stop within ${BG_STOP_TIMEOUT}s"
+  CANDIDATE_COLOR=
+  write_state
+  log "candidate $color abandoned"
+}
+
 status() {
   load_state
   printf 'state_file=%s\n' "$BG_STATE_FILE"
@@ -394,16 +587,20 @@ status() {
   printf 'draining_color=%s\n' "$DRAINING_COLOR"
   printf 'rollback_color=%s\n' "$ROLLBACK_COLOR"
   printf 'pending_color=%s\n' "$PENDING_COLOR"
+  printf 'pending_phase=%s\n' "$PENDING_PHASE"
+  printf 'legacy_active=%s\n' "$LEGACY_ACTIVE"
   for color in blue green; do
-    local container port image running
+    local container port image image_id actual_image_id running
     container=$(container_for "$color")
     port=$(port_for "$color")
     image=$(image_for "$color")
+    image_id=$(image_id_for "$color")
     running=absent
     if [[ -n $container ]] && docker inspect "$container" >/dev/null 2>&1; then running=$(docker inspect --format '{{.State.Status}}' "$container"); fi
     printf '%s_container=%s\n' "$color" "$container"
     printf '%s_port=%s\n' "$color" "$port"
     printf '%s_image=%s\n' "$color" "$image"
+    printf '%s_image_id=%s\n' "$color" "$image_id"
     printf '%s_status=%s\n' "$color" "$running"
     if [[ $running == running && -n $port ]]; then printf '%s_connections=%s\n' "$color" "$(connection_count "$port")"; fi
   done
@@ -440,6 +637,8 @@ Usage:
   newapi-bluegreen.sh deploy IMAGE
   newapi-bluegreen.sh switch [blue|green]
   newapi-bluegreen.sh rollback [blue|green]
+  newapi-bluegreen.sh continue-drain
+  newapi-bluegreen.sh abandon-candidate
 
 Mutating commands detach from the SSH session and write an operation log under
 BG_STATE_DIR/operations. Set BG_FOREGROUND=1 for a foreground invocation.
@@ -457,5 +656,7 @@ case "$COMMAND" in
   deploy) deploy "$@" ;;
   switch) switch_command "$@" ;;
   rollback) rollback "$@" ;;
+  continue-drain) continue_drain "$@" ;;
+  abandon-candidate) abandon_candidate "$@" ;;
   *) die "unknown command: $COMMAND" ;;
 esac

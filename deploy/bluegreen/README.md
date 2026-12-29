@@ -15,13 +15,20 @@ environment file stay outside the public repository.
 2. Set one stable `SESSION_SECRET` for both colors. Set `CRYPTO_SECRET` to the
    same stable value used by the current deployment when it is configured.
    New API refuses to start a slave without an explicit `SESSION_SECRET`.
+   Keep `BG_INITIAL_LEGACY_ACTIVE=yes` for the first cutover from a legacy
+   master so the script waits through the legacy batch interval before TERM.
 3. Set `SQL_DSN`, `LOG_SQL_DSN`, `REDIS_CONN_STRING`, upstream credentials, and
    all other private values through a private runtime env file. Both colors
    must use the same database and Redis. Set `SQL_MAX_OPEN_CONNS` and
    `SQL_MAX_IDLE_CONNS` explicitly so the two pools fit the database limit.
+   Enable `NEW_API_LEADER_ELECTION` and mount the script state directory at
+   `/run/newapi-bluegreen` so the database lease can move primary duties to the
+   candidate. The gate stays absent until the first legacy master has stopped.
 4. Set `NODE_TYPE=master` only on the existing color. The candidate always
    receives `NODE_TYPE=slave` from the script. The slave serves normal HTTP
    billing traffic and therefore still needs the shared database and Redis.
+   Startup migrations remain master-only. Primary maintenance acquires the
+   database lease before running and releases it at the beginning of shutdown.
 5. Change only the two New API Nginx locations so their `proxy_pass` points to
    a named upstream. Put `include /private/path/newapi-upstream.conf;` inside
    that upstream. Preserve the existing request, WebSocket, buffering, and
@@ -30,10 +37,14 @@ environment file stay outside the public repository.
    check before every reload.
 
 The existing Nginx workers may retain HTTP/2, keepalive, or streaming
-connections to the old port after reload. `switch` observes the old loopback
-port and waits for the connection count to remain zero before sending TERM to
-the old container. A drain timeout leaves the old container running and keeps
-rollback available.
+connections to the old port after reload. The default `graceful` drain mode
+waits through `BG_DRAIN_PRE_STOP_WAIT` for Nginx keepalive reuse, then lets the
+New API graceful shutdown wait for active handlers and flush local accounting
+before TERM completes. Set `BG_DRAIN_CONNECTION_MODE=connections` when a
+deployment-specific connection counter is reliable and a zero-count drain is
+required. A drain timeout leaves the old container running and keeps rollback
+available. The lock is released while waiting, so `rollback` can run
+immediately. `continue-drain` resumes a timed-out or interrupted drain.
 
 ## Commands
 
@@ -52,6 +63,8 @@ export BG_INITIAL_PORT=3001
 ./newapi-bluegreen.sh status
 ./newapi-bluegreen.sh switch green
 ./newapi-bluegreen.sh rollback blue
+./newapi-bluegreen.sh continue-drain
+./newapi-bluegreen.sh abandon-candidate
 ```
 
 The initial state command only records the currently serving container. It does
@@ -70,18 +83,37 @@ traffic on the old color. Run any private smoke command through
 `BG_SMOKE_COMMAND`, then invoke `switch`.
 
 `switch` writes a pending state before the Nginx change, runs `nginx -t`,
-reloads Nginx, waits for old-port connections to drain, and sends TERM to the
-old process. It never sends KILL. If the reload, drain, or stop fails, inspect
-`status` and the detached log. A failed drain leaves the new color active and
-the old color available for rollback.
+reloads Nginx, verifies the expected node through the Nginx entry point, waits
+for old-port connections to drain, and sends TERM to the old process. It never
+sends KILL. If the reload, drain, or stop fails, inspect `status` and the
+detached log. A failed drain leaves the new color active and the old color
+available for rollback. `continue-drain` is safe to repeat.
 
 `rollback` starts the previous color if it is stopped, checks it, and performs
 the same Nginx switch and drain sequence. It does not run a migration.
 
 Mutating commands detach automatically so an SSH disconnect does not cancel
 them. Use `BG_FOREGROUND=1` when an attached log is preferred. The lock covers
-the detached operation, so a second deploy, switch, or rollback exits without
-changing state.
+state transitions and container replacement. It is released while waiting for
+drain, which leaves rollback available.
+
+For a legacy master whose shutdown does not flush the five-second batch window,
+keep `BG_INITIAL_LEGACY_ACTIVE=yes` and set `BG_LEGACY_FLUSH_WAIT` above the
+configured batch interval. The first cutover waits this period before sending
+TERM and activates the leader gate only after the legacy color has stopped.
+
+The `BG_TEST_KILL_SCRIPT_SIGNAL` and `BG_TEST_KILL_PHASE` variables are test
+hooks for the local regression script. They are intended for rehearsal only.
+The supported phases are `before_include`, `after_include`, `before_reload`,
+and `after_reload`. After an interrupted operation, run `status` and then
+`continue-drain` or `rollback` as appropriate. Recovery re-runs `nginx -t`,
+reloads the expected include, and verifies the node through the public entry
+point before finalizing state.
+
+`BG_TRAFFIC_URL` or `BG_VERIFY_TRAFFIC_COMMAND` is required. The verification
+must make a request through the New API Nginx entry point and confirm the
+expected `X-New-API-Node` value. Direct health checks do not prove that Nginx
+reloaded the new include.
 
 ## Resource guardrails
 

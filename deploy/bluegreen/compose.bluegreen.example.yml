@@ -8,7 +8,12 @@ services:
     environment:
       PORT: "3000"
       NODE_TYPE: "slave"
+      NEW_API_LEADER_ELECTION: "true"
+      NEW_API_LEADER_WAIT_FOR_HANDOVER: "true"
+      NEW_API_LEADER_ACTIVATION_FILE: "/run/newapi-bluegreen/leader-active"
       SQL_MAX_IDLE_CONNS: "5"
       SQL_MAX_OPEN_CONNS: "20"
       SHUTDOWN_TIMEOUT_SECONDS: "900"
+    volumes:
+      - ${BG_STATE_DIR:?set BG_STATE_DIR}:/run/newapi-bluegreen:ro
     restart: "no"
