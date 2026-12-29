@@ -281,12 +281,14 @@ func (d *InputTokenDetails) UnmarshalJSON(data []byte) error {
 }
 
 type InputTokenDetails struct {
-	CachedTokensReported bool `json:"-"`
-	CachedTokens         int  `json:"cached_tokens"`
-	CachedCreationTokens int  `json:"cached_creation_tokens,omitempty"`
-	TextTokens           int  `json:"text_tokens"`
-	AudioTokens          int  `json:"audio_tokens"`
-	ImageTokens          int  `json:"image_tokens"`
+	CachedTokensReported bool                `json:"-"`
+	CacheWriteTokens     *int                `json:"cache_write_tokens,omitempty"`
+	CacheWriteDetails    *OpenAIWriteDetails `json:"cache_write_tokens_details,omitempty"`
+	CachedTokens         int                 `json:"cached_tokens"`
+	CachedCreationTokens int                 `json:"cached_creation_tokens,omitempty"`
+	TextTokens           int                 `json:"text_tokens"`
+	AudioTokens          int                 `json:"audio_tokens"`
+	ImageTokens          int                 `json:"image_tokens"`
 }
 
 type OutputTokenDetails struct {

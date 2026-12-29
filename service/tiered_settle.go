@@ -53,6 +53,16 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 		if usedVars["cc"] {
 			p -= cc5m
 		}
+		short, long, _ := usage.OpenAIWrites()
+		if usedVars["cc"] {
+			// Existing GPT expressions price cc at the band's 1.25x rate. Only
+			// the expression receives equivalent units. len and logs stay raw.
+			p -= float64(short + long)
+			cc5m += float64(short) + 2*float64(long)
+		} else {
+			// A prompt-only expression has already included both writes once.
+			p += 0.25*float64(short) + 1.5*float64(long)
+		}
 		if usedVars["cc1h"] {
 			p -= cc1h
 		}

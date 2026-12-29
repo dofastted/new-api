@@ -52,7 +52,7 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		usage.CompletionTokens = responsesResponse.Usage.OutputTokens
 		usage.TotalTokens = responsesResponse.Usage.TotalTokens
 		if responsesResponse.Usage.InputTokensDetails != nil {
-			usage.PromptTokensDetails.CachedTokens = responsesResponse.Usage.InputTokensDetails.CachedTokens
+			usage.PromptTokensDetails.CopyOpenAICache(responsesResponse.Usage.InputTokensDetails)
 		}
 	}
 	if info == nil || info.ResponsesUsageInfo == nil || info.ResponsesUsageInfo.BuiltInTools == nil {
@@ -93,7 +93,12 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		sendResponsesStreamData(c, streamResponse, data)
 		service.ObserveImageResponse(c, streamResponse.Response)
 		switch streamResponse.Type {
-		case "response.completed":
+		case "response.failed", "response.error", "error":
+			// The event is already forwarded and the HTTP status is sent, so only record it:
+			// without this a failed turn is logged as a normal EOF.
+			sr.Error(responsesStreamFailure(streamResponse, data))
+			fallthrough
+		case "response.completed", "response.incomplete", "response.in_progress":
 			if streamResponse.Response != nil {
 				if streamResponse.Response.Usage != nil {
 					if streamResponse.Response.Usage.InputTokens != 0 {
@@ -106,7 +111,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 						usage.TotalTokens = streamResponse.Response.Usage.TotalTokens
 					}
 					if streamResponse.Response.Usage.InputTokensDetails != nil {
-						usage.PromptTokensDetails.CachedTokens = streamResponse.Response.Usage.InputTokensDetails.CachedTokens
+						usage.PromptTokensDetails.CopyOpenAICache(streamResponse.Response.Usage.InputTokensDetails)
 					}
 				}
 				if streamResponse.Response.HasImageGenerationCall() {
@@ -115,10 +120,6 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 					c.Set("image_generation_call_size", streamResponse.Response.GetSize())
 				}
 			}
-		case "response.failed", "response.error", "error":
-			// The event is already forwarded and the HTTP status is sent, so only record it:
-			// without this a failed turn is logged as a normal EOF.
-			sr.Error(responsesStreamFailure(streamResponse, data))
 		case "response.output_text.delta":
 			// 处理输出文本
 			responseTextBuilder.WriteString(streamResponse.Delta)

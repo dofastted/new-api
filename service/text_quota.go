@@ -246,6 +246,11 @@ func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInf
 			cachedTokensWithRatio = dCacheTokens.Mul(dCacheRatio)
 		}
 
+		if !summary.IsClaudeUsageSemantic {
+			short, long, _ := usage.OpenAIWrites()
+			// The inclusive prompt already contains 1x each write.
+			baseTokens = baseTokens.Add(decimal.NewFromInt(int64(short)).Mul(decimal.NewFromFloat(0.25))).Add(decimal.NewFromInt(int64(long)).Mul(decimal.NewFromFloat(1.5)))
+		}
 		var cachedCreationTokensWithRatio decimal.Decimal
 		hasSplitCacheCreationTokens := summary.CacheCreationTokens5m > 0 || summary.CacheCreationTokens1h > 0
 		if !dCachedCreationTokens.IsZero() || hasSplitCacheCreationTokens {
@@ -473,6 +478,15 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		// reliable total input value and tagged the usage source. Do not infer it from
 		// prompt/cache fields here, otherwise old upstream payloads may be double-counted.
 		other["input_tokens_total"] = usage.InputTokens
+	}
+	if short, long, unsplit := usage.OpenAIWrites(); short+long > 0 || unsplit > 0 {
+		other["cache_write_tokens"] = short + long + unsplit
+		if usage.PromptTokensDetails.CacheWriteDetails != nil {
+			other["cache_write_tokens_details"] = usage.PromptTokensDetails.CacheWriteDetails
+		}
+		if unsplit > 0 {
+			other["cache_write_unsplit_tokens"] = unsplit
+		}
 	}
 	if tieredBillingApplied {
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)
