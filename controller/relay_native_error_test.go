@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -133,6 +134,56 @@ func TestRelayNativeUpstreamError(t *testing.T) {
 			for _, key := range []string{"Connection", "X-Request-Id", "Set-Cookie", "Authorization", "X-Api-Key", "Proxy-Authenticate"} {
 				assert.Empty(t, recorder.Header().Values(key), key)
 			}
+		})
+	}
+
+	// Exercise the distributor too: the only channel is excluded after the 502.
+	common.RetryTimes = 1
+	operation_setting.ErrorRewriteEnabled = true
+	for _, tt := range []struct {
+		name, group string
+		native      bool
+		wantCalls   int
+	}{
+		{"single channel", "fixture", true, 1},
+		{"single channel disabled", "fixture", false, 1},
+		{"no initial channel", "empty", true, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// Earlier retry cases also count toward this channel's circuit threshold.
+			service.ResetChannelCircuit(backup.Id)
+			cfg := settings
+			cfg.PassThroughResponseEnabled = tt.native
+			backup.SetSetting(cfg)
+			require.NoError(t, db.Model(&backup).Update("setting", backup.Setting).Error)
+			calls := 0
+			service.SetHttpClientForTest(&http.Client{Transport: nativeErrorTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				h := http.Header{"Content-Type": {"application/problem+json"}, "Retry-After": {"7"}, "Request-Id": {"upstream-id"}}
+				return &http.Response{StatusCode: 502, Header: h, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+			})})
+			router := gin.New()
+			router.POST("/v1/chat/completions", func(c *gin.Context) {
+				common.SetContextKey(c, constant.ContextKeyUsingGroup, tt.group)
+				common.SetContextKey(c, constant.ContextKeyTokenGroup, tt.group)
+			}, middleware.Distribute(), func(c *gin.Context) { Relay(c, types.RelayFormatOpenAI) })
+			recorder := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(messages))
+			req.Header.Set("Content-Type", "application/json")
+			router.ServeHTTP(recorder, req)
+			require.Equal(t, tt.wantCalls, calls, recorder.Body.String())
+			if !tt.native || tt.wantCalls == 0 {
+				assert.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+				assert.Contains(t, recorder.Body.String(), `"error":`)
+				assert.NotContains(t, recorder.Body.String(), "upstream failure")
+				assert.Empty(t, recorder.Header().Get("Request-Id"))
+				return
+			}
+			assert.Equal(t, http.StatusBadGateway, recorder.Code)
+			assert.Equal(t, body, recorder.Body.String())
+			assert.Equal(t, "application/problem+json", recorder.Header().Get("Content-Type"))
+			assert.Equal(t, "7", recorder.Header().Get("Retry-After"))
+			assert.Equal(t, "upstream-id", recorder.Header().Get("Request-Id"))
 		})
 	}
 }

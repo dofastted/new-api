@@ -252,15 +252,16 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		relayInfo.RetryIndex = retryParam.GetRetry()
 		c.Set("retry_index", retryParam.GetRetry())
-		// A failed selection or local validation must not replay a previous attempt.
-		upstreamResponse = nil
 		channel, channelErr := getChannelWithRateLimit(c, relayInfo, retryParam)
 		if channelErr != nil {
 			logger.LogError(c, channelErr.Error())
 			newAPIError = channelErr
+			upstreamResponse = channelErr.UpstreamResponse
 			break
 		}
 
+		// A new attempt owns any local validation or transport failure.
+		upstreamResponse = nil
 		addUsedChannel(c, channel.Id)
 		bodyStorage, bodyErr := common.GetBodyStorage(c)
 		if bodyErr != nil {
@@ -467,7 +468,13 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 	}
 	if channel == nil {
 		logger.LogError(c, fmt.Sprintf("分组 %s 下模型 %s 的可用渠道不存在（retry）", selectGroup, info.OriginModelName))
-		return nil, service.NewServiceTemporarilyUnavailableError(types.ErrorCodeGetChannelFailed)
+		// No new attempt ran. Keep the internal routing error but let the client
+		// see the last native response, just as when the retry budget runs out.
+		unavailable := service.NewServiceTemporarilyUnavailableError(types.ErrorCodeGetChannelFailed)
+		if info.LastError != nil {
+			unavailable.UpstreamResponse = info.LastError.UpstreamResponse
+		}
+		return nil, unavailable
 	}
 
 	newAPIError := middleware.SetupContextForSelectedChannel(c, channel, info.OriginModelName)
