@@ -87,8 +87,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	//originalModel := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
 
 	var (
-		newAPIError *types.NewAPIError
-		ws          *websocket.Conn
+		newAPIError      *types.NewAPIError
+		upstreamResponse *types.UpstreamErrorResponse
+		ws               *websocket.Conn
 	)
 
 	if relayFormat == types.RelayFormatOpenAIRealtime {
@@ -105,6 +106,19 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if newAPIError != nil {
 			logger.LogError(c, fmt.Sprintf("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
 			if c.GetBool("native_response_committed") {
+				return
+			}
+			if upstreamResponse != nil && !types.IsClientCanceledError(newAPIError) {
+				if c.Writer.Written() || c.Request.Context().Err() != nil {
+					return
+				}
+				for name, values := range upstreamResponse.Header {
+					c.Writer.Header()[name] = values
+				}
+				c.Status(upstreamResponse.Status)
+				if _, err := c.Writer.Write(upstreamResponse.Body); err != nil {
+					logger.LogWarn(c, "failed to write upstream error response")
+				}
 				return
 			}
 			newAPIError = service.RewriteUserFacingError(newAPIError)
@@ -242,9 +256,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if channelErr != nil {
 			logger.LogError(c, channelErr.Error())
 			newAPIError = channelErr
+			upstreamResponse = channelErr.UpstreamResponse
 			break
 		}
 
+		// A new attempt owns any local validation or transport failure.
+		upstreamResponse = nil
 		addUsedChannel(c, channel.Id)
 		bodyStorage, bodyErr := common.GetBodyStorage(c)
 		if bodyErr != nil {
@@ -264,6 +281,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		triedKeyIndexes := make(map[int]struct{})
 		retriedAfter429WithinChannel := false
 		for {
+			upstreamResponse = nil
 			if _, seekErr := bodyStorage.Seek(0, io.SeekStart); seekErr != nil {
 				newAPIError = types.NewErrorWithStatusCode(seekErr, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 				break
@@ -277,6 +295,8 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				return
 			}
 
+			// Both fee normalization and retry exhaustion can replace the parsed error.
+			upstreamResponse = newAPIError.UpstreamResponse
 			newAPIError = service.NormalizeViolationFeeError(newAPIError)
 			relayInfo.LastError = newAPIError
 			if c.GetBool("native_response_committed") {
@@ -448,7 +468,13 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 	}
 	if channel == nil {
 		logger.LogError(c, fmt.Sprintf("分组 %s 下模型 %s 的可用渠道不存在（retry）", selectGroup, info.OriginModelName))
-		return nil, service.NewServiceTemporarilyUnavailableError(types.ErrorCodeGetChannelFailed)
+		// No new attempt ran. Keep the internal routing error but let the client
+		// see the last native response, just as when the retry budget runs out.
+		unavailable := service.NewServiceTemporarilyUnavailableError(types.ErrorCodeGetChannelFailed)
+		if info.LastError != nil {
+			unavailable.UpstreamResponse = info.LastError.UpstreamResponse
+		}
+		return nil, unavailable
 	}
 
 	newAPIError := middleware.SetupContextForSelectedChannel(c, channel, info.OriginModelName)
