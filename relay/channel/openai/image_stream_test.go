@@ -171,3 +171,25 @@ func TestOpenaiImageStreamHandlerRecordsUpstreamErrorEvent(t *testing.T) {
 	require.Contains(t, recorder.Body.String(), `event: upstream_error`)
 	require.Contains(t, recorder.Body.String(), `stream ID 77`)
 }
+
+func TestImageUsageAcrossJSONStreamAndPartialFailure(t *testing.T) {
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	const frame = `{"type":"image_edit.completed","data":[{},{}],"usage":{"input_tokens":100,"output_tokens":200,"total_tokens":300,"input_tokens_details":{"text_tokens":40,"image_tokens":60},"cached_tokens":40,"cached_tokens_details":{"cached_text_tokens":16,"cached_image_tokens":24}}}`
+	for _, stream := range []bool{false, true} {
+		body, ct, handler := frame, "application/json", OpenaiImageHandler
+		if stream {
+			body, ct, handler = "data: "+frame+"\n\ndata: "+frame+"\n\ndata: {\"type\":\"error\",\"message\":\"partial\"}\n\ndata: [DONE]\n\n", "text/event-stream", OpenaiImageStreamHandler
+		}
+		c, _, resp, info := newImageTestContext(t, body, ct, stream)
+		u, err := handler(c, info, resp)
+		require.Nil(t, err)
+		require.Equal(t, 200, u.CompletionTokens)
+		require.Equal(t, 16, *u.ImageCacheSplit.Text)
+		require.Equal(t, 24, *u.ImageCacheSplit.Image)
+		if stream {
+			require.True(t, info.StreamStatus.HasErrors())
+		}
+	}
+}

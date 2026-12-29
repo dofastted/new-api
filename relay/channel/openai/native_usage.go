@@ -104,6 +104,7 @@ func (s *nativeUsage) responses(event string, data []byte) error {
 }
 
 func (s *nativeUsage) captureResponse(response *dto.OpenAIResponsesResponse) {
+	service.ObserveImageResponse(s.c, response)
 	if response.HasImageGenerationCall() {
 		s.c.Set("image_generation_call", true)
 		s.c.Set("image_generation_call_quality", response.GetQuality())
