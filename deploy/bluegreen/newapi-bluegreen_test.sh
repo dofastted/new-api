@@ -407,7 +407,7 @@ wait "$switch_pid" || true
 
 grep -q '^active_color=blue$' "$BG_STATE_DIR/state"
 grep -q '^candidate_color=$' "$BG_STATE_DIR/state"
-grep -q '^blue_image=old$' "$BG_STATE_DIR/state"
+grep -q '^blue_image=old-v1$' "$BG_STATE_DIR/state"
 grep -q '^blue_container=old$' "$BG_STATE_DIR/state"
 grep -q '^blue_node_name=host-old$' "$BG_STATE_DIR/state"
 grep -q '^green_image=rollback$' "$BG_STATE_DIR/state"
