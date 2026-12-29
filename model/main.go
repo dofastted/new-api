@@ -272,10 +272,6 @@ func migrateDB() error {
 	if err := migrateTokenModelLimitsToText(); err != nil {
 		return err
 	}
-	if err := deduplicateQuotaDataBuckets(); err != nil {
-		return err
-	}
-
 	err := DB.AutoMigrate(primaryMigrationModels()...)
 	if err != nil {
 		return err

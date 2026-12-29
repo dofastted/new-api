@@ -6,9 +6,12 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -58,6 +61,7 @@ func TestRequestTrackerPublishesInternalDrainStatus(t *testing.T) {
 	statusFile := t.TempDir() + "/drain.status"
 	tracker := newRequestTracker()
 	tracker.setStatusFile(statusFile)
+	t.Cleanup(tracker.stopStatusPublisher)
 
 	status, err := os.ReadFile(statusFile)
 	require.NoError(t, err)
@@ -71,9 +75,34 @@ func TestRequestTrackerPublishesInternalDrainStatus(t *testing.T) {
 	assert.Contains(t, string(status), "ready=true\nactive=1\ndraining=true\n")
 
 	tracker.leave()
-	status, err = os.ReadFile(statusFile)
+	require.Eventually(t, func() bool {
+		status, readErr := os.ReadFile(statusFile)
+		return readErr == nil && strings.Contains(string(status), "ready=true\nactive=0\ndraining=true\n")
+	}, time.Second, 20*time.Millisecond)
+}
+
+func TestRequestTrackerRefreshesStatusWithoutRequestMutation(t *testing.T) {
+	statusFile := t.TempDir() + "/drain.status"
+	tracker := newRequestTracker()
+	tracker.setStatusFile(statusFile)
+	t.Cleanup(tracker.stopStatusPublisher)
+	tracker.markReady()
+
+	first, err := os.ReadFile(statusFile)
 	require.NoError(t, err)
-	assert.Contains(t, string(status), "ready=true\nactive=0\ndraining=true\n")
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case <-deadline:
+			require.FailNow(t, "drain status timestamp did not refresh")
+		default:
+		}
+		current, readErr := os.ReadFile(statusFile)
+		if readErr == nil && string(current) != string(first) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 func TestStopDrainsRequestsBeforeBillingFlush(t *testing.T) {
@@ -250,4 +279,118 @@ func TestShutdownFlushesWhenBackgroundTasksMissTheDeadline(t *testing.T) {
 	)
 	require.ErrorIs(t, err, backgroundErr)
 	assert.True(t, flushed)
+}
+
+func TestShutdownFlushesAfterRequestDrainDeadline(t *testing.T) {
+	tracker := newRequestTracker()
+	require.True(t, tracker.enter())
+	flushed := false
+	err := serveUntilStoppedWithBackground(
+		&http.Server{},
+		func() {},
+		tracker,
+		10*time.Millisecond,
+		200*time.Millisecond,
+		nil,
+		func() error {
+			flushed = true
+			return nil
+		},
+	)
+	tracker.leave()
+	require.Error(t, err)
+	assert.True(t, flushed)
+}
+
+func TestShutdownReservesFlushTimeAfterBackgroundDeadline(t *testing.T) {
+	t.Setenv("SHUTDOWN_FLUSH_RESERVE_SECONDS", "1")
+	started := time.Now()
+	backgroundStopped := make(chan time.Duration, 1)
+	flushed := make(chan struct{}, 1)
+	err := serveUntilStoppedWithBackground(
+		&http.Server{},
+		func() {},
+		newRequestTracker(),
+		10*time.Millisecond,
+		400*time.Millisecond,
+		func(ctx context.Context) error {
+			<-ctx.Done()
+			backgroundStopped <- time.Since(started)
+			return ctx.Err()
+		},
+		func() error {
+			flushed <- struct{}{}
+			return nil
+		},
+	)
+	require.Error(t, err)
+	select {
+	case elapsed := <-backgroundStopped:
+		assert.Less(t, elapsed, 350*time.Millisecond)
+	case <-time.After(time.Second):
+		require.FailNow(t, "background wait did not stop")
+	}
+	select {
+	case <-flushed:
+	case <-time.After(time.Second):
+		require.FailNow(t, "flush did not receive the reserved shutdown window")
+	}
+}
+
+func TestShutdownCancelsHijackedWebSocketThroughGinContext(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+
+	engine := newAPIGinEngine()
+	tracker := newRequestTracker()
+	requestStarted := make(chan struct{})
+	requestCanceled := make(chan struct{})
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	engine.GET("/ws", func(c *gin.Context) {
+		if !tracker.enter() {
+			c.AbortWithStatus(http.StatusServiceUnavailable)
+			return
+		}
+		defer tracker.leave()
+		connection, upgradeErr := upgrader.Upgrade(c.Writer, c.Request, nil)
+		if upgradeErr != nil {
+			return
+		}
+		defer connection.Close()
+		close(requestStarted)
+		<-c.Done()
+		close(requestCanceled)
+	})
+
+	requestContext, cancelRequests := context.WithCancel(context.Background())
+	t.Cleanup(cancelRequests)
+	httpServer := &http.Server{
+		Handler: engine,
+		BaseContext: func(net.Listener) context.Context {
+			return requestContext
+		},
+	}
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- httpServer.Serve(listener) }()
+
+	client, _, err := websocket.DefaultDialer.Dial("ws://"+listener.Addr().String()+"/ws", nil)
+	require.NoError(t, err)
+	defer client.Close()
+	select {
+	case <-requestStarted:
+	case <-time.After(time.Second):
+		require.FailNow(t, "websocket request did not start")
+	}
+
+	shutdownErr := serveUntilStopped(httpServer, cancelRequests, tracker, 20*time.Millisecond, time.Second, func() error {
+		return nil
+	})
+	require.NoError(t, shutdownErr)
+	select {
+	case <-requestCanceled:
+	case <-time.After(time.Second):
+		require.FailNow(t, "websocket request did not observe shutdown cancellation")
+	}
+	require.ErrorIs(t, <-serverDone, http.ErrServerClosed)
 }

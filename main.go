@@ -55,16 +55,22 @@ var classicBuildFS embed.FS
 var classicIndexPage []byte
 
 type requestTracker struct {
-	mu         sync.Mutex
-	cond       *sync.Cond
-	active     int
-	draining   bool
-	ready      bool
-	statusFile string
+	mu                     sync.Mutex
+	cond                   *sync.Cond
+	active                 int
+	draining               bool
+	ready                  bool
+	statusFile             string
+	statusPublisherOnce    sync.Once
+	statusPublisherStop    chan struct{}
+	statusPublisherStopped chan struct{}
 }
 
 func newRequestTracker() *requestTracker {
-	tracker := &requestTracker{}
+	tracker := &requestTracker{
+		statusPublisherStop:    make(chan struct{}),
+		statusPublisherStopped: make(chan struct{}),
+	}
 	tracker.cond = sync.NewCond(&tracker.mu)
 	return tracker
 }
@@ -76,7 +82,6 @@ func (tracker *requestTracker) enter() bool {
 		return false
 	}
 	tracker.active++
-	tracker.publishStatusLocked()
 	return true
 }
 
@@ -86,50 +91,120 @@ func (tracker *requestTracker) leave() {
 	if tracker.active == 0 {
 		tracker.cond.Broadcast()
 	}
-	tracker.publishStatusLocked()
 	tracker.mu.Unlock()
 }
 
 func (tracker *requestTracker) beginDrain() {
 	tracker.mu.Lock()
 	tracker.draining = true
-	tracker.publishStatusLocked()
 	tracker.mu.Unlock()
+	tracker.refreshStatus()
 }
 
 func (tracker *requestTracker) setStatusFile(path string) {
+	path = strings.TrimSpace(path)
 	tracker.mu.Lock()
-	tracker.statusFile = strings.TrimSpace(path)
+	tracker.statusFile = path
 	tracker.ready = false
-	tracker.publishStatusLocked()
 	tracker.mu.Unlock()
+	tracker.refreshStatus()
+	if path == "" {
+		return
+	}
+	tracker.statusPublisherOnce.Do(func() {
+		go tracker.runStatusPublisher()
+	})
 }
 
 func (tracker *requestTracker) markReady() {
 	tracker.mu.Lock()
 	tracker.ready = true
-	tracker.publishStatusLocked()
 	tracker.mu.Unlock()
+	tracker.refreshStatus()
 }
 
-func (tracker *requestTracker) publishStatusLocked() {
+func (tracker *requestTracker) statusSnapshot() (string, []byte) {
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
 	if tracker.statusFile == "" {
+		return "", nil
+	}
+	content := fmt.Sprintf("ready=%t\nactive=%d\ndraining=%t\nupdated_unix_seconds=%d\nupdated_unix_nano=%d\n",
+		tracker.ready, tracker.active, tracker.draining, time.Now().Unix(), time.Now().UnixNano())
+	return tracker.statusFile, []byte(content)
+}
+
+func (tracker *requestTracker) refreshStatus() {
+	path, content := tracker.statusSnapshot()
+	if path == "" {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(tracker.statusFile), 0o755); err != nil {
-		common.SysError("failed to create drain status directory: " + err.Error())
-		return
-	}
-	content := fmt.Sprintf("ready=%t\nactive=%d\ndraining=%t\nupdated_unix_nano=%d\n",
-		tracker.ready, tracker.active, tracker.draining, time.Now().UnixNano())
-	temporary := tracker.statusFile + ".tmp"
-	if err := os.WriteFile(temporary, []byte(content), 0o644); err != nil {
-		common.SysError("failed to write drain status: " + err.Error())
-		return
-	}
-	if err := os.Rename(temporary, tracker.statusFile); err != nil {
+	if err := publishDrainStatus(path, content); err != nil {
 		common.SysError("failed to publish drain status: " + err.Error())
 	}
+}
+
+func (tracker *requestTracker) runStatusPublisher() {
+	defer close(tracker.statusPublisherStopped)
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			tracker.refreshStatus()
+		case <-tracker.statusPublisherStop:
+			return
+		}
+	}
+}
+
+func (tracker *requestTracker) stopStatusPublisher() {
+	tracker.mu.Lock()
+	started := tracker.statusFile != ""
+	tracker.mu.Unlock()
+	if !started {
+		return
+	}
+	select {
+	case <-tracker.statusPublisherStopped:
+		return
+	default:
+	}
+	close(tracker.statusPublisherStop)
+	<-tracker.statusPublisherStopped
+}
+
+func publishDrainStatus(path string, content []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		_ = os.Remove(path)
+		return fmt.Errorf("create status directory: %w", err)
+	}
+	temporary, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		_ = os.Remove(path)
+		return fmt.Errorf("create temporary status file: %w", err)
+	}
+	temporaryPath := temporary.Name()
+	defer os.Remove(temporaryPath)
+	if err := temporary.Chmod(0o644); err != nil {
+		_ = temporary.Close()
+		_ = os.Remove(path)
+		return fmt.Errorf("set temporary status file permissions: %w", err)
+	}
+	if _, err := temporary.Write(content); err != nil {
+		_ = temporary.Close()
+		_ = os.Remove(path)
+		return fmt.Errorf("write temporary status file: %w", err)
+	}
+	if err := temporary.Close(); err != nil {
+		_ = os.Remove(path)
+		return fmt.Errorf("close temporary status file: %w", err)
+	}
+	if err := os.Rename(temporaryPath, path); err != nil {
+		_ = os.Remove(path)
+		return fmt.Errorf("rename temporary status file: %w", err)
+	}
+	return nil
 }
 
 func (tracker *requestTracker) wait() {
@@ -169,8 +244,9 @@ func (tracker *requestTracker) beginDrainAndWait() {
 var activeHTTPRequests = newRequestTracker()
 
 const (
-	defaultShutdownCancelAfter = 4 * time.Second
-	defaultShutdownTimeout     = 9 * time.Second
+	defaultShutdownCancelAfter  = 4 * time.Second
+	defaultShutdownTimeout      = 9 * time.Second
+	defaultShutdownFlushReserve = 2 * time.Second
 )
 
 func main() {
@@ -302,7 +378,7 @@ func main() {
 	}
 
 	// Initialize HTTP server
-	server := gin.New()
+	server := newAPIGinEngine()
 	server.Use(gin.CustomRecovery(func(c *gin.Context, err any) {
 		common.SysLog(fmt.Sprintf("panic detected: %v", err))
 		if c.GetBool("native_response_committed") {
@@ -392,6 +468,12 @@ func gracefulDrainMiddleware() gin.HandlerFunc {
 	}
 }
 
+func newAPIGinEngine() *gin.Engine {
+	server := gin.New()
+	server.ContextWithFallback = true
+	return server
+}
+
 func nodeIdentityMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Header("X-New-API-Node", common.NodeName)
@@ -415,6 +497,18 @@ func shutdownDurations() (time.Duration, time.Duration) {
 		cancelAfter = total / 2
 	}
 	return cancelAfter, total
+}
+
+func shutdownFlushReserve(total time.Duration) time.Duration {
+	reserveSeconds := common.GetEnvOrDefault("SHUTDOWN_FLUSH_RESERVE_SECONDS", int(defaultShutdownFlushReserve/time.Second))
+	if reserveSeconds <= 0 {
+		reserveSeconds = int(defaultShutdownFlushReserve / time.Second)
+	}
+	reserve := time.Duration(reserveSeconds) * time.Second
+	if reserve >= total {
+		reserve = total / 2
+	}
+	return reserve
 }
 
 func flushUntilDeadline(ctx context.Context, flush func() error) error {
@@ -447,6 +541,17 @@ func flushUntilDeadline(ctx context.Context, flush func() error) error {
 	}
 }
 
+func waitBackgroundUntilDeadline(ctx context.Context, wait func(context.Context) error) error {
+	result := make(chan error, 1)
+	go func() { result <- wait(ctx) }()
+	select {
+	case err := <-result:
+		return err
+	case <-ctx.Done():
+		return fmt.Errorf("background shutdown wait deadline reached: %w", ctx.Err())
+	}
+}
+
 func serveUntilStopped(httpServer *http.Server, cancelRequests context.CancelFunc, tracker *requestTracker, cancelAfter time.Duration, total time.Duration, flush func() error) error {
 	return serveUntilStoppedWithBackground(httpServer, cancelRequests, tracker, cancelAfter, total, nil, flush)
 }
@@ -468,27 +573,26 @@ func serveUntilStoppedWithBackground(httpServer *http.Server, cancelRequests con
 		return errors.New("shutdown cancel timeout must be less than total timeout")
 	}
 
-	shutdownContext, cancel := context.WithTimeout(context.Background(), total)
-	defer cancel()
+	flushReserve := shutdownFlushReserve(total)
+	drainTimeout := total - flushReserve
+	if drainTimeout <= 0 {
+		return errors.New("shutdown drain timeout must leave time for flush")
+	}
+	drainContext, cancelDrain := context.WithTimeout(context.Background(), drainTimeout)
+	defer cancelDrain()
 	cancelTimer := time.AfterFunc(cancelAfter, cancelRequests)
 	defer cancelTimer.Stop()
 
-	shutdownErr := httpServer.Shutdown(shutdownContext)
-	trackerErr := tracker.waitContext(shutdownContext)
-	if trackerErr != nil {
-		if shutdownErr != nil {
-			return errors.Join(shutdownErr, trackerErr)
-		}
-		return trackerErr
-	}
-	if shutdownErr != nil {
-		return shutdownErr
-	}
+	shutdownErr := httpServer.Shutdown(drainContext)
+	trackerErr := tracker.waitContext(drainContext)
 	var backgroundErr error
 	if waitBackground != nil {
-		backgroundErr = waitBackground(shutdownContext)
+		backgroundErr = waitBackgroundUntilDeadline(drainContext, waitBackground)
 	}
-	return errors.Join(backgroundErr, flushUntilDeadline(shutdownContext, flush))
+	flushContext, cancelFlush := context.WithTimeout(context.Background(), flushReserve)
+	defer cancelFlush()
+	flushErr := flushUntilDeadline(flushContext, flush)
+	return errors.Join(shutdownErr, trackerErr, backgroundErr, flushErr)
 }
 
 func gracefulShutdown(httpServer *http.Server, cancelRequests context.CancelFunc) {
