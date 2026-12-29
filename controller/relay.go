@@ -87,8 +87,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	//originalModel := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
 
 	var (
-		newAPIError *types.NewAPIError
-		ws          *websocket.Conn
+		newAPIError      *types.NewAPIError
+		upstreamResponse *types.UpstreamErrorResponse
+		ws               *websocket.Conn
 	)
 
 	if relayFormat == types.RelayFormatOpenAIRealtime {
@@ -105,6 +106,19 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if newAPIError != nil {
 			logger.LogError(c, fmt.Sprintf("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
 			if c.GetBool("native_response_committed") {
+				return
+			}
+			if upstreamResponse != nil && !types.IsClientCanceledError(newAPIError) {
+				if c.Writer.Written() || c.Request.Context().Err() != nil {
+					return
+				}
+				for name, values := range upstreamResponse.Header {
+					c.Writer.Header()[name] = values
+				}
+				c.Status(upstreamResponse.Status)
+				if _, err := c.Writer.Write(upstreamResponse.Body); err != nil {
+					logger.LogWarn(c, "failed to write upstream error response")
+				}
 				return
 			}
 			newAPIError = service.RewriteUserFacingError(newAPIError)
@@ -238,6 +252,8 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		relayInfo.RetryIndex = retryParam.GetRetry()
 		c.Set("retry_index", retryParam.GetRetry())
+		// A failed selection or local validation must not replay a previous attempt.
+		upstreamResponse = nil
 		channel, channelErr := getChannelWithRateLimit(c, relayInfo, retryParam)
 		if channelErr != nil {
 			logger.LogError(c, channelErr.Error())
@@ -264,6 +280,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		triedKeyIndexes := make(map[int]struct{})
 		retriedAfter429WithinChannel := false
 		for {
+			upstreamResponse = nil
 			if _, seekErr := bodyStorage.Seek(0, io.SeekStart); seekErr != nil {
 				newAPIError = types.NewErrorWithStatusCode(seekErr, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 				break
@@ -277,6 +294,8 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				return
 			}
 
+			// Both fee normalization and retry exhaustion can replace the parsed error.
+			upstreamResponse = newAPIError.UpstreamResponse
 			newAPIError = service.NormalizeViolationFeeError(newAPIError)
 			relayInfo.LastError = newAPIError
 			if c.GetBool("native_response_committed") {

@@ -93,15 +93,24 @@ const (
 	ErrorCodePreConsumeTokenQuotaFailed ErrorCode = "pre_consume_token_quota_failed"
 )
 
+// UpstreamErrorResponse belongs to a single HTTP attempt. Keep it out of logs
+// and serialized gateway errors, even when the internal status is remapped.
+type UpstreamErrorResponse struct {
+	Status int
+	Header http.Header
+	Body   []byte
+}
+
 type NewAPIError struct {
-	Err            error
-	RelayError     any
-	skipRetry      bool
-	recordErrorLog *bool
-	errorType      ErrorType
-	errorCode      ErrorCode
-	StatusCode     int
-	Metadata       json.RawMessage
+	UpstreamResponse *UpstreamErrorResponse `json:"-"`
+	Err              error
+	RelayError       any
+	skipRetry        bool
+	recordErrorLog   *bool
+	errorType        ErrorType
+	errorCode        ErrorCode
+	StatusCode       int
+	Metadata         json.RawMessage
 }
 
 // Unwrap enables errors.Is / errors.As to work with NewAPIError by exposing the underlying error.
