@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"os"
 	"testing"
 	"time"
 
@@ -51,6 +52,28 @@ func TestRequestTrackerRejectsNewRequestsAfterDrainBegins(t *testing.T) {
 	case <-time.After(time.Second):
 		require.FailNow(t, "drain did not complete after the active request finished")
 	}
+}
+
+func TestRequestTrackerPublishesInternalDrainStatus(t *testing.T) {
+	statusFile := t.TempDir() + "/drain.status"
+	tracker := newRequestTracker()
+	tracker.setStatusFile(statusFile)
+
+	status, err := os.ReadFile(statusFile)
+	require.NoError(t, err)
+	assert.Contains(t, string(status), "ready=false\nactive=0\ndraining=false\n")
+
+	tracker.markReady()
+	require.True(t, tracker.enter())
+	tracker.beginDrain()
+	status, err = os.ReadFile(statusFile)
+	require.NoError(t, err)
+	assert.Contains(t, string(status), "ready=true\nactive=1\ndraining=true\n")
+
+	tracker.leave()
+	status, err = os.ReadFile(statusFile)
+	require.NoError(t, err)
+	assert.Contains(t, string(status), "ready=true\nactive=0\ndraining=true\n")
 }
 
 func TestStopDrainsRequestsBeforeBillingFlush(t *testing.T) {
@@ -208,4 +231,23 @@ func TestShutdownRetriesFlushBeforeTheDeadline(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, 2, attempts)
+}
+
+func TestShutdownFlushesWhenBackgroundTasksMissTheDeadline(t *testing.T) {
+	flushed := false
+	backgroundErr := errors.New("background task did not stop")
+	err := serveUntilStoppedWithBackground(
+		&http.Server{},
+		func() {},
+		newRequestTracker(),
+		10*time.Millisecond,
+		100*time.Millisecond,
+		func(context.Context) error { return backgroundErr },
+		func() error {
+			flushed = true
+			return nil
+		},
+	)
+	require.ErrorIs(t, err, backgroundErr)
+	assert.True(t, flushed)
 }

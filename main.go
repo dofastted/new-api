@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,10 +55,12 @@ var classicBuildFS embed.FS
 var classicIndexPage []byte
 
 type requestTracker struct {
-	mu       sync.Mutex
-	cond     *sync.Cond
-	active   int
-	draining bool
+	mu         sync.Mutex
+	cond       *sync.Cond
+	active     int
+	draining   bool
+	ready      bool
+	statusFile string
 }
 
 func newRequestTracker() *requestTracker {
@@ -73,6 +76,7 @@ func (tracker *requestTracker) enter() bool {
 		return false
 	}
 	tracker.active++
+	tracker.publishStatusLocked()
 	return true
 }
 
@@ -82,13 +86,50 @@ func (tracker *requestTracker) leave() {
 	if tracker.active == 0 {
 		tracker.cond.Broadcast()
 	}
+	tracker.publishStatusLocked()
 	tracker.mu.Unlock()
 }
 
 func (tracker *requestTracker) beginDrain() {
 	tracker.mu.Lock()
 	tracker.draining = true
+	tracker.publishStatusLocked()
 	tracker.mu.Unlock()
+}
+
+func (tracker *requestTracker) setStatusFile(path string) {
+	tracker.mu.Lock()
+	tracker.statusFile = strings.TrimSpace(path)
+	tracker.ready = false
+	tracker.publishStatusLocked()
+	tracker.mu.Unlock()
+}
+
+func (tracker *requestTracker) markReady() {
+	tracker.mu.Lock()
+	tracker.ready = true
+	tracker.publishStatusLocked()
+	tracker.mu.Unlock()
+}
+
+func (tracker *requestTracker) publishStatusLocked() {
+	if tracker.statusFile == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(tracker.statusFile), 0o755); err != nil {
+		common.SysError("failed to create drain status directory: " + err.Error())
+		return
+	}
+	content := fmt.Sprintf("ready=%t\nactive=%d\ndraining=%t\nupdated_unix_nano=%d\n",
+		tracker.ready, tracker.active, tracker.draining, time.Now().UnixNano())
+	temporary := tracker.statusFile + ".tmp"
+	if err := os.WriteFile(temporary, []byte(content), 0o644); err != nil {
+		common.SysError("failed to write drain status: " + err.Error())
+		return
+	}
+	if err := os.Rename(temporary, tracker.statusFile); err != nil {
+		common.SysError("failed to publish drain status: " + err.Error())
+	}
 }
 
 func (tracker *requestTracker) wait() {
@@ -309,6 +350,7 @@ func main() {
 	}
 
 	// Log startup success message
+	activeHTTPRequests.markReady()
 	common.LogStartupSuccess(startTime, port)
 
 	requestContext, cancelRequests := context.WithCancel(context.Background())
@@ -406,6 +448,10 @@ func flushUntilDeadline(ctx context.Context, flush func() error) error {
 }
 
 func serveUntilStopped(httpServer *http.Server, cancelRequests context.CancelFunc, tracker *requestTracker, cancelAfter time.Duration, total time.Duration, flush func() error) error {
+	return serveUntilStoppedWithBackground(httpServer, cancelRequests, tracker, cancelAfter, total, nil, flush)
+}
+
+func serveUntilStoppedWithBackground(httpServer *http.Server, cancelRequests context.CancelFunc, tracker *requestTracker, cancelAfter time.Duration, total time.Duration, waitBackground func(context.Context) error, flush func() error) error {
 	if cancelRequests == nil {
 		return errors.New("shutdown request cancel function is required")
 	}
@@ -438,7 +484,11 @@ func serveUntilStopped(httpServer *http.Server, cancelRequests context.CancelFun
 	if shutdownErr != nil {
 		return shutdownErr
 	}
-	return flushUntilDeadline(shutdownContext, flush)
+	var backgroundErr error
+	if waitBackground != nil {
+		backgroundErr = waitBackground(shutdownContext)
+	}
+	return errors.Join(backgroundErr, flushUntilDeadline(shutdownContext, flush))
 }
 
 func gracefulShutdown(httpServer *http.Server, cancelRequests context.CancelFunc) {
@@ -447,7 +497,7 @@ func gracefulShutdown(httpServer *http.Server, cancelRequests context.CancelFunc
 	service.ReleaseNodeLeadership()
 
 	cancelAfter, total := shutdownDurations()
-	err := serveUntilStopped(httpServer, cancelRequests, activeHTTPRequests, cancelAfter, total, func() error {
+	err := serveUntilStoppedWithBackground(httpServer, cancelRequests, activeHTTPRequests, cancelAfter, total, service.WaitForSystemTasks, func() error {
 		batchErr := model.FlushBatchUpdates()
 		quotaDataErr := model.FlushQuotaDataCache()
 		if batchErr != nil {
@@ -524,6 +574,7 @@ func InitResources() error {
 
 	// 加载环境变量
 	common.InitEnv()
+	activeHTTPRequests.setStatusFile(os.Getenv("NEW_API_DRAIN_STATUS_FILE"))
 	if !common.IsMasterNode && strings.TrimSpace(os.Getenv("SESSION_SECRET")) == "" {
 		return fmt.Errorf("SESSION_SECRET must be explicitly configured on slave nodes so sessions remain valid across colors")
 	}

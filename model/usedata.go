@@ -42,7 +42,14 @@ type quotaDataBucketKey struct {
 }
 
 type quotaDataDuplicateBucket struct {
-	quotaDataBucketKey
+	UserID         int
+	Username       string
+	ModelName      string
+	CreatedAt      int64
+	UseGroup       string
+	TokenID        int
+	ChannelID      int
+	NodeName       string
 	DuplicateCount int64 `gorm:"column:duplicate_count"`
 }
 
@@ -84,7 +91,16 @@ func deduplicateQuotaDataBuckets() error {
 	}
 
 	for _, duplicate := range duplicates {
-		key := duplicate.quotaDataBucketKey
+		key := quotaDataBucketKey{
+			UserID:    duplicate.UserID,
+			Username:  duplicate.Username,
+			ModelName: duplicate.ModelName,
+			CreatedAt: duplicate.CreatedAt,
+			UseGroup:  duplicate.UseGroup,
+			TokenID:   duplicate.TokenID,
+			ChannelID: duplicate.ChannelID,
+			NodeName:  duplicate.NodeName,
+		}
 		err := DB.Transaction(func(tx *gorm.DB) error {
 			rows := make([]QuotaData, 0, duplicate.DuplicateCount)
 			if err := quotaDataBucketScope(tx, key).Order("id ASC").Find(&rows).Error; err != nil {
@@ -136,7 +152,7 @@ type QuotaDataLogParams struct {
 
 func UpdateQuotaData() {
 	for {
-		if common.IsLeaderNode() && common.DataExportEnabled {
+		if common.DataExportEnabled {
 			common.SysLog("正在更新数据看板数据...")
 			if err := FlushQuotaDataCache(); err != nil {
 				common.SysLog("保存数据看板数据失败: " + err.Error())

@@ -101,6 +101,9 @@ CURL
 cat >"$BIN/ss" <<'SS'
 #!/usr/bin/env bash
 port=$(sed -nE 's/.*:([0-9]+).*/\1/p' <<<"$*")
+if [[ ${FAKE_TIME_WAIT_PORT:-} == "$port" ]]; then
+  echo 'TIME-WAIT fake fake'
+fi
 if [[ ${FAKE_HOLD_PORT:-} == "$port" ]]; then
   if [[ -z ${FAKE_HOLD_UNTIL:-} || $(date +%s) -lt ${FAKE_HOLD_UNTIL} ]]; then
     echo 'ESTAB fake fake'
@@ -149,7 +152,6 @@ export BG_HEALTH_TIMEOUT=2
 export BG_DRAIN_STABLE_SECONDS=1
 export BG_STOP_TIMEOUT=2
 export BG_DRAIN_TIMEOUT=2
-export BG_DRAIN_CONNECTION_MODE=connections
 export BG_NGINX_TEST_COMMAND=true
 export BG_NGINX_RELOAD_COMMAND=true
 export BG_LEADER_ELECTION=0
@@ -161,28 +163,56 @@ run() {
 
 run init
 run deploy v2
+export FAKE_TIME_WAIT_PORT=3001
 run switch green
+unset FAKE_TIME_WAIT_PORT
 
-export BG_DRAIN_TIMEOUT=8 FAKE_HOLD_PORT=3002 FAKE_HOLD_UNTIL=$(( $(date +%s) + 5 ))
+cat >"$BG_STATE_DIR/drain-green.status" <<'STATUS'
+ready=true
+active=1
+draining=false
+STATUS
+sed 's/^green_drain_status=.*/green_drain_status=supported/' "$BG_STATE_DIR/state" >"$BG_STATE_DIR/state.next"
+mv "$BG_STATE_DIR/state.next" "$BG_STATE_DIR/state"
+if run switch blue >/dev/null 2>&1; then
+  echo 'default drain accepted an active application request' >&2
+  exit 1
+fi
+printf 'ready=true\nactive=0\ndraining=true\n' >"$BG_STATE_DIR/drain-green.status"
+run continue-drain
+
+export BG_DRAIN_TIMEOUT=8
 run deploy long-stream
-run switch blue
-unset FAKE_HOLD_PORT FAKE_HOLD_UNTIL
+cat >"$BG_STATE_DIR/drain-blue.status" <<'STATUS'
+ready=true
+active=1
+draining=true
+STATUS
+sed 's/^blue_drain_status=.*/blue_drain_status=supported/' "$BG_STATE_DIR/state" >"$BG_STATE_DIR/state.next"
+mv "$BG_STATE_DIR/state.next" "$BG_STATE_DIR/state"
+(
+  sleep 5
+  printf 'ready=true\nactive=0\ndraining=true\n' >"$BG_STATE_DIR/drain-blue.status"
+) &
+drain_release_pid=$!
+run switch green
+wait "$drain_release_pid"
 export BG_DRAIN_TIMEOUT=2
 
 run deploy v3
-run switch green
+run switch blue
 run deploy v4
-run switch blue
-run deploy v5
 run switch green
-run deploy v6
+run deploy v5
 run switch blue
+run deploy v6
+run switch green
 
 if run deploy bad >/dev/null 2>&1; then
   echo 'schema incompatibility was accepted' >&2
   exit 1
 fi
-export FAKE_HEALTH_FAIL_PORT=3002
+export FAKE_HEALTH_FAIL_PORT=3001
 if run deploy failed-health >/dev/null 2>&1; then
   echo 'failed candidate health was accepted' >&2
   exit 1
@@ -192,7 +222,7 @@ run abandon-candidate
 
 run deploy recovery
 export BG_TEST_KILL_SCRIPT_SIGNAL=TERM BG_TEST_KILL_PHASE=after_include
-if run switch green >/dev/null 2>&1; then
+if run switch blue >/dev/null 2>&1; then
   echo 'killed switch unexpectedly completed' >&2
   exit 1
 fi
@@ -201,7 +231,7 @@ run continue-drain
 
 run deploy before-include
 export BG_TEST_KILL_SCRIPT_SIGNAL=TERM BG_TEST_KILL_PHASE=before_include
-if run switch blue >/dev/null 2>&1; then
+if run switch green >/dev/null 2>&1; then
   echo 'before-include kill unexpectedly completed' >&2
   exit 1
 fi
@@ -210,7 +240,7 @@ run continue-drain
 
 run deploy before-reload
 export BG_TEST_KILL_SCRIPT_SIGNAL=TERM BG_TEST_KILL_PHASE=before_reload
-if run switch green >/dev/null 2>&1; then
+if run switch blue >/dev/null 2>&1; then
   echo 'before-reload kill unexpectedly completed' >&2
   exit 1
 fi
@@ -219,7 +249,7 @@ run continue-drain
 
 run deploy after-reload
 export BG_TEST_KILL_SCRIPT_SIGNAL=TERM BG_TEST_KILL_PHASE=after_reload
-if run switch blue >/dev/null 2>&1; then
+if run switch green >/dev/null 2>&1; then
   echo 'after-reload kill unexpectedly completed' >&2
   exit 1
 fi
@@ -227,26 +257,37 @@ unset BG_TEST_KILL_SCRIPT_SIGNAL BG_TEST_KILL_PHASE
 run continue-drain
 
 run deploy timeout
-export FAKE_HOLD_PORT=3001
-if run switch green >/dev/null 2>&1; then
+cat >"$BG_STATE_DIR/drain-green.status" <<'STATUS'
+ready=true
+active=1
+draining=true
+STATUS
+sed 's/^green_drain_status=.*/green_drain_status=supported/' "$BG_STATE_DIR/state" >"$BG_STATE_DIR/state.next"
+mv "$BG_STATE_DIR/state.next" "$BG_STATE_DIR/state"
+if run switch blue >/dev/null 2>&1; then
   echo 'drain timeout unexpectedly completed' >&2
   exit 1
 fi
-unset FAKE_HOLD_PORT
+printf 'ready=true\nactive=0\ndraining=true\n' >"$BG_STATE_DIR/drain-green.status"
 run continue-drain
 
 run deploy rollback
-export FAKE_HOLD_PORT=3002
-run switch blue >/tmp/newapi-bluegreen-switch.log 2>&1 &
+cat >"$BG_STATE_DIR/drain-blue.status" <<'STATUS'
+ready=true
+active=1
+draining=true
+STATUS
+sed 's/^blue_drain_status=.*/blue_drain_status=supported/' "$BG_STATE_DIR/state" >"$BG_STATE_DIR/state.next"
+mv "$BG_STATE_DIR/state.next" "$BG_STATE_DIR/state"
+run switch green >/tmp/newapi-bluegreen-switch.log 2>&1 &
 switch_pid=$!
 sleep 1
-run rollback green
-kill "$switch_pid" 2>/dev/null || true
-unset FAKE_HOLD_PORT
+run rollback
+wait "$switch_pid" || true
 
-grep -q '^active_color=green$' "$BG_STATE_DIR/state"
+grep -q '^active_color=blue$' "$BG_STATE_DIR/state"
 grep -q '^candidate_color=$' "$BG_STATE_DIR/state"
-grep -q '^blue_image=rollback$' "$BG_STATE_DIR/state"
-grep -q '^green_image=timeout$' "$BG_STATE_DIR/state"
-[[ $(sed -nE 's/.*:([0-9]+);/\1/p' "$BG_NGINX_INCLUDE") == 3002 ]]
+grep -q '^blue_image=timeout$' "$BG_STATE_DIR/state"
+grep -q '^green_image=rollback$' "$BG_STATE_DIR/state"
+[[ $(sed -nE 's/.*:([0-9]+);/\1/p' "$BG_NGINX_INCLUDE") == 3001 ]]
 printf 'newapi-bluegreen script regression tests passed\n'

@@ -130,6 +130,8 @@ type LogCleanupResult struct {
 
 var (
 	systemTaskRunnerOnce sync.Once
+	systemTaskRunnerDone chan struct{}
+	systemTaskWorkers    sync.WaitGroup
 	// systemTaskWakeup signals the runner to check for runnable tasks
 	// immediately instead of waiting for the idle poll. Buffered so a signal
 	// raised while the runner is busy is not lost and is handled on the next loop.
@@ -147,12 +149,15 @@ func notifySystemTaskRunner() {
 
 func StartSystemTaskRunner() {
 	systemTaskRunnerOnce.Do(func() {
+		systemTaskRunnerDone = make(chan struct{})
 		if !common.IsMasterNode && !common.NodeLeadershipEnabled() {
+			close(systemTaskRunnerDone)
 			return
 		}
 
 		runnerID := fmt.Sprintf("%s-%s", common.NodeName, common.GetRandomString(8))
 		gopool.Go(func() {
+			defer close(systemTaskRunnerDone)
 			logger.LogInfo(context.Background(), fmt.Sprintf("system task runner started: runner=%s idle_interval=%s", runnerID, systemTaskRunnerIdleInterval))
 
 			ticker := time.NewTicker(systemTaskRunnerIdleInterval)
@@ -193,6 +198,31 @@ func StartSystemTaskRunner() {
 			}
 		})
 	})
+}
+
+// WaitForSystemTasks waits for the scheduler and claimed handlers to stop
+// within the caller's shared shutdown deadline.
+func WaitForSystemTasks(ctx context.Context) error {
+	if systemTaskRunnerDone == nil {
+		return nil
+	}
+	select {
+	case <-systemTaskRunnerDone:
+	case <-ctx.Done():
+		return fmt.Errorf("system task runner did not stop before shutdown deadline: %w", ctx.Err())
+	}
+
+	workersDone := make(chan struct{})
+	go func() {
+		systemTaskWorkers.Wait()
+		close(workersDone)
+	}()
+	select {
+	case <-workersDone:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("system task handlers did not stop before shutdown deadline: %w", ctx.Err())
+	}
 }
 
 func StartLogCleanupTask(targetTimestamp int64) (*model.SystemTask, error) {
@@ -295,7 +325,9 @@ func runSystemTaskClaimPass(runnerID string) {
 		}
 		dispatchHandler := handler
 		dispatchTask := claimedTask
+		systemTaskWorkers.Add(1)
 		gopool.Go(func() {
+			defer systemTaskWorkers.Done()
 			runWithLeaseHeartbeat(dispatchTask, runnerID, func(ctx context.Context) {
 				dispatchHandler.Run(ctx, dispatchTask, runnerID)
 			})
@@ -363,6 +395,15 @@ func runWithLeaseHeartbeat(task *model.SystemTask, runnerID string, fn func(ctx 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	done := make(chan struct{})
+	shutdownDone := make(chan struct{})
+	go func() {
+		select {
+		case <-common.ShutdownSignal():
+			cancel()
+		case <-shutdownDone:
+		}
+	}()
+	defer close(shutdownDone)
 
 	go func() {
 		for {
@@ -379,6 +420,11 @@ func runWithLeaseHeartbeat(task *model.SystemTask, runnerID string, fn func(ctx 
 	}()
 
 	fn(ctx)
+	if common.ShutdownRequested() {
+		if err := model.RequeueSystemTask(task.TaskID, runnerID, "requeued after process shutdown"); err != nil {
+			logger.LogWarn(context.Background(), fmt.Sprintf("system task %s could not be requeued after shutdown: %v", task.TaskID, err))
+		}
+	}
 	close(done)
 }
 

@@ -37,14 +37,21 @@ environment file stay outside the public repository.
    check before every reload.
 
 The existing Nginx workers may retain HTTP/2, keepalive, or streaming
-connections to the old port after reload. The default `graceful` drain mode
-waits through `BG_DRAIN_PRE_STOP_WAIT` for Nginx keepalive reuse, then lets the
-New API graceful shutdown wait for active handlers and flush local accounting
-before TERM completes. Set `BG_DRAIN_CONNECTION_MODE=connections` when a
-deployment-specific connection counter is reliable and a zero-count drain is
-required. A drain timeout leaves the old container running and keeps rollback
-available. The lock is released while waiting, so `rollback` can run
-immediately. `continue-drain` resumes a timed-out or interrupted drain.
+connections to the old port after reload. The script never treats a fixed
+grace period as a successful drain. A current New API build publishes a
+loopback-only status file with readiness, draining state, and the number of
+active HTTP and WebSocket handlers. The script sends TERM only after that
+number has stayed at zero for `BG_DRAIN_STABLE_SECONDS`. If the file is
+missing, unreadable, or not ready, the script treats the instance as legacy
+and requires zero `ESTABLISHED` upstream connections plus no old Nginx worker
+in the shutting-down state. `TIME-WAIT` sockets are excluded. The optional
+`BG_NGINX_OLD_WORKER_CHECK_COMMAND` can provide the worker check for a custom
+Nginx process layout.
+
+The default `BG_DRAIN_TIMEOUT` is 900 seconds. A timeout leaves the old
+container running and keeps rollback available. The lock is released while
+waiting, so `rollback` can run immediately. `continue-drain` resumes a timed
+out or interrupted drain.
 
 ## Commands
 
@@ -85,10 +92,11 @@ traffic on the old color. Run any private smoke command through
 
 `switch` writes a pending state before the Nginx change, runs `nginx -t`,
 reloads Nginx, verifies the expected node through the Nginx entry point, waits
-for old-port connections to drain, and sends TERM to the old process. It never
-sends KILL. If the reload, drain, or stop fails, inspect `status` and the
-detached log. A failed drain leaves the new color active and the old color
-available for rollback. `continue-drain` is safe to repeat.
+for the old application or legacy connection state to drain, and sends TERM to
+the old process. It never sends KILL. If the reload, drain, or stop fails,
+inspect `status` and the detached log. A failed drain leaves the new color
+active and the old color available for rollback. `continue-drain` is safe to
+repeat.
 
 `rollback` starts the previous color if it is stopped, checks it, and performs
 the same Nginx switch and drain sequence. It does not run a migration.
@@ -131,6 +139,11 @@ point before finalizing state.
 must make a request through the New API Nginx entry point and confirm the
 expected `X-New-API-Node` value. Direct health checks do not prove that Nginx
 reloaded the new include.
+
+`NEW_API_DRAIN_STATUS_FILE` is an internal file path mounted only into the
+application containers. Do not expose it through an HTTP route or the shared
+Nginx ingress. The status writer updates it atomically. A status read failure
+keeps the old instance in the pre-TERM drain phase.
 
 ## Resource guardrails
 

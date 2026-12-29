@@ -475,6 +475,36 @@ func FinishSystemTask(taskID string, lockedBy string, status SystemTaskStatus, r
 	return ReleaseSystemTaskLock(taskID, lockedBy)
 }
 
+// RequeueSystemTask returns a task interrupted by process shutdown to the
+// pending queue. A task that already finished successfully is left untouched.
+// Keeping the row and state allows the next leader to continue from its last
+// checkpoint instead of treating a bounded shutdown as a terminal failure.
+func RequeueSystemTask(taskID string, lockedBy string, errorMessage string) error {
+	now := common.GetTimestamp()
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var task SystemTask
+		err := tx.Where("task_id = ? AND locked_by = ? AND status IN ?", taskID, lockedBy,
+			[]SystemTaskStatus{SystemTaskStatusRunning, SystemTaskStatusFailed}).First(&task).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+
+		if err := tx.Model(&SystemTask{}).Where("task_id = ?", taskID).Updates(map[string]any{
+			"status":     SystemTaskStatusPending,
+			"active_key": task.Type,
+			"locked_by":  "",
+			"error":      errorMessage,
+			"updated_at": now,
+		}).Error; err != nil {
+			return err
+		}
+		return tx.Where("task_id = ? AND locked_by = ?", taskID, lockedBy).Delete(&SystemTaskLock{}).Error
+	})
+}
+
 // ForceFailSystemTask terminates a pending/running task without requiring the
 // lease holder. Used only for deterministic legacy-task drain during cutover.
 func ForceFailSystemTask(taskID string, errorMessage string) error {

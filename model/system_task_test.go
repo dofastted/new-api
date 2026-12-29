@@ -89,6 +89,30 @@ func TestSystemTaskActiveKeyPreventsDuplicateActiveRun(t *testing.T) {
 	assert.Equal(t, task.TaskID, activeTask.TaskID)
 }
 
+func TestRequeueSystemTaskAfterShutdownKeepsItClaimable(t *testing.T) {
+	truncateTables(t)
+
+	task, err := CreateSystemTask(SystemTaskTypeLogCleanup, testSystemTaskPayload{TargetTimestamp: 1000}, testSystemTaskState{Processed: 4})
+	require.NoError(t, err)
+	claimedTask, claimed, err := ClaimSystemTask(task.ID, SystemTaskTypeLogCleanup, "runner-a", common.GetTimestamp()+60)
+	require.NoError(t, err)
+	require.True(t, claimed)
+
+	require.NoError(t, RequeueSystemTask(claimedTask.TaskID, "runner-a", "requeued after process shutdown"))
+
+	reloaded, err := GetSystemTaskByTaskID(task.TaskID)
+	require.NoError(t, err)
+	require.NotNil(t, reloaded)
+	assert.Equal(t, SystemTaskStatusPending, reloaded.Status)
+	require.NotNil(t, reloaded.ActiveKey)
+	assert.Equal(t, SystemTaskTypeLogCleanup, *reloaded.ActiveKey)
+	assert.Equal(t, "requeued after process shutdown", reloaded.Error)
+
+	_, claimed, err = ClaimSystemTask(task.ID, SystemTaskTypeLogCleanup, "runner-b", common.GetTimestamp()+60)
+	require.NoError(t, err)
+	assert.True(t, claimed)
+}
+
 func TestSystemTaskLockPreventsConcurrentClaim(t *testing.T) {
 	truncateTables(t)
 
