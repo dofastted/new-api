@@ -170,3 +170,39 @@ func TestNativeClaudeReadFailure(t *testing.T) {
 		assert.False(t, info.StreamStatus.IsNormalEnd())
 	}
 }
+
+func TestNativeClaudeNoEstimatedPromptForUnstartedTurn(t *testing.T) {
+	const ping = ": waiting\r\n\r\nevent: ping\ndata: {\"type\":\"ping\"}\n\n"
+	const failed = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n"
+	const start = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":17,\"output_tokens\":1,\"cache_read_input_tokens\":9}}}\n\n"
+	for _, tc := range []struct {
+		name, body            string
+		broken                bool
+		prompt, output, cache int
+	}{
+		{"error before start", ping + failed, false, 0, 0, 0},
+		{"only keepalives", ping, false, 0, 0, 0},
+		{"cut before start", ping, true, 0, 0, 0},
+		{"error after usage", start + failed, false, 17, 1, 9},
+		{"cut after usage", start, true, 17, 1, 9},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, w, info := nativeClaude(t)
+			info.SetEstimatePromptTokens(123456)
+			var body io.Reader = strings.NewReader(tc.body)
+			if tc.broken {
+				body = io.MultiReader(body, iotest.ErrReader(io.ErrUnexpectedEOF))
+			}
+			resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(body)}
+			result, err := new(Adaptor).DoResponse(c, resp, info)
+			require.Nil(t, err)
+			assert.Equal(t, tc.body, w.Body.String())
+			usage := result.(*dto.Usage)
+			assert.Equal(t, tc.prompt, usage.PromptTokens)
+			assert.Equal(t, tc.output, usage.CompletionTokens)
+			assert.Equal(t, tc.prompt+tc.output, usage.TotalTokens)
+			assert.Equal(t, tc.cache, usage.PromptTokensDetails.CachedTokens)
+			assert.True(t, info.StreamStatus.HasErrors() || !info.StreamStatus.IsNormalEnd())
+		})
+	}
+}

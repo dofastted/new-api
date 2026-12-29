@@ -46,6 +46,17 @@ func newNativeUsage(c *gin.Context, info *relaycommon.RelayInfo) (func(string, [
 	}
 	finish := func() *dto.Usage {
 		if info.IsStream {
+			// A keepalive can commit HTTP 200 before the upstream accepts a
+			// turn. With neither reported usage nor generated text, an input
+			// estimate would charge the entire prompt even on a rejection.
+			if state.Usage.PromptTokens == 0 && state.Usage.CompletionTokens == 0 &&
+				counted == 0 && state.ResponseText.Len() == 0 {
+				if info.StreamStatus.IsNormalEnd() && !info.StreamStatus.HasErrors() {
+					info.StreamStatus.RecordError("anthropic stream ended without usage or output")
+				}
+				state.Usage.UsageSemantic = "anthropic"
+				return state.Usage
+			}
 			finalizeClaudeUsage(c, info, state, counted)
 		}
 		return state.Usage
