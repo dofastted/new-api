@@ -33,6 +33,9 @@ environment file stay outside the public repository.
    database lease before running and releases it at the beginning of shutdown.
    Configure different stable `NODE_NAME` values for blue and green. The
    script rejects a deployment when both colors would use the same value.
+   The initial legacy container is recorded separately with its original
+   image, environment, hostname, and container name. It is never removed or
+   recreated by the blue-green Compose service.
 5. Change only the two New API Nginx locations so their `proxy_pass` points to
    a named upstream. Put `include /private/path/newapi-upstream.conf;` inside
    that upstream. Preserve the existing request, WebSocket, buffering, and
@@ -114,8 +117,13 @@ inspect `status` and the detached log. A failed drain leaves the new color
 active and the old color available for rollback. `continue-drain` is safe to
 repeat.
 
-`rollback` starts the previous color if it is stopped, checks it, and performs
-the same Nginx switch and drain sequence. It does not run a migration.
+`rollback` handles the recorded legacy container separately. If it is still
+running, the script switches to it directly and then drains the blue-green
+instance. If it is stopped, the active blue-green instance must exit first,
+then the original legacy container is started with its original configuration.
+The script never deletes or recreates that container. A stopped-legacy rollback
+has a bounded handover interval while the new primary releases its lease. It
+does not run a migration.
 
 The long blue-green drain happens before TERM and can use up to
 `BG_DRAIN_TIMEOUT`, which defaults to 900 seconds. After TERM, New API uses a
@@ -152,10 +160,14 @@ The supported phases are `before_include`, `after_include`, `before_reload`,
 reloads the expected include, and verifies the node through the public entry
 point before finalizing state.
 
-`BG_TRAFFIC_URL` or `BG_VERIFY_TRAFFIC_COMMAND` is required. The verification
-must make a request through the New API Nginx entry point and confirm the
-expected `X-New-API-Node` value. Direct health checks do not prove that Nginx
-reloaded the new include.
+`BG_TRAFFIC_URL`, `BG_VERIFY_TRAFFIC_COMMAND`, or
+`BG_VERIFY_LEGACY_TRAFFIC_COMMAND` is required. New colors are verified with a
+request through the New API Nginx entry point and the expected
+`X-New-API-Node` value. The legacy path does not require a New API response
+header. It checks that the active private include names the legacy port and
+that a request through `BG_TRAFFIC_URL` succeeds. A private
+`BG_VERIFY_LEGACY_TRAFFIC_COMMAND` can add a legacy-specific response check.
+Direct health checks alone do not prove that Nginx reloaded the new include.
 
 `NEW_API_DRAIN_STATUS_FILE` is an internal file path mounted only into the
 application containers. Do not expose it through an HTTP route or the shared

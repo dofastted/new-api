@@ -33,6 +33,7 @@ if [[ $command == inspect ]]; then
   done
   [[ -f "$root/$target" ]]
   source "$root/$target"
+  [[ -n $format ]] || exit 0
   case "$format" in
     *Config.Image*) printf '%s\n' "$configured_image" ;;
     *State.Running*) printf '%s\n' "$running" ;;
@@ -52,11 +53,13 @@ case $command in
     printf 'configured_image=%q\nrunning=true\nimage_id=%q\nnode_name=%q\n' "$configured_image" "$image_id" "$node_name" >"$root/$target"
     ;;
   rm)
+    printf 'rm %s\n' "$1" >>"${FAKE_DOCKER_LOG:-/dev/null}"
     rm -f "$root/$1"
     ;;
   update)
     ;;
   kill)
+    if [[ ${1:-} == --signal ]]; then shift 2; fi
     while [[ $# -gt 0 && $1 == --* ]]; do shift; done
     target=$1
     source "$root/$target"
@@ -82,6 +85,7 @@ case $command in
       fi
     done
     [[ -n $target ]]
+    printf 'compose %s %s\n' "$target" "$image" >>"${FAKE_DOCKER_LOG:-/dev/null}"
     printf 'configured_image=%q\nrunning=true\nimage_id=%q\nnode_name=%q\n' "$image" "id-$image" "$node_name" >"$root/$target"
     echo fake-container
     ;;
@@ -106,7 +110,11 @@ if [[ $url == "$BG_TRAFFIC_URL" ]]; then
   route=$(sed -nE 's/.*:([0-9]+);/\1/p' "$BG_NGINX_INCLUDE")
   [[ $route == 3001 ]] && color=blue || color=green
 fi
-printf 'HTTP/1.1 200 OK\r\nX-New-API-Node: newapi-%s\r\nX-New-API-Leader: true\r\n\r\n' "$color"
+if [[ ${FAKE_LEGACY_NO_NODE_HEADER:-0} == 1 && $color == blue ]]; then
+  printf 'HTTP/1.1 200 OK\r\n\r\n'
+else
+  printf 'HTTP/1.1 200 OK\r\nX-New-API-Node: newapi-%s\r\nX-New-API-Leader: true\r\n\r\n' "$color"
+fi
 CURL
 
 cat >"$BIN/ss" <<'SS'
@@ -159,8 +167,8 @@ export BG_NGINX_INCLUDE="$ROOT/nginx/upstream.conf"
 export BG_INITIAL_COLOR=blue
 export BG_INITIAL_CONTAINER=old
 export BG_INITIAL_PORT=3001
-export BG_INITIAL_NODE_NAME=newapi-blue
-export BG_INITIAL_LEGACY_ACTIVE=no
+export BG_INITIAL_NODE_NAME=host-old
+export BG_INITIAL_LEGACY_ACTIVE=yes
 export BG_CONTAINER_PREFIX=test-bg
 export BG_TRAFFIC_URL=http://traffic.test/status
 export BG_FOREGROUND=1
@@ -171,6 +179,7 @@ export BG_DRAIN_TIMEOUT=2
 export BG_NGINX_TEST_COMMAND=true
 export BG_NGINX_RELOAD_COMMAND=true
 export BG_LEADER_ELECTION=0
+export FAKE_DOCKER_LOG="$ROOT/docker.log"
 
 SCRIPT="$(cd "$(dirname "$0")" && pwd)/newapi-bluegreen.sh"
 run() {
@@ -178,12 +187,56 @@ run() {
 }
 
 run init
-export BG_BLUE_NODE_NAME=newapi-blue BG_GREEN_NODE_NAME=newapi-blue
+export BG_BLUE_NODE_NAME=newapi-blue BG_GREEN_NODE_NAME=host-old
 if run deploy duplicate-node >/dev/null 2>&1; then
   echo 'duplicate NODE_NAME was accepted' >&2
   exit 1
 fi
 unset BG_BLUE_NODE_NAME BG_GREEN_NODE_NAME
+
+# A real legacy container uses its host name and remains outside the
+# blue-green compose slots. During the first cutover it is still running.
+run deploy legacy-drain
+export FAKE_HOLD_PORT=3001
+if run switch green >/dev/null 2>&1; then
+  echo 'legacy drain unexpectedly completed' >&2
+  exit 1
+fi
+unset FAKE_HOLD_PORT
+export FAKE_LEGACY_NO_NODE_HEADER=1
+if ! run rollback blue >/dev/null 2>&1; then
+  echo 'running legacy rollback failed' >&2
+  exit 1
+fi
+unset FAKE_LEGACY_NO_NODE_HEADER
+grep -q '^active_color=blue$' "$BG_STATE_DIR/state"
+grep -q '^legacy_active=yes$' "$BG_STATE_DIR/state"
+grep -q '^blue_container=old$' "$BG_STATE_DIR/state"
+grep -q '^node_name=host-old$' "$ROOT/docker/old"
+if grep -q '^rm old$\|^compose old ' "$FAKE_DOCKER_LOG"; then
+  echo 'running legacy rollback deleted or recreated the old container' >&2
+  exit 1
+fi
+
+# After the legacy container has stopped, rollback must start that same
+# container instead of deleting it and recreating a slave in the blue slot.
+run deploy legacy-stopped
+run switch green
+export FAKE_LEGACY_NO_NODE_HEADER=1
+if ! run rollback blue >/dev/null 2>&1; then
+  echo 'stopped legacy rollback failed' >&2
+  exit 1
+fi
+unset FAKE_LEGACY_NO_NODE_HEADER
+grep -q '^active_color=blue$' "$BG_STATE_DIR/state"
+grep -q '^legacy_active=yes$' "$BG_STATE_DIR/state"
+grep -q '^blue_container=old$' "$BG_STATE_DIR/state"
+grep -q '^node_name=host-old$' "$ROOT/docker/old"
+if grep -q '^rm old$\|^compose old ' "$FAKE_DOCKER_LOG"; then
+  echo 'stopped legacy rollback deleted or recreated the old container' >&2
+  exit 1
+fi
+
 run deploy v2
 export FAKE_TIME_WAIT_PORT=3001
 run switch green
@@ -349,14 +402,14 @@ mv "$BG_STATE_DIR/state.next" "$BG_STATE_DIR/state"
 run switch green >/tmp/newapi-bluegreen-switch.log 2>&1 &
 switch_pid=$!
 sleep 1
-export BG_NGINX_OLD_WORKER_CHECK_COMMAND='false'
 run rollback
-unset BG_NGINX_OLD_WORKER_CHECK_COMMAND
 wait "$switch_pid" || true
 
 grep -q '^active_color=blue$' "$BG_STATE_DIR/state"
 grep -q '^candidate_color=$' "$BG_STATE_DIR/state"
-grep -q '^blue_image=timeout$' "$BG_STATE_DIR/state"
+grep -q '^blue_image=old$' "$BG_STATE_DIR/state"
+grep -q '^blue_container=old$' "$BG_STATE_DIR/state"
+grep -q '^blue_node_name=host-old$' "$BG_STATE_DIR/state"
 grep -q '^green_image=rollback$' "$BG_STATE_DIR/state"
 [[ $(sed -nE 's/.*:([0-9]+);/\1/p' "$BG_NGINX_INCLUDE") == 3001 ]]
 
