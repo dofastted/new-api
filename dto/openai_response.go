@@ -220,7 +220,16 @@ type CompletionsStreamResponse struct {
 	} `json:"choices"`
 }
 
+type ImageCacheSplit struct {
+	Text  *int `json:"cached_text_tokens,omitempty"`
+	Image *int `json:"cached_image_tokens,omitempty"`
+}
+
 type Usage struct {
+	ImageCachedTokens   *int                `json:"cached_tokens,omitempty"`
+	ImageCacheSplit     *ImageCacheSplit    `json:"cached_tokens_details,omitempty"`
+	OutputTokensDetails *OutputTokenDetails `json:"output_tokens_details,omitempty"`
+
 	PromptTokens         int    `json:"prompt_tokens"`
 	CompletionTokens     int    `json:"completion_tokens"`
 	TotalTokens          int    `json:"total_tokens"`
@@ -252,7 +261,27 @@ type OpenAIVideoResponse struct {
 	Purpose   string `json:"purpose" example:"fine-tune"`
 }
 
+// Preserve an explicit zero from legacy Images endpoints that report cache
+// hits inside input_tokens_details. An absent counter has the same price but
+// needs a different audit marker.
+func (d *InputTokenDetails) UnmarshalJSON(data []byte) error {
+	type details InputTokenDetails
+	wire := struct {
+		*details
+		Reported *int `json:"cached_tokens"`
+	}{details: (*details)(d)}
+	if err := common.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	d.CachedTokensReported = wire.Reported != nil
+	if wire.Reported != nil {
+		d.CachedTokens = *wire.Reported
+	}
+	return nil
+}
+
 type InputTokenDetails struct {
+	CachedTokensReported bool                `json:"-"`
 	CacheWriteTokens     *int                `json:"cache_write_tokens,omitempty"`
 	CacheWriteDetails    *OpenAIWriteDetails `json:"cache_write_tokens_details,omitempty"`
 	CachedTokens         int                 `json:"cached_tokens"`
@@ -270,6 +299,10 @@ type OutputTokenDetails struct {
 }
 
 type OpenAIResponsesResponse struct {
+	ToolUsage *struct {
+		ImageGen *Usage `json:"image_gen,omitempty"`
+	} `json:"tool_usage,omitempty"`
+
 	ID                 string             `json:"id"`
 	Object             string             `json:"object"`
 	CreatedAt          int                `json:"created_at"`

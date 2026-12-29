@@ -133,11 +133,13 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		}
 	}
 
-	if usage.(*dto.Usage).TotalTokens == 0 {
-		usage.(*dto.Usage).TotalTokens = 1
-	}
-	if usage.(*dto.Usage).PromptTokens == 0 {
-		usage.(*dto.Usage).PromptTokens = 1
+	if !service.MeteredImageRequest(info) {
+		if usage.(*dto.Usage).TotalTokens == 0 {
+			usage.(*dto.Usage).TotalTokens = 1
+		}
+		if usage.(*dto.Usage).PromptTokens == 0 {
+			usage.(*dto.Usage).PromptTokens = 1
+		}
 	}
 
 	quality := request.Quality
