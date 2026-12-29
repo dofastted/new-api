@@ -68,6 +68,7 @@ func geminiRelayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewA
 }
 
 func relayOnce(c *gin.Context, info *relaycommon.RelayInfo, relayFormat types.RelayFormat, ws *websocket.Conn) *types.NewAPIError {
+	service.ResetImageAttempt(c)
 	switch relayFormat {
 	case types.RelayFormatOpenAIRealtime:
 		return relay.WssHelper(c, info)

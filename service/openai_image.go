@@ -28,6 +28,16 @@ func MeteredImageRequest(info *relaycommon.RelayInfo) bool {
 
 type imageToolPrice struct{ Model, Expr string }
 
+// A channel retry or a key rotation reuses the same Gin context. Clear the
+// previous attempt's observations before a new upstream can produce usage.
+func ResetImageAttempt(c *gin.Context) {
+	for _, key := range []string{"image_tool_usage", "image_response_usage", "image_partial", "image_tool_price", "image_generation_call", "image_generation_call_quality", "image_generation_call_size"} {
+		if _, present := c.Get(key); present {
+			c.Set(key, nil)
+		}
+	}
+}
+
 // Capture the selected tool's own tariff before contacting the upstream. The
 // aggregate does not identify individual calls, so never multiply by n.
 func CaptureImageToolPrice(c *gin.Context, tools []byte) {
@@ -126,9 +136,9 @@ func (m *imageMeter) measure(u *dto.Usage) {
 	cached := d.CachedTokens
 	if u.ImageCachedTokens != nil {
 		cached = *u.ImageCachedTokens
-	} else if m.Tool && input > 0 && cached == 0 && u.ImageCacheSplit == nil {
+	} else if input > 0 && cached == 0 && !d.CachedTokensReported && u.ImageCacheSplit == nil && m.Incomplete == "" {
+		// Preserve the legacy full input charge without claiming a measured zero.
 		m.Incomplete = "unknown_cache"
-		return
 	}
 	if cached < 0 || cached > input {
 		m.Incomplete = "invalid_cache"
@@ -164,8 +174,10 @@ func (m *imageMeter) measure(u *dto.Usage) {
 func measureImage(c *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage) *imageMeter {
 	if MeteredImageRequest(info) {
 		m := &imageMeter{Model: info.OriginModelName}
-		if v, ok := c.Get("image_response_usage"); ok {
-			usage, _ = v.(*dto.Usage)
+		if v, _ := c.Get("image_response_usage"); v != nil {
+			if observed, ok := v.(*dto.Usage); ok && observed != nil {
+				usage = observed
+			}
 		}
 		m.measure(usage)
 		return m
@@ -175,11 +187,11 @@ func measureImage(c *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage)
 	if !ok {
 		return nil
 	}
-	raw, observed := c.Get("image_tool_usage")
-	if !observed && !c.GetBool("image_generation_call") {
+	raw, _ := c.Get("image_tool_usage")
+	tool, _ := raw.(*dto.Usage)
+	if tool == nil && !c.GetBool("image_generation_call") {
 		return nil
 	}
-	tool, _ := raw.(*dto.Usage)
 	m := &imageMeter{Model: price.Model, Tool: true}
 	m.measure(tool)
 	if c.GetBool("image_partial") && m.Incomplete == "" {

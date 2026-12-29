@@ -261,12 +261,32 @@ type OpenAIVideoResponse struct {
 	Purpose   string `json:"purpose" example:"fine-tune"`
 }
 
+// Preserve an explicit zero from legacy Images endpoints that report cache
+// hits inside input_tokens_details. An absent counter has the same price but
+// needs a different audit marker.
+func (d *InputTokenDetails) UnmarshalJSON(data []byte) error {
+	type details InputTokenDetails
+	wire := struct {
+		*details
+		Reported *int `json:"cached_tokens"`
+	}{details: (*details)(d)}
+	if err := common.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	d.CachedTokensReported = wire.Reported != nil
+	if wire.Reported != nil {
+		d.CachedTokens = *wire.Reported
+	}
+	return nil
+}
+
 type InputTokenDetails struct {
-	CachedTokens         int `json:"cached_tokens"`
-	CachedCreationTokens int `json:"cached_creation_tokens,omitempty"`
-	TextTokens           int `json:"text_tokens"`
-	AudioTokens          int `json:"audio_tokens"`
-	ImageTokens          int `json:"image_tokens"`
+	CachedTokensReported bool `json:"-"`
+	CachedTokens         int  `json:"cached_tokens"`
+	CachedCreationTokens int  `json:"cached_creation_tokens,omitempty"`
+	TextTokens           int  `json:"text_tokens"`
+	AudioTokens          int  `json:"audio_tokens"`
+	ImageTokens          int  `json:"image_tokens"`
 }
 
 type OutputTokenDetails struct {
