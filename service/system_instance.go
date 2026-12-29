@@ -99,7 +99,7 @@ func ReportCurrentSystemInstance() error {
 		SchemaVersion: 1,
 		Node:          identity,
 		Role: SystemInstanceRoleInfo{
-			IsMaster: common.IsMasterNode,
+			IsMaster: common.IsLeaderNode(),
 		},
 		Runtime: SystemInstanceRuntimeInfo{
 			Version:   common.Version,

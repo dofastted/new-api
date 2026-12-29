@@ -113,6 +113,40 @@ func TestSystemTaskLockPreventsConcurrentClaim(t *testing.T) {
 	assert.Equal(t, SystemTaskStatusPending, reloadedSecond.Status)
 }
 
+func TestNodeLeadershipLeaseAllowsOnlyOneOwnerAndHandsOver(t *testing.T) {
+	truncateTables(t)
+	now := common.GetTimestamp()
+
+	acquired, err := AcquireNodeLeadership("node-a", now, now+30)
+	require.NoError(t, err)
+	require.True(t, acquired)
+
+	acquired, err = AcquireNodeLeadership("node-b", now, now+30)
+	require.NoError(t, err)
+	require.False(t, acquired)
+
+	require.NoError(t, ReleaseNodeLeadership("node-a"))
+	acquired, err = AcquireNodeLeadership("node-b", now+1, now+31)
+	require.NoError(t, err)
+	require.True(t, acquired)
+
+	var lock SystemTaskLock
+	require.NoError(t, DB.Where("type = ?", NodeLeadershipLeaseType).First(&lock).Error)
+	assert.Equal(t, "node-b", lock.LockedBy)
+}
+
+func TestNodeLeadershipLeaseCanReplaceAnExpiredOwner(t *testing.T) {
+	truncateTables(t)
+	now := common.GetTimestamp()
+
+	acquired, err := AcquireNodeLeadership("node-a", now, now-1)
+	require.NoError(t, err)
+	require.True(t, acquired)
+	acquired, err = AcquireNodeLeadership("node-b", now, now+30)
+	require.NoError(t, err)
+	require.True(t, acquired)
+}
+
 func TestExpiredSystemTaskLockFailsOldRunAndClaimsLegacyPendingRun(t *testing.T) {
 	truncateTables(t)
 

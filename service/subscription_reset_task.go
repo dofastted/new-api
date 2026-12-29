@@ -28,7 +28,7 @@ var (
 
 func StartSubscriptionQuotaResetTask() {
 	subscriptionResetOnce.Do(func() {
-		if !common.IsMasterNode {
+		if !common.IsMasterNode && !common.NodeLeadershipEnabled() {
 			return
 		}
 		gopool.Go(func() {
@@ -50,6 +50,9 @@ func StartSubscriptionQuotaResetTask() {
 }
 
 func runSubscriptionQuotaResetOnce() {
+	if !common.IsLeaderNode() {
+		return
+	}
 	if !subscriptionResetRunning.CompareAndSwap(false, true) {
 		return
 	}

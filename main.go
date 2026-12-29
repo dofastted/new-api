@@ -163,7 +163,7 @@ func main() {
 	// 数据看板
 	go model.UpdateQuotaData()
 
-	if common.IsMasterNode && os.Getenv("CHANNEL_UPDATE_FREQUENCY") != "" {
+	if (common.IsMasterNode || common.NodeLeadershipEnabled()) && os.Getenv("CHANNEL_UPDATE_FREQUENCY") != "" {
 		frequency, err := strconv.Atoi(os.Getenv("CHANNEL_UPDATE_FREQUENCY"))
 		if err != nil {
 			common.FatalLog("failed to parse CHANNEL_UPDATE_FREQUENCY: " + err.Error())
@@ -199,7 +199,7 @@ func main() {
 	// switch are enforced inside the runner and each handler's Enabled().
 	controller.RegisterScheduledSystemTasks()
 	service.StartSystemTaskRunner()
-	if common.IsMasterNode {
+	if common.IsLeaderNode() {
 		if err := service.DrainLegacyOfficialPricingSyncTasks(); err != nil {
 			common.SysError("failed to drain legacy official pricing sync tasks: " + err.Error())
 		}
@@ -252,6 +252,7 @@ func main() {
 	server.Use(middleware.RequestId())
 	server.Use(middleware.PoweredBy())
 	server.Use(middleware.I18n())
+	server.Use(nodeIdentityMiddleware())
 	server.Use(gracefulDrainMiddleware())
 	middleware.SetUpLogger(server)
 	// Initialize session store
@@ -314,9 +315,18 @@ func gracefulDrainMiddleware() gin.HandlerFunc {
 	}
 }
 
+func nodeIdentityMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Header("X-New-API-Node", common.NodeName)
+		c.Header("X-New-API-Leader", strconv.FormatBool(common.IsLeaderNode()))
+		c.Next()
+	}
+}
+
 func gracefulShutdown(httpServer *http.Server) {
 	activeHTTPRequests.beginDrain()
 	common.BeginShutdown()
+	service.ReleaseNodeLeadership()
 
 	shutdownSeconds := common.GetEnvOrDefault("SHUTDOWN_TIMEOUT_SECONDS", 900)
 	if shutdownSeconds <= 0 {
@@ -465,6 +475,9 @@ func InitResources() error {
 	// Initialize Redis
 	err = common.InitRedisClient()
 	if err != nil {
+		return err
+	}
+	if err := service.InitializeNodeLeadership(); err != nil {
 		return err
 	}
 

@@ -551,6 +551,9 @@ func AutomaticallyUpdateChannels(frequency int) {
 	for {
 		select {
 		case <-time.After(time.Duration(frequency) * time.Minute):
+			if !common.IsLeaderNode() {
+				continue
+			}
 			common.SysLog("updating all channels")
 			_ = updateAllChannelsBalance()
 			common.SysLog("channels update done")

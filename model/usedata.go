@@ -43,7 +43,7 @@ type QuotaDataLogParams struct {
 
 func UpdateQuotaData() {
 	for {
-		if common.DataExportEnabled {
+		if common.IsLeaderNode() && common.DataExportEnabled {
 			common.SysLog("正在更新数据看板数据...")
 			if err := FlushQuotaDataCache(); err != nil {
 				common.SysLog("保存数据看板数据失败: " + err.Error())
