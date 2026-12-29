@@ -86,7 +86,7 @@ func (s *nativeUsage) responses(event string, data []byte) error {
 	case "response.failed", "response.error", "error":
 		s.info.StreamStatus.RecordError(responsesStreamFailure(chunk.ResponsesStreamResponse, string(data)).Error())
 		fallthrough
-	case "response.completed", "response.incomplete":
+	case "response.completed", "response.incomplete", "response.in_progress":
 		if chunk.Response != nil {
 			s.captureResponse(chunk.Response)
 		}
@@ -104,6 +104,7 @@ func (s *nativeUsage) responses(event string, data []byte) error {
 }
 
 func (s *nativeUsage) captureResponse(response *dto.OpenAIResponsesResponse) {
+	service.ObserveImageResponse(s.c, response)
 	if response.HasImageGenerationCall() {
 		s.c.Set("image_generation_call", true)
 		s.c.Set("image_generation_call_quality", response.GetQuality())
@@ -114,7 +115,7 @@ func (s *nativeUsage) captureResponse(response *dto.OpenAIResponsesResponse) {
 		s.usage.CompletionTokens = u.OutputTokens
 		s.usage.TotalTokens = u.TotalTokens
 		if u.InputTokensDetails != nil {
-			s.usage.PromptTokensDetails.CachedTokens = u.InputTokensDetails.CachedTokens
+			s.usage.PromptTokensDetails.CopyOpenAICache(u.InputTokensDetails)
 		}
 	}
 }

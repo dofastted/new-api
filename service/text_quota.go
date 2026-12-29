@@ -22,6 +22,7 @@ import (
 )
 
 type textQuotaSummary struct {
+	imageMeter               *imageMeter
 	PromptTokens             int
 	CompletionTokens         int
 	TotalTokens              int
@@ -127,7 +128,9 @@ func calculateTextToolCallSurcharge(ctx *gin.Context, relayInfo *relaycommon.Rel
 		}
 	}
 
-	if ctx.GetBool("image_generation_call") {
+	if summary.imageMeter != nil {
+		surcharge = surcharge.Add(summary.imageMeter.ToolQuota)
+	} else if ctx.GetBool("image_generation_call") {
 		summary.ImageGenerationCallPrice, _ = policy.ImageGenerationPrice(ctx.GetString("image_generation_call_quality"), ctx.GetString("image_generation_call_size"))
 		surcharge = surcharge.Add(decimal.NewFromFloat(summary.ImageGenerationCallPrice).
 			Mul(dGroupRatio).
@@ -228,6 +231,7 @@ func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInf
 	dQuotaPerUnit := decimal.NewFromFloat(common.QuotaPerUnit)
 
 	ratio := dModelRatio.Mul(dGroupRatio)
+	summary.imageMeter = measureImage(ctx, relayInfo, usage)
 	summary.ToolCallSurchargeQuota = calculateTextToolCallSurcharge(ctx, relayInfo, &summary, policy)
 
 	var audioInputQuota decimal.Decimal
@@ -242,6 +246,11 @@ func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInf
 			cachedTokensWithRatio = dCacheTokens.Mul(dCacheRatio)
 		}
 
+		if !summary.IsClaudeUsageSemantic {
+			short, long, _ := usage.OpenAIWrites()
+			// The inclusive prompt already contains 1x each write.
+			baseTokens = baseTokens.Add(decimal.NewFromInt(int64(short)).Mul(decimal.NewFromFloat(0.25))).Add(decimal.NewFromInt(int64(long)).Mul(decimal.NewFromFloat(1.5)))
+		}
 		var cachedCreationTokensWithRatio decimal.Decimal
 		hasSplitCacheCreationTokens := summary.CacheCreationTokens5m > 0 || summary.CacheCreationTokens1h > 0
 		if !dCachedCreationTokens.IsZero() || hasSplitCacheCreationTokens {
@@ -304,6 +313,9 @@ func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInf
 
 	if summary.TotalTokens == 0 {
 		summary.Quota = 0
+		if m := summary.imageMeter; m != nil && m.Tool {
+			summary.Quota = int(m.ToolQuota.Round(0).IntPart())
+		}
 	} else if !ratio.IsZero() && summary.Quota == 0 {
 		summary.Quota = 1
 	}
@@ -340,7 +352,11 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		if expr, ok := frozenTieredBillingExpr(relayInfo); ok {
 			tieredUsedVars = billingexpr.UsedVars(expr)
 		}
-		tieredOk, tieredQuota, tieredRes := TryTieredSettle(relayInfo, BuildTieredTokenParams(usage, summary.IsClaudeUsageSemantic, tieredUsedVars))
+		params := BuildTieredTokenParams(usage, summary.IsClaudeUsageSemantic, tieredUsedVars)
+		if m := summary.imageMeter; m != nil && !m.Tool {
+			params = m.params()
+		}
+		tieredOk, tieredQuota, tieredRes := TryTieredSettle(relayInfo, params)
 		if tieredOk {
 			tieredBillingApplied = true
 			tieredResult = tieredRes
@@ -364,7 +380,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		extraContent = append(extraContent, fmt.Sprintf("Image Generation Call 花费 %s", decimal.NewFromFloat(summary.ImageGenerationCallPrice).Mul(decimal.NewFromFloat(summary.GroupRatio)).Mul(decimal.NewFromFloat(common.QuotaPerUnit)).String()))
 	}
 
-	if summary.TotalTokens == 0 {
+	if summary.TotalTokens == 0 && summary.Quota == 0 {
 		extraContent = append(extraContent, "上游没有返回计费信息，无法扣费（可能是上游超时）")
 		logger.LogError(ctx, fmt.Sprintf("total tokens is 0, cannot consume quota, userId %d, channelId %d, tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, summary.ModelName, relayInfo.FinalPreConsumedQuota))
 	} else {
@@ -427,6 +443,12 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		other["audio_input_token_count"] = summary.AudioTokens
 		other["audio_input_price"] = summary.AudioInputPrice
 	}
+	if m := summary.imageMeter; m != nil {
+		other["image_usage"] = m
+		if m.Incomplete != "" {
+			other["image_usage_incomplete"] = m.Incomplete
+		}
+	}
 	if summary.ImageGenerationCallPrice > 0 {
 		other["image_generation_call"] = true
 		other["image_generation_call_price"] = summary.ImageGenerationCallPrice
@@ -456,6 +478,15 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		// reliable total input value and tagged the usage source. Do not infer it from
 		// prompt/cache fields here, otherwise old upstream payloads may be double-counted.
 		other["input_tokens_total"] = usage.InputTokens
+	}
+	if short, long, unsplit := usage.OpenAIWrites(); short+long > 0 || unsplit > 0 {
+		other["cache_write_tokens"] = short + long + unsplit
+		if usage.PromptTokensDetails.CacheWriteDetails != nil {
+			other["cache_write_tokens_details"] = usage.PromptTokensDetails.CacheWriteDetails
+		}
+		if unsplit > 0 {
+			other["cache_write_unsplit_tokens"] = unsplit
+		}
 	}
 	if tieredBillingApplied {
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)

@@ -44,6 +44,7 @@ Powered by [expr-lang/expr](https://github.com/expr-lang/expr). Expressions are 
 |------|------|
 | `c` | 输出 token 数。**自动排除**表达式中单独计价的子类别（见下方说明） |
 | `img_o` | 图片输出 token 数 |
+| `img_cr` | GPT Image 2.5 和 2.6 的缓存图像输入。启用后 `p`、`cr`、`img`、`img_cr`、`img_o` 分别表示普通文本、缓存文本、普通图像、缓存图像和图像输出，各计一次 |
 | `ao` | 音频输出 token 数 |
 
 #### `p` 和 `c` 的自动排除机制
