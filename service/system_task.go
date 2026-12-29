@@ -183,6 +183,8 @@ func StartSystemTaskRunner() {
 				select {
 				case <-ticker.C:
 				case <-systemTaskWakeup:
+				case <-common.ShutdownSignal():
+					return
 				}
 				runPass()
 			}

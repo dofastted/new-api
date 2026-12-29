@@ -1,0 +1,14 @@
+# Copy this example to a private host directory and add the service-specific
+# volumes and runtime environment required by the deployment.
+services:
+  newapi-app:
+    image: ${NEW_API_IMAGE:?set NEW_API_IMAGE for the selected release}
+    env_file:
+      - ${BG_RUNTIME_ENV_FILE:?set BG_RUNTIME_ENV_FILE to a private env file}
+    environment:
+      PORT: "3000"
+      NODE_TYPE: "slave"
+      SQL_MAX_IDLE_CONNS: "5"
+      SQL_MAX_OPEN_CONNS: "20"
+      SHUTDOWN_TIMEOUT_SECONDS: "900"
+    restart: "no"

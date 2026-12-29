@@ -37,8 +37,13 @@ func StartSubscriptionQuotaResetTask() {
 			defer ticker.Stop()
 
 			runSubscriptionQuotaResetOnce()
-			for range ticker.C {
-				runSubscriptionQuotaResetOnce()
+			for {
+				select {
+				case <-ticker.C:
+					runSubscriptionQuotaResetOnce()
+				case <-common.ShutdownSignal():
+					return
+				}
 			}
 		})
 	})

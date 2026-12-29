@@ -45,8 +45,13 @@ func StartCodexCredentialAutoRefreshTask() {
 			defer ticker.Stop()
 
 			runCodexCredentialAutoRefreshOnce()
-			for range ticker.C {
-				runCodexCredentialAutoRefreshOnce()
+			for {
+				select {
+				case <-ticker.C:
+					runCodexCredentialAutoRefreshOnce()
+				case <-common.ShutdownSignal():
+					return
+				}
 			}
 		})
 	})

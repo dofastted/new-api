@@ -37,14 +37,25 @@ func init() {
 func StartSystemMonitor() {
 	go func() {
 		for {
+			if ShutdownRequested() {
+				return
+			}
 			config := GetPerformanceMonitorConfig()
 			if !config.Enabled {
-				time.Sleep(30 * time.Second)
+				select {
+				case <-time.After(30 * time.Second):
+				case <-ShutdownSignal():
+					return
+				}
 				continue
 			}
 
 			updateSystemStatus()
-			time.Sleep(5 * time.Second)
+			select {
+			case <-time.After(5 * time.Second):
+			case <-ShutdownSignal():
+				return
+			}
 		}
 	}()
 }

@@ -69,8 +69,13 @@ func StartSystemInstanceReporter() {
 
 			ticker := time.NewTicker(systemInstanceReportInterval)
 			defer ticker.Stop()
-			for range ticker.C {
-				reportSystemInstanceWithLog()
+			for {
+				select {
+				case <-ticker.C:
+					reportSystemInstanceWithLog()
+				case <-common.ShutdownSignal():
+					return
+				}
 			}
 		})
 	})

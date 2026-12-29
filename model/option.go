@@ -205,11 +205,15 @@ func loadOptionsFromDatabase() {
 
 func SyncOptions(frequency int) {
 	for {
-		time.Sleep(time.Duration(frequency) * time.Second)
-		common.SysLog("syncing options from database")
-		loadOptionsFromDatabase()
-		if err := ReloadPricingRuntimeIfRevisionChanged(); err != nil {
-			common.SysError("failed to reload pricing runtime: " + err.Error())
+		select {
+		case <-time.After(time.Duration(frequency) * time.Second):
+			common.SysLog("syncing options from database")
+			loadOptionsFromDatabase()
+			if err := ReloadPricingRuntimeIfRevisionChanged(); err != nil {
+				common.SysError("failed to reload pricing runtime: " + err.Error())
+			}
+		case <-common.ShutdownSignal():
+			return
 		}
 	}
 }

@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"context"
 	"embed"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -48,7 +52,69 @@ var classicBuildFS embed.FS
 //go:embed web/classic/dist/index.html
 var classicIndexPage []byte
 
+type requestTracker struct {
+	mu       sync.Mutex
+	cond     *sync.Cond
+	active   int
+	draining bool
+}
+
+func newRequestTracker() *requestTracker {
+	tracker := &requestTracker{}
+	tracker.cond = sync.NewCond(&tracker.mu)
+	return tracker
+}
+
+func (tracker *requestTracker) enter() bool {
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	if tracker.draining {
+		return false
+	}
+	tracker.active++
+	return true
+}
+
+func (tracker *requestTracker) leave() {
+	tracker.mu.Lock()
+	tracker.active--
+	if tracker.active == 0 {
+		tracker.cond.Broadcast()
+	}
+	tracker.mu.Unlock()
+}
+
+func (tracker *requestTracker) beginDrain() {
+	tracker.mu.Lock()
+	tracker.draining = true
+	tracker.mu.Unlock()
+}
+
+func (tracker *requestTracker) wait() {
+	tracker.mu.Lock()
+	for tracker.active > 0 {
+		tracker.cond.Wait()
+	}
+	tracker.mu.Unlock()
+}
+
+func (tracker *requestTracker) beginDrainAndWait() {
+	tracker.beginDrain()
+	tracker.wait()
+}
+
+var activeHTTPRequests = newRequestTracker()
+
 func main() {
+	if os.Getenv("NEW_API_SCHEMA_CHECK") == "true" {
+		if err := runSchemaCheck(); err != nil {
+			log.Printf("schema compatibility check failed: %v", err)
+			os.Exit(1)
+		}
+		log.Println("schema compatibility check passed")
+		return
+	}
+
 	startTime := time.Now()
 
 	err := InitResources()
@@ -64,13 +130,6 @@ func main() {
 	if common.DebugEnabled {
 		common.SysLog("running in debug mode")
 	}
-
-	defer func() {
-		err := model.CloseDB()
-		if err != nil {
-			common.FatalLog("failed to close database: " + err.Error())
-		}
-	}()
 
 	if common.RedisEnabled {
 		// for compatibility with old versions
@@ -104,7 +163,7 @@ func main() {
 	// 数据看板
 	go model.UpdateQuotaData()
 
-	if os.Getenv("CHANNEL_UPDATE_FREQUENCY") != "" {
+	if common.IsMasterNode && os.Getenv("CHANNEL_UPDATE_FREQUENCY") != "" {
 		frequency, err := strconv.Atoi(os.Getenv("CHANNEL_UPDATE_FREQUENCY"))
 		if err != nil {
 			common.FatalLog("failed to parse CHANNEL_UPDATE_FREQUENCY: " + err.Error())
@@ -193,6 +252,7 @@ func main() {
 	server.Use(middleware.RequestId())
 	server.Use(middleware.PoweredBy())
 	server.Use(middleware.I18n())
+	server.Use(gracefulDrainMiddleware())
 	middleware.SetUpLogger(server)
 	// Initialize session store
 	store := cookie.NewStore([]byte(common.SessionSecret))
@@ -223,9 +283,69 @@ func main() {
 	// Log startup success message
 	common.LogStartupSuccess(startTime, port)
 
-	err = server.Run(":" + port)
-	if err != nil {
-		common.FatalLog("failed to start HTTP server: " + err.Error())
+	httpServer := &http.Server{Addr: ":" + port, Handler: server}
+	serverErr := make(chan error, 1)
+	go func() {
+		if serveErr := httpServer.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			serverErr <- serveErr
+		}
+	}()
+
+	signalChannel := make(chan os.Signal, 1)
+	signal.Notify(signalChannel, syscall.SIGINT, syscall.SIGTERM)
+	select {
+	case serveErr := <-serverErr:
+		common.FatalLog("failed to start HTTP server: " + serveErr.Error())
+	case signalValue := <-signalChannel:
+		common.SysLog("graceful shutdown requested by signal: " + signalValue.String())
+		gracefulShutdown(httpServer)
+	}
+	signal.Stop(signalChannel)
+}
+
+func gracefulDrainMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if !activeHTTPRequests.enter() {
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{"message": "server is draining"}})
+			return
+		}
+		defer activeHTTPRequests.leave()
+		c.Next()
+	}
+}
+
+func gracefulShutdown(httpServer *http.Server) {
+	activeHTTPRequests.beginDrain()
+	common.BeginShutdown()
+
+	shutdownSeconds := common.GetEnvOrDefault("SHUTDOWN_TIMEOUT_SECONDS", 900)
+	if shutdownSeconds <= 0 {
+		shutdownSeconds = 900
+	}
+	shutdownContext, cancel := context.WithTimeout(context.Background(), time.Duration(shutdownSeconds)*time.Second)
+	shutdownErr := httpServer.Shutdown(shutdownContext)
+	cancel()
+	if shutdownErr != nil {
+		common.SysError("HTTP server drain timeout, continuing to wait for active requests: " + shutdownErr.Error())
+	}
+
+	activeHTTPRequests.wait()
+	for {
+		batchErr := model.FlushBatchUpdates()
+		quotaDataErr := model.FlushQuotaDataCache()
+		if batchErr == nil && quotaDataErr == nil {
+			break
+		}
+		if batchErr != nil {
+			common.SysError("batch accounting flush failed during shutdown: " + batchErr.Error())
+		}
+		if quotaDataErr != nil {
+			common.SysError("dashboard quota cache flush failed during shutdown: " + quotaDataErr.Error())
+		}
+		time.Sleep(time.Second)
+	}
+	if err := model.CloseDB(); err != nil {
+		common.SysError("failed to close database after graceful shutdown: " + err.Error())
 	}
 }
 
@@ -286,6 +406,12 @@ func InitResources() error {
 
 	// 加载环境变量
 	common.InitEnv()
+	if !common.IsMasterNode && strings.TrimSpace(os.Getenv("SESSION_SECRET")) == "" {
+		return fmt.Errorf("SESSION_SECRET must be explicitly configured on slave nodes so sessions remain valid across colors")
+	}
+	if !common.IsMasterNode && strings.TrimSpace(os.Getenv("REDIS_CONN_STRING")) == "" {
+		return fmt.Errorf("REDIS_CONN_STRING must be configured on slave nodes so rate limits and shared caches remain consistent across colors")
+	}
 
 	logger.SetupLogger()
 
@@ -316,10 +442,12 @@ func InitResources() error {
 		common.SysError("failed to refresh pricing runtime: " + err.Error())
 	}
 	// Publish-only recovery for generations committed before process crash.
-	if n, err := service.RecoverCommittedCatalogPublications(context.Background()); err != nil {
-		common.SysError("catalog publish recovery: " + err.Error())
-	} else if n > 0 {
-		common.SysLog(fmt.Sprintf("recovered %d committed catalog generation(s)", n))
+	if common.IsMasterNode {
+		if n, err := service.RecoverCommittedCatalogPublications(context.Background()); err != nil {
+			common.SysError("catalog publish recovery: " + err.Error())
+		} else if n > 0 {
+			common.SysLog(fmt.Sprintf("recovered %d committed catalog generation(s)", n))
+		}
 	}
 
 	// 清理旧的磁盘缓存文件
@@ -364,4 +492,25 @@ func InitResources() error {
 	}
 
 	return nil
+}
+
+func runSchemaCheck() error {
+	if err := godotenv.Load(".env"); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("load environment: %w", err)
+	}
+	common.InitEnv()
+	if err := model.InitDBReadOnly(); err != nil {
+		return fmt.Errorf("open primary database read-only: %w", err)
+	}
+	model.LOG_DB = model.DB
+	if err := model.InitLogDBReadOnly(); err != nil {
+		_ = model.CloseDB()
+		return fmt.Errorf("open log database read-only: %w", err)
+	}
+	defer func() {
+		if err := model.CloseDB(); err != nil {
+			log.Printf("failed to close schema-check database: %v", err)
+		}
+	}()
+	return model.CheckSchemaCompatibility()
 }

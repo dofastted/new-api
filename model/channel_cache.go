@@ -141,9 +141,13 @@ func GetProviderChannelLimits(group string, channelID int) ProviderChannelLimits
 
 func SyncChannelCache(frequency int) {
 	for {
-		time.Sleep(time.Duration(frequency) * time.Second)
-		common.SysLog("syncing channels from database")
-		InitChannelCache()
+		select {
+		case <-time.After(time.Duration(frequency) * time.Second):
+			common.SysLog("syncing channels from database")
+			InitChannelCache()
+		case <-common.ShutdownSignal():
+			return
+		}
 	}
 }
 

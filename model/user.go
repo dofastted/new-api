@@ -1046,11 +1046,11 @@ func updateUserUsedQuotaAndRequestCount(id int, quota int, count int) {
 	}
 }
 
-func updateUserQuotaUsedQuotaAndRequestCount(id int, quota int, usedQuota int, requestCount int) {
+func updateUserQuotaUsedQuotaAndRequestCount(id int, quota int, usedQuota int, requestCount int) error {
 	if quota == 0 && usedQuota == 0 && requestCount == 0 {
-		return
+		return nil
 	}
-	err := RunPricingUsageMutation(DB, "user_batched_usage_update", func(tx *gorm.DB) error {
+	return RunPricingUsageMutation(DB, "user_batched_usage_update", func(tx *gorm.DB) error {
 		return tx.Model(&User{}).Where("id = ?", id).Updates(
 			map[string]interface{}{
 				"quota":         gorm.Expr("quota + ?", quota),
@@ -1059,9 +1059,6 @@ func updateUserQuotaUsedQuotaAndRequestCount(id int, quota int, usedQuota int, r
 			},
 		).Error
 	})
-	if err != nil {
-		common.SysLog("failed to batch update user quota and usage: " + err.Error())
-	}
 }
 
 func updateUserUsedQuota(id int, quota int) {

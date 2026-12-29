@@ -22,6 +22,7 @@ const (
 
 var batchUpdateStores []map[int]int
 var batchUpdateLocks []sync.Mutex
+var batchUpdateRunLock sync.Mutex
 
 func init() {
 	for i := 0; i < BatchUpdateTypeCount; i++ {
@@ -33,8 +34,14 @@ func init() {
 func InitBatchUpdater() {
 	gopool.Go(func() {
 		for {
-			time.Sleep(time.Duration(common.BatchUpdateInterval) * time.Second)
-			batchUpdate()
+			select {
+			case <-time.After(time.Duration(common.BatchUpdateInterval) * time.Second):
+				if err := FlushBatchUpdates(); err != nil {
+					common.SysLog("failed to flush batch updates: " + err.Error())
+				}
+			case <-common.ShutdownSignal():
+				return
+			}
 		}
 	})
 }
@@ -49,7 +56,16 @@ func addNewRecord(type_ int, id int, value int) {
 	}
 }
 
-func batchUpdate() {
+// FlushBatchUpdates persists all pending in-process accounting deltas. Failed
+// individual deltas are put back into the pending stores so a later flush can
+// retry them without repeating successful writes.
+func FlushBatchUpdates() error {
+	batchUpdateRunLock.Lock()
+	defer batchUpdateRunLock.Unlock()
+	return flushBatchUpdatesLocked()
+}
+
+func flushBatchUpdatesLocked() error {
 	// check if there's any data to update
 	hasData := false
 	for i := 0; i < BatchUpdateTypeCount; i++ {
@@ -63,7 +79,7 @@ func batchUpdate() {
 	}
 
 	if !hasData {
-		return
+		return nil
 	}
 
 	common.SysLog("batch update started")
@@ -75,19 +91,22 @@ func batchUpdate() {
 		batchUpdateLocks[i].Unlock()
 	}
 
+	var flushErr error
 	for i, store := range stores {
 		if i == BatchUpdateTypeUserQuota || i == BatchUpdateTypeUsedQuota || i == BatchUpdateTypeRequestCount {
 			continue
 		}
 		for key, value := range store {
+			var err error
 			switch i {
 			case BatchUpdateTypeTokenQuota:
-				err := increaseTokenQuota(key, value)
-				if err != nil {
-					common.SysLog("failed to batch update token quota: " + err.Error())
-				}
+				err = increaseTokenQuota(key, value)
 			case BatchUpdateTypeChannelUsedQuota:
-				updateChannelUsedQuota(key, value)
+				err = updateChannelUsedQuota(key, value)
+			}
+			if err != nil {
+				flushErr = errors.Join(flushErr, err)
+				addNewRecord(i, key, value)
 			}
 		}
 	}
@@ -107,9 +126,21 @@ func batchUpdate() {
 		userIDs[key] = struct{}{}
 	}
 	for key := range userIDs {
-		updateUserQuotaUsedQuotaAndRequestCount(key, userQuotaStore[key], usedQuotaStore[key], requestCountStore[key])
+		if err := updateUserQuotaUsedQuotaAndRequestCount(key, userQuotaStore[key], usedQuotaStore[key], requestCountStore[key]); err != nil {
+			flushErr = errors.Join(flushErr, err)
+			if userQuotaStore[key] != 0 {
+				addNewRecord(BatchUpdateTypeUserQuota, key, userQuotaStore[key])
+			}
+			if usedQuotaStore[key] != 0 {
+				addNewRecord(BatchUpdateTypeUsedQuota, key, usedQuotaStore[key])
+			}
+			if requestCountStore[key] != 0 {
+				addNewRecord(BatchUpdateTypeRequestCount, key, requestCountStore[key])
+			}
+		}
 	}
 	common.SysLog("batch update finished")
+	return flushErr
 }
 
 func RecordExist(err error) (bool, error) {
