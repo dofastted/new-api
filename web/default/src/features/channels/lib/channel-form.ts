@@ -190,6 +190,7 @@ export const channelFormSchema = z
     proxy: z.string().optional(),
     rate_limit_rpm: z.number().int().min(0).optional(),
     pass_through_body_enabled: z.boolean().optional(),
+    pass_through_response_enabled: z.boolean().optional(),
     system_prompt: z.string().optional(),
     system_prompt_override: z.boolean().optional(),
     // Type-specific settings (stored in settings JSON)
@@ -332,6 +333,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   proxy: '',
   rate_limit_rpm: 0,
   pass_through_body_enabled: false,
+  pass_through_response_enabled: false,
   system_prompt: '',
   system_prompt_override: false,
   // Type-specific settings
@@ -386,6 +388,7 @@ export function transformChannelToFormDefaults(
     proxy: '',
     rate_limit_rpm: 0,
     pass_through_body_enabled: false,
+    pass_through_response_enabled: false,
     system_prompt: '',
     system_prompt_override: false,
   }
@@ -402,6 +405,8 @@ export function transformChannelToFormDefaults(
           Math.round(Number(parsed.rate_limit_rpm) || 0)
         ),
         pass_through_body_enabled: parsed.pass_through_body_enabled || false,
+        pass_through_response_enabled:
+          parsed.pass_through_response_enabled === true,
         system_prompt: parsed.system_prompt || '',
         system_prompt_override: parsed.system_prompt_override || false,
       }
@@ -544,6 +549,8 @@ function buildSettingJSON(formData: ChannelFormValues): string {
   )
   settingObj.pass_through_body_enabled =
     formData.pass_through_body_enabled || false
+  settingObj.pass_through_response_enabled =
+    formData.pass_through_response_enabled === true
   settingObj.system_prompt = formData.system_prompt || ''
   settingObj.system_prompt_override = formData.system_prompt_override || false
 

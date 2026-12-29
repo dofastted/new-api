@@ -224,6 +224,7 @@ function hasAdvancedSettingsValues(values: ChannelFormValues): boolean {
     values.force_format ||
     values.thinking_to_content ||
     values.pass_through_body_enabled ||
+    values.pass_through_response_enabled ||
     values.rate_limit_rpm ||
     values.system_prompt_override ||
     values.claude_beta_query ||
@@ -3275,6 +3276,31 @@ export function ChannelMutateDrawer({
                                 <FormLabel>{t('Pass Through Body')}</FormLabel>
                                 <FormDescription>
                                   {t('Pass request body directly to upstream')}
+                                </FormDescription>
+                              </div>
+                              <FormControl>
+                                <Switch
+                                  checked={field.value}
+                                  onCheckedChange={field.onChange}
+                                />
+                              </FormControl>
+                            </FormItem>
+                          )}
+                        />
+
+                        <FormField
+                          control={form.control}
+                          name='pass_through_response_enabled'
+                          render={({ field }) => (
+                            <FormItem className='flex items-center justify-between gap-4 px-4 py-3'>
+                              <div className='space-y-0.5'>
+                                <FormLabel>
+                                  {t('Pass Through Response')}
+                                </FormLabel>
+                                <FormDescription>
+                                  {t(
+                                    'Forward same-protocol responses byte for byte without adding SSE heartbeats. Protocol conversion or content rewriting restores normal processing. Can be combined with request body pass-through.'
+                                  )}
                                 </FormDescription>
                               </div>
                               <FormControl>

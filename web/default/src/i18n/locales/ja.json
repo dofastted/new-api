@@ -3300,6 +3300,8 @@
     "Pass request body directly to upstream": "リクエストボディを直接アップストリームに渡す",
     "Pass specified request headers to upstream": "指定のリクエストヘッダーを上流に透過",
     "Pass Through Body": "ボディをパススルー",
+    "Pass Through Response": "レスポンスをそのまま転送",
+    "Forward same-protocol responses byte for byte without adding SSE heartbeats. Protocol conversion or content rewriting restores normal processing. Can be combined with request body pass-through.": "同一プロトコルでは SSE ハートビートを追加せず、レスポンスをバイト単位で転送します。プロトコル変換や内容の書き換えが必要な場合は通常の処理に戻ります。リクエストボディのパススルーと併用できます。",
     "Pass Through Headers": "ヘッダー透過",
     "Pass through the anthropic-beta header for beta features": "ベータ機能用に anthropic-beta ヘッダーをパススルー",
     "Pass through the include field for usage obfuscation": "使用量難読化用に include フィールドをパススルー",

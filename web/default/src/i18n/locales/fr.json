@@ -3300,6 +3300,8 @@
     "Pass request body directly to upstream": "Transmettre le corps de la requête directement à l'upstream",
     "Pass specified request headers to upstream": "Transmettre les en-têtes de requête spécifiés en amont",
     "Pass Through Body": "Corps de transmission directe",
+    "Pass Through Response": "Transmettre la réponse telle quelle",
+    "Forward same-protocol responses byte for byte without adding SSE heartbeats. Protocol conversion or content rewriting restores normal processing. Can be combined with request body pass-through.": "À protocole identique, la réponse est transmise octet par octet sans ajout de signaux de maintien SSE. La conversion de protocole ou la réécriture du contenu rétablit le traitement normal. Compatible avec la transmission directe du corps de la requête.",
     "Pass Through Headers": "Transmettre les en-têtes",
     "Pass through the anthropic-beta header for beta features": "Transmettre l'en-tête anthropic-beta pour les fonctionnalités bêta",
     "Pass through the include field for usage obfuscation": "Transmettre le champ include pour l'obfuscation d'utilisation",

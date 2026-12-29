@@ -165,6 +165,9 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, header *http.Header, info *
 
 	channel.SetupApiRequestHeader(info, c, header)
 	auth := a.route.Auth
+	if info.RelayFormat == types.RelayFormatClaude && channel.NativeResponseEnabled(info) {
+		channel.CopyClaudeClientHeaders(*header, c.Request.Header)
+	}
 	if auth == nil {
 		header.Set("Authorization", "Bearer "+info.ApiKey)
 	} else {

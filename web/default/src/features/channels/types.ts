@@ -101,6 +101,7 @@ export interface ChannelSettings {
   proxy?: string
   rate_limit_rpm?: number
   pass_through_body_enabled?: boolean
+  pass_through_response_enabled?: boolean
   system_prompt?: string
   system_prompt_override?: boolean
   circuit_breaker?: ChannelCircuitBreakerSettings

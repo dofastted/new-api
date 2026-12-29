@@ -12,6 +12,7 @@ import (
 	"time"
 
 	common2 "github.com/QuantumNous/new-api/common"
+	appconstant "github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/constant"
@@ -197,7 +198,7 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 
 	passAll := false
 	var passthroughRegex []*regexp.Regexp
-	if !info.IsChannelTest {
+	if !info.IsChannelTest && !NativeResponseEnabled(info) {
 		for k := range headerOverrideSource {
 			key := strings.TrimSpace(strings.ToLower(k))
 			if key == "" {
@@ -270,7 +271,7 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 		if !ok {
 			return nil, types.NewError(nil, types.ErrorCodeChannelHeaderOverrideInvalid)
 		}
-		if info.IsChannelTest && strings.HasPrefix(strings.TrimSpace(str), clientHeaderPlaceholderPrefix) {
+		if (info.IsChannelTest || NativeResponseEnabled(info)) && strings.HasPrefix(strings.TrimSpace(str), clientHeaderPlaceholderPrefix) {
 			continue
 		}
 
@@ -488,7 +489,15 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 
 	var stopPinger context.CancelFunc
 	var pingerDone <-chan struct{}
-	if info.IsStream {
+	native := NativeResponseEnabled(info)
+	if info.ChannelSetting.PassThroughResponseEnabled && !native {
+		logger.LogWarn(c, fmt.Sprintf("channel %d: native response disabled for %s (conversion, unsupported endpoint or response rewrite)", info.ChannelId, info.RelayFormat))
+	}
+	if native {
+		// Let the transport negotiate gzip and handle transparent decompression.
+		req.Header.Del("Accept-Encoding")
+	}
+	if info.IsStream && !native {
 		helper.SetEventStreamHeaders(c)
 		// 处理流式请求的 ping 保活
 		generalSettings := operation_setting.GetGeneralSetting()
@@ -506,8 +515,17 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		}
 	}
 
-	resp, err := client.Do(req)
+	var resp *http.Response
+	if native && info.IsStream && appconstant.StreamingTimeout > 0 {
+		resp, err = awaitNativeHeaders(client, req)
+	} else {
+		resp, err = client.Do(req)
+	}
 	if err != nil {
+		if errors.Is(err, context.Canceled) && c.Request.Context().Err() == context.Canceled {
+			// The client went away first. This is not an upstream failure.
+			return nil, clientCancelled()
+		}
 		logger.LogError(c, "do request failed: "+err.Error())
 		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed, types.ErrOptionWithHideErrMsg("upstream error: do request failed"))
 	}

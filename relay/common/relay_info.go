@@ -371,6 +371,11 @@ func GenRelayInfoWs(c *gin.Context, ws *websocket.Conn) *RelayInfo {
 	return info
 }
 
+func (info *RelayInfo) IsClaudeTokenCount() bool {
+	path, _, _ := strings.Cut(info.RequestURLPath, "?")
+	return info.RelayFormat == types.RelayFormatClaude && path == "/v1/messages/count_tokens"
+}
+
 func GenRelayInfoClaude(c *gin.Context, request dto.Request) *RelayInfo {
 	info := genBaseRelayInfo(c, request)
 	info.RelayFormat = types.RelayFormatClaude

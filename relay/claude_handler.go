@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/service"
@@ -24,6 +25,9 @@ import (
 func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
 
 	info.InitChannelMeta(c)
+	if info.IsClaudeTokenCount() && (!channel.NativeResponseEnabled(info) || !info.ChannelSetting.PassThroughBodyEnabled || info.IsStream) {
+		return types.NewErrorWithStatusCode(fmt.Errorf("count_tokens requires a native non-streaming Messages channel with request and response passthrough"), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
 
 	claudeReq, ok := info.Request.(*dto.ClaudeRequest)
 
@@ -234,7 +238,9 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		return newAPIError
 	}
 
-	service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
+	if !info.IsClaudeTokenCount() {
+		service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
+	}
 	return nil
 }
 func shouldUseClaudeStreamResponse(info *relaycommon.RelayInfo, resp *http.Response) bool {
