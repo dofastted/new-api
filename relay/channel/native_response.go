@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -193,12 +194,12 @@ type usageChunk struct {
 }
 
 type usageObserver struct {
-	queue      chan usageChunk
-	done       chan struct{}
-	seq        uint64
-	incomplete bool
-	entity     []byte
-	observe    func(string, []byte) error
+	queue   chan usageChunk
+	done    chan struct{}
+	seq     uint64
+	issues  observationIssues
+	entity  []byte
+	observe func(string, []byte) error
 }
 
 func newUsageObserver(stream bool, observe func(string, []byte) error) *usageObserver {
@@ -212,24 +213,20 @@ func newUsageObserver(stream bool, observe func(string, []byte) error) *usageObs
 		defer close(o.done)
 		defer func() {
 			if recover() != nil {
-				o.incomplete = true
+				o.issues |= observationPanic
 			}
 		}()
 		var seq uint64
 		var parser eventParser
 		for chunk := range o.queue {
 			if chunk.seq != seq {
-				o.incomplete = true
+				o.issues |= observationGap
 				parser = eventParser{skip: true, hasLine: true}
 			}
 			seq = chunk.seq + 1
-			if !parser.feed(chunk.data, observe) {
-				o.incomplete = true
-			}
+			o.issues |= parser.feed(chunk.data, observe)
 		}
-		if !parser.feed([]byte("\n\n"), observe) {
-			o.incomplete = true
-		}
+		o.issues |= parser.feed([]byte("\n\n"), observe)
 	}()
 	return o
 }
@@ -237,9 +234,9 @@ func newUsageObserver(stream bool, observe func(string, []byte) error) *usageObs
 func (o *usageObserver) offer(data []byte) {
 	if o.observe != nil {
 		if len(o.entity)+len(data) > 8<<20 {
-			o.incomplete = true
+			o.issues |= observationOversize
 			o.entity = nil
-		} else if !o.incomplete {
+		} else if o.issues == 0 {
 			o.entity = append(o.entity, data...)
 		}
 		return
@@ -263,7 +260,7 @@ func (o *usageObserver) close(c *gin.Context) {
 		observe := o.observe
 		o.observe = nil
 		if len(o.entity) > 0 && observe("", o.entity) != nil {
-			o.incomplete = true
+			o.issues |= observationDecode
 		}
 	} else if o.queue != nil {
 		close(o.queue)
@@ -272,7 +269,10 @@ func (o *usageObserver) close(c *gin.Context) {
 	} else {
 		return
 	}
-	if o.incomplete {
-		logger.LogWarn(c, "native response usage observation incomplete, using available counters and estimates")
+	if o.issues != 0 {
+		// Parser errors and event payloads may contain sensitive data.
+		logger.LogWarn(c, fmt.Sprintf("native response usage observation incomplete: queue_gap=%t oversize=%t decode=%t panic=%t claude_final_output=%t",
+			o.issues&observationGap != 0, o.issues&observationOversize != 0,
+			o.issues&observationDecode != 0, o.issues&observationPanic != 0, c.GetBool("native_claude_final_output")))
 	}
 }

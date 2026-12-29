@@ -47,6 +47,7 @@ func TestNativeClaudeResponse(t *testing.T) {
 	assert.Equal(t, body, w.Body.String())
 	require.Nil(t, apiErr)
 	assert.Equal(t, 19, usage.(*dto.Usage).TotalTokens)
+	assert.True(t, c.GetBool("native_claude_final_output"))
 	assert.Equal(t, 4, usage.(*dto.Usage).PromptTokensDetails.CachedTokens)
 	assert.Equal(t, "claude_stop_reason=refusal", common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason))
 	assert.Equal(t, resp.Header.Get("Content-Type"), w.Header().Get("Content-Type"))

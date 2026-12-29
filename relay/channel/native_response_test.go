@@ -1,6 +1,8 @@
 package channel
 
 import (
+	"bytes"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -58,6 +60,24 @@ func TestNativeUsageQueueDoesNotBackpressureWriter(t *testing.T) {
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
 	side.close(c)
-	assert.True(t, side.incomplete)
+	assert.Equal(t, observationGap, side.issues)
 	assert.Equal(t, "last", observed[len(observed)-1])
+}
+
+func TestNativeUsageObservationRecovery(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+	var last string
+	side := newUsageObserver(true, func(_ string, b []byte) error {
+		if string(b) == "invalid" {
+			return errors.New("invalid event")
+		}
+		last = string(b)
+		return nil
+	})
+	side.offer(bytes.Repeat([]byte("x"), maxObservedBytes+1))
+	side.offer([]byte("\r\n\r\ndata: invalid\n\ndata: final\n\n"))
+	side.close(c)
+	assert.Equal(t, observationOversize|observationDecode, side.issues)
+	assert.Equal(t, "final", last)
 }

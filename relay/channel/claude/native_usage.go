@@ -69,6 +69,7 @@ func newNativeUsage(c *gin.Context, info *relaycommon.RelayInfo) (func(string, [
 			}
 			if delta.Usage.Output != nil && *delta.Usage.Output >= 0 {
 				finalOutput = delta.Usage.Output
+				c.Set("native_claude_final_output", true)
 			}
 		}
 		return nil
