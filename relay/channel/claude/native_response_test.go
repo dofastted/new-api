@@ -55,6 +55,34 @@ func TestNativeClaudeResponse(t *testing.T) {
 	assert.Empty(t, w.Header().Get("X-Private"))
 }
 
+func TestClaudeStreamSearchUsage(t *testing.T) {
+	const start = `{"type":"message_start","message":{"usage":{"input_tokens":17,"server_tool_use":{"web_search_requests":1}}}}`
+	const delta = `{"type":"message_delta","usage":{"output_tokens":4,"server_tool_use":{"web_search_requests":3}}}`
+	const missing = `{"type":"message_delta","usage":{"output_tokens":5}}`
+	const unrelated = `{"type":"ping","usage":{"server_tool_use":{"web_search_requests":7}}}`
+	for _, mode := range []string{"native", "converted"} {
+		t.Run(mode, func(t *testing.T) {
+			c, w, info := nativeClaude(t)
+			frames := []string{start, delta, delta, missing, unrelated}
+			if mode == "native" {
+				body := "data: " + strings.Join(frames, "\n\ndata: ") + "\n\n"
+				resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}
+				result, err := new(Adaptor).DoResponse(c, resp, info)
+				require.Nil(t, err)
+				assert.Equal(t, body, w.Body.String())
+				assert.Equal(t, 5, result.(*dto.Usage).CompletionTokens)
+			} else {
+				info.ChannelSetting.PassThroughResponseEnabled = false
+				state := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+				for _, frame := range frames {
+					require.Nil(t, HandleStreamResponseData(c, info, state, frame))
+				}
+			}
+			assert.Equal(t, 3, c.GetInt("claude_web_search_requests"))
+		})
+	}
+}
+
 func TestNativeClaudeRequest(t *testing.T) {
 	c, _, info := nativeClaude(t)
 	c.Request.Header = http.Header{"User-Agent": {"client"}, "X-App": {"cli"}, "X-Stainless-Os": {"example"}, "Connection": {"X-Stainless-Os"}, "X-Api-Key": {"client"}, "Authorization": {"private"}, "Cookie": {"private"}, "X-Forwarded-For": {"private"}, "X-Stainless-Secret": {"private"}}
