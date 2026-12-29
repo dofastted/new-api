@@ -41,6 +41,19 @@ func newNativeUsage(c *gin.Context, info *relaycommon.RelayInfo) (func(string, [
 			counted += service.EstimateTokenByModel(info.UpstreamModelName, state.ResponseText.String())
 			state.ResponseText.Reset()
 		}
+		// A cancelled tool turn may never emit a text delta or final usage.
+		if block := r.ContentBlock; r.Type == "content_block_start" && block != nil {
+			state.ResponseText.WriteString(block.GetText())
+			if block.Thinking != nil {
+				state.ResponseText.WriteString(*block.Thinking)
+			}
+			if block.Type == "tool_use" {
+				state.ResponseText.WriteString(block.Name)
+			}
+		}
+		if r.Type == "content_block_delta" && r.Delta != nil && r.Delta.PartialJson != nil {
+			state.ResponseText.WriteString(*r.Delta.PartialJson)
+		}
 		FormatClaudeResponseInfo(&r, nil, state)
 		return nil
 	}
@@ -49,15 +62,23 @@ func newNativeUsage(c *gin.Context, info *relaycommon.RelayInfo) (func(string, [
 			// A keepalive can commit HTTP 200 before the upstream accepts a
 			// turn. With neither reported usage nor generated text, an input
 			// estimate would charge the entire prompt even on a rejection.
-			if state.Usage.PromptTokens == 0 && state.Usage.CompletionTokens == 0 &&
-				counted == 0 && state.ResponseText.Len() == 0 {
-				if info.StreamStatus.IsNormalEnd() && !info.StreamStatus.HasErrors() {
+			u := state.Usage
+			hasCache := u.PromptTokensDetails.CachedTokens > 0 || u.PromptTokensDetails.CachedCreationTokens > 0 ||
+				u.ClaudeCacheCreation5mTokens > 0 || u.ClaudeCacheCreation1hTokens > 0
+			if counted == 0 && state.ResponseText.Len() == 0 {
+				u.TotalTokens = u.PromptTokens + u.CompletionTokens
+				u.UsageSemantic = "anthropic"
+				if u.TotalTokens == 0 && !hasCache && info.StreamStatus.IsNormalEnd() && !info.StreamStatus.HasErrors() {
 					info.StreamStatus.RecordError("anthropic stream ended without usage or output")
 				}
-				state.Usage.UsageSemantic = "anthropic"
-				return state.Usage
+				return u
 			}
-			finalizeClaudeUsage(c, info, state, counted)
+			// An entirely cached prompt has no uncached input to estimate.
+			prompt := info.GetEstimatePromptTokens()
+			if hasCache {
+				prompt = 0
+			}
+			finalizeClaudeUsage(c, info, state, counted, prompt)
 		}
 		return state.Usage
 	}

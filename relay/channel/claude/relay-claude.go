@@ -838,16 +838,13 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	return nil
 }
 
-func finalizeClaudeUsage(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo, counted int) {
-	if claudeInfo.Usage.PromptTokens == 0 {
-		//上游出错
-	}
+func finalizeClaudeUsage(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo, counted, promptEstimate int) {
 	if claudeInfo.Usage.CompletionTokens == 0 || !claudeInfo.Done {
 		if common.DebugEnabled {
 			common.SysLog("claude response usage is not complete, maybe upstream error")
 		}
 		// 只补缺失字段，不整份覆盖——保留 message_start 已拿到的 cache 字段
-		fallback := service.ResponseText2Usage(c, claudeInfo.ResponseText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+		fallback := service.ResponseText2Usage(c, claudeInfo.ResponseText.String(), info.UpstreamModelName, promptEstimate)
 		fallback.CompletionTokens += counted
 		if claudeInfo.Usage.CompletionTokens == 0 ||
 			(!claudeInfo.Done && fallback.CompletionTokens > claudeInfo.Usage.CompletionTokens) {
@@ -864,7 +861,7 @@ func finalizeClaudeUsage(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo
 }
 
 func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo) {
-	finalizeClaudeUsage(c, info, claudeInfo, 0)
+	finalizeClaudeUsage(c, info, claudeInfo, 0, info.GetEstimatePromptTokens())
 
 	if info.RelayFormat == types.RelayFormatClaude {
 		//
