@@ -121,6 +121,29 @@ func TestNativeUsageChatJSON(t *testing.T) {
 	assert.False(t, c.Writer.Written())
 }
 
+func TestNativeUsageBeforeAndAfterGeneration(t *testing.T) {
+	for _, mode := range []int{relayconstant.RelayModeChatCompletions, relayconstant.RelayModeResponses} {
+		c, _, _, info := newResponsesChatTestContext(t, "", true)
+		info.RelayMode = mode
+		info.SetEstimatePromptTokens(123456)
+		observe, finish := NewNativeUsage(c, info)
+		require.NoError(t, observe("ping", []byte(`{}`)))
+		require.NoError(t, observe("error", []byte(`{"error":{"message":"timeout"}}`)))
+		assert.Zero(t, finish().TotalTokens)
+		assert.True(t, info.StreamStatus.HasErrors())
+	}
+	for _, event := range []string{"response.failed", "response.incomplete"} {
+		c, _, _, info := newResponsesChatTestContext(t, "", true)
+		info.RelayMode = relayconstant.RelayModeResponses
+		info.SetEstimatePromptTokens(123456)
+		observe, finish := NewNativeUsage(c, info)
+		require.NoError(t, observe(event, []byte(`{"response":{"usage":{"input_tokens":11,"output_tokens":2,"input_tokens_details":{"cached_tokens":7}}}}`)))
+		usage := finish()
+		assert.Equal(t, 13, usage.TotalTokens)
+		assert.Equal(t, 7, usage.PromptTokensDetails.CachedTokens)
+	}
+}
+
 func TestNativeUsageChatKeepsUsageBeforeUnknownEvent(t *testing.T) {
 	oldTimeout := constant.StreamingTimeout
 	constant.StreamingTimeout = 30

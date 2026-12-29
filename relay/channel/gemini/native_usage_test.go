@@ -107,3 +107,26 @@ func TestNativeUsageGeminiImageFallback(t *testing.T) {
 	assert.Equal(t, 1400, finish().CompletionTokens)
 	assert.False(t, c.Writer.Written())
 }
+
+func TestNativeUsageGeminiBeforeAndAfterGeneration(t *testing.T) {
+	for _, tc := range []struct {
+		data          string
+		prompt, cache int
+	}{
+		{`{}`, 0, 0},
+		{`{"usageMetadata":{"promptTokenCount":9,"cachedContentTokenCount":4,"totalTokenCount":9}}`, 9, 4},
+		{`{"usageMetadata":{"promptTokenCount":9,"cachedContentTokenCount":4}}`, 9, 4},
+	} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		info := &relaycommon.RelayInfo{IsStream: true, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-test"}}
+		info.SetEstimatePromptTokens(123456)
+		observe, finish := NewNativeUsage(c, info)
+		require.NoError(t, observe("", []byte(tc.data)))
+		require.NoError(t, observe("error", []byte(`{"error":{"code":504}}`)))
+		usage := finish()
+		assert.True(t, info.StreamStatus.HasErrors())
+		assert.Equal(t, tc.prompt, usage.PromptTokens)
+		assert.Equal(t, tc.prompt, usage.TotalTokens)
+		assert.Equal(t, tc.cache, usage.PromptTokensDetails.CachedTokens)
+	}
+}
