@@ -14,6 +14,7 @@ import (
 	"github.com/samber/hot"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Subscription duration units
@@ -1298,7 +1299,7 @@ type SubscriptionPreConsumeRecord struct {
 	UserId             int    `json:"user_id" gorm:"index"`
 	UserSubscriptionId int    `json:"user_subscription_id" gorm:"index"`
 	PreConsumed        int64  `json:"pre_consumed" gorm:"type:bigint;not null;default:0"`
-	Status             string `json:"status" gorm:"type:varchar(32);index"` // consumed/refunded
+	Status             string `json:"status" gorm:"type:varchar(32);index"` // consumed/settled/refunded
 	CreatedAt          int64  `json:"created_at" gorm:"bigint"`
 	UpdatedAt          int64  `json:"updated_at" gorm:"bigint;index"`
 }
@@ -1374,8 +1375,8 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 			return query.Error
 		}
 		if query.RowsAffected > 0 {
-			if existing.Status == "refunded" {
-				return errors.New("subscription pre-consume already refunded")
+			if existing.Status != "consumed" {
+				return fmt.Errorf("subscription pre-consume already %s", existing.Status)
 			}
 			var sub UserSubscription
 			if err := tx.Where("id = ?", existing.UserSubscriptionId).First(&sub).Error; err != nil {
@@ -1391,7 +1392,7 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 		}
 
 		var subs []UserSubscription
-		if err := tx.Set("gorm:query_option", "FOR UPDATE").
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("user_id = ? AND status = ? AND end_time > ?", userId, "active", now).
 			Order("end_time asc, id asc").
 			Find(&subs).Error; err != nil {
@@ -1431,8 +1432,8 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 			if err := tx.Create(record).Error; err != nil {
 				var dup SubscriptionPreConsumeRecord
 				if err2 := tx.Where("request_id = ?", requestId).First(&dup).Error; err2 == nil {
-					if dup.Status == "refunded" {
-						return errors.New("subscription pre-consume already refunded")
+					if dup.Status != "consumed" {
+						return fmt.Errorf("subscription pre-consume already %s", dup.Status)
 					}
 					returnValue.UserSubscriptionId = sub.Id
 					returnValue.PreConsumed = dup.PreConsumed
@@ -1474,18 +1475,18 @@ func RefundSubscriptionPreConsume(requestId string) error {
 	}
 	return DB.Transaction(func(tx *gorm.DB) error {
 		var record SubscriptionPreConsumeRecord
-		if err := tx.Set("gorm:query_option", "FOR UPDATE").
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("request_id = ?", requestId).First(&record).Error; err != nil {
 			return err
 		}
-		if record.Status == "refunded" {
+		if record.Status == "refunded" || record.Status == "settled" {
 			return nil
 		}
 		if record.PreConsumed <= 0 {
 			record.Status = "refunded"
 			return tx.Save(&record).Error
 		}
-		if err := PostConsumeUserSubscriptionDelta(record.UserSubscriptionId, -record.PreConsumed); err != nil {
+		if _, err := adjustSubscriptionUsageTx(tx, record.UserSubscriptionId, -record.PreConsumed, false); err != nil {
 			return err
 		}
 		record.Status = "refunded"
@@ -1518,7 +1519,7 @@ func ResetDueSubscriptions(limit int) (int, error) {
 		}
 		err = DB.Transaction(func(tx *gorm.DB) error {
 			var locked UserSubscription
-			if err := tx.Set("gorm:query_option", "FOR UPDATE").
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 				Where("id = ? AND next_reset_time > 0 AND next_reset_time <= ?", subCopy.Id, now).
 				First(&locked).Error; err != nil {
 				return nil
@@ -1575,29 +1576,57 @@ func GetSubscriptionPlanInfoByUserSubscriptionId(userSubscriptionId int) (*Subsc
 	return info, nil
 }
 
-// Update subscription used amount by delta (positive consume more, negative refund).
+// Reservations must succeed in full, since their rollback refunds the full delta.
 func PostConsumeUserSubscriptionDelta(userSubscriptionId int, delta int64) error {
-	if userSubscriptionId <= 0 {
-		return errors.New("invalid userSubscriptionId")
+	return DB.Transaction(func(tx *gorm.DB) error {
+		_, err := adjustSubscriptionUsageTx(tx, userSubscriptionId, delta, false)
+		return err
+	})
+}
+
+// SettleUserSubscriptionDelta charges completed work up to the remaining quota.
+// Billing sessions supply their reservation ID. Task polling has its own status CAS.
+func SettleUserSubscriptionDelta(id int, delta int64, requestID string) (int64, error) {
+	var applied int64
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if requestID != "" {
+			result := tx.Model(&SubscriptionPreConsumeRecord{}).
+				Where("request_id = ? AND user_subscription_id = ? AND status = ?", requestID, id, "consumed").
+				Update("status", "settled")
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != 1 {
+				return errors.New("subscription reservation missing or already finalized")
+			}
+		}
+		var err error
+		applied, err = adjustSubscriptionUsageTx(tx, id, delta, true)
+		return err
+	})
+	return applied, err
+}
+
+func adjustSubscriptionUsageTx(tx *gorm.DB, id int, delta int64, final bool) (int64, error) {
+	if id <= 0 {
+		return 0, errors.New("invalid userSubscriptionId")
 	}
 	if delta == 0 {
-		return nil
+		return 0, nil
 	}
-	return DB.Transaction(func(tx *gorm.DB) error {
-		var sub UserSubscription
-		if err := tx.Set("gorm:query_option", "FOR UPDATE").
-			Where("id = ?", userSubscriptionId).
-			First(&sub).Error; err != nil {
-			return err
+	var sub UserSubscription
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&sub, id).Error; err != nil {
+		return 0, err
+	}
+	if delta > 0 && sub.AmountTotal > 0 && delta > sub.AmountTotal-sub.AmountUsed {
+		if !final {
+			return 0, fmt.Errorf("subscription used exceeds total, used=%d total=%d", sub.AmountUsed+delta, sub.AmountTotal)
 		}
-		newUsed := sub.AmountUsed + delta
-		if newUsed < 0 {
-			newUsed = 0
-		}
-		if sub.AmountTotal > 0 && newUsed > sub.AmountTotal {
-			return fmt.Errorf("subscription used exceeds total, used=%d total=%d", newUsed, sub.AmountTotal)
-		}
-		sub.AmountUsed = newUsed
-		return tx.Save(&sub).Error
-	})
+		delta = max(0, sub.AmountTotal-sub.AmountUsed)
+	}
+	delta = max(delta, -sub.AmountUsed)
+	if delta == 0 {
+		return 0, nil
+	}
+	return delta, tx.Model(&sub).Update("amount_used", sub.AmountUsed+delta).Error
 }

@@ -44,6 +44,7 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo) {
 	}
 	other := make(map[string]interface{})
 	other["is_task"] = true
+	appendBillingInfo(info, other)
 	other["request_path"] = c.Request.URL.Path
 	other["model_price"] = info.PriceData.ModelPrice
 	if info.PriceData.ModelRatio > 0 {
@@ -92,14 +93,15 @@ func taskIsSubscription(task *model.Task) bool {
 }
 
 // taskAdjustFunding 调整任务的资金来源（钱包或订阅），delta > 0 表示扣费，delta < 0 表示退还。
-func taskAdjustFunding(task *model.Task, delta int) error {
+func taskAdjustFunding(task *model.Task, delta int) (int, error) {
 	if taskIsSubscription(task) {
-		return model.PostConsumeUserSubscriptionDelta(task.PrivateData.SubscriptionId, int64(delta))
+		applied, err := model.SettleUserSubscriptionDelta(task.PrivateData.SubscriptionId, int64(delta), "")
+		return int(applied), err
 	}
 	if delta > 0 {
-		return model.DecreaseUserQuota(task.UserId, delta, false)
+		return delta, model.DecreaseUserQuota(task.UserId, delta, false)
 	}
-	return model.IncreaseUserQuota(task.UserId, -delta, false)
+	return delta, model.IncreaseUserQuota(task.UserId, -delta, false)
 }
 
 // taskAdjustTokenQuota 调整任务的令牌额度，delta > 0 表示扣费，delta < 0 表示退还。
@@ -184,12 +186,15 @@ func taskModelName(task *model.Task) string {
 // 当异步任务失败时，将预扣的 quota 退还给用户（支持钱包和订阅），并退还令牌额度。
 func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) {
 	quota := task.Quota
-	if quota == 0 {
+	if taskIsSubscription(task) {
+		quota -= task.PrivateData.SubscriptionShortfall
+	}
+	if quota <= 0 {
 		return
 	}
 
 	// 1. 退还资金来源（钱包或订阅）
-	if err := taskAdjustFunding(task, -quota); err != nil {
+	if _, err := taskAdjustFunding(task, -quota); err != nil {
 		logger.LogWarn(ctx, fmt.Sprintf("退还资金来源失败 task %s: %s", task.TaskID, err.Error()))
 		return
 	}
@@ -238,14 +243,22 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 		reason,
 	))
 
-	// 调整资金来源
-	if err := taskAdjustFunding(task, quotaDelta); err != nil {
+	// A downward revision cancels uncollected usage before refunding paid quota.
+	fundingDelta := quotaDelta
+	if taskIsSubscription(task) && quotaDelta < 0 {
+		fundingDelta = min(0, quotaDelta+task.PrivateData.SubscriptionShortfall)
+	}
+	applied, err := taskAdjustFunding(task, fundingDelta)
+	if err != nil {
 		logger.LogError(ctx, fmt.Sprintf("差额结算资金调整失败 task %s: %s", task.TaskID, err.Error()))
 		return
 	}
+	if taskIsSubscription(task) {
+		task.PrivateData.SubscriptionShortfall = max(0, task.PrivateData.SubscriptionShortfall+quotaDelta-applied)
+	}
 
 	// 调整令牌额度
-	taskAdjustTokenQuota(ctx, task, quotaDelta)
+	taskAdjustTokenQuota(ctx, task, applied)
 
 	task.Quota = actualQuota
 
@@ -258,12 +271,17 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 		model.UpdateChannelUsedQuota(task.ChannelId, quotaDelta)
 	} else {
 		logType = model.LogTypeRefund
-		logQuota = -quotaDelta
+		logQuota = -applied
 	}
 	other := taskBillingOther(task)
 	other["task_id"] = task.TaskID
 	other["pre_consumed_quota"] = preConsumedQuota
 	other["actual_quota"] = actualQuota
+	if gap := task.PrivateData.SubscriptionShortfall; gap > 0 {
+		other["subscription_requested"] = actualQuota
+		other["subscription_consumed"] = actualQuota - gap
+		other["subscription_shortfall"] = gap
+	}
 	model.RecordTaskBillingLog(model.RecordTaskBillingLogParams{
 		UserId:    task.UserId,
 		LogType:   logType,

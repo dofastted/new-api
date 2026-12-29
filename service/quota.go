@@ -423,15 +423,8 @@ func PostConsumeQuota(relayInfo *relaycommon.RelayInfo, quota int, preConsumedQu
 		}
 	}
 
-	if !relayInfo.IsPlayground {
-		if quota > 0 {
-			err = model.DecreaseTokenQuota(relayInfo.TokenId, relayInfo.TokenKey, quota)
-		} else {
-			err = model.IncreaseTokenQuota(relayInfo.TokenId, relayInfo.TokenKey, -quota)
-		}
-		if err != nil {
-			return err
-		}
+	if err := postConsumeTokenQuota(relayInfo, quota); err != nil {
+		return err
 	}
 
 	if sendEmail {
@@ -441,6 +434,16 @@ func PostConsumeQuota(relayInfo *relaycommon.RelayInfo, quota int, preConsumedQu
 	}
 
 	return nil
+}
+
+func postConsumeTokenQuota(info *relaycommon.RelayInfo, quota int) error {
+	if info.IsPlayground || quota == 0 {
+		return nil
+	}
+	if quota > 0 {
+		return model.DecreaseTokenQuota(info.TokenId, info.TokenKey, quota)
+	}
+	return model.IncreaseTokenQuota(info.TokenId, info.TokenKey, -quota)
 }
 
 func checkAndSendQuotaNotify(relayInfo *relaycommon.RelayInfo, quota int, preConsumedQuota int) {
@@ -508,6 +511,9 @@ func checkAndSendSubscriptionQuotaNotify(relayInfo *relaycommon.RelayInfo) {
 
 		usedAfter := relayInfo.SubscriptionAmountUsedAfterPreConsume + relayInfo.SubscriptionPostDelta
 		remaining := relayInfo.SubscriptionAmountTotal - usedAfter
+		if relayInfo.SubscriptionShortfall > 0 {
+			remaining = 0
+		}
 		if remaining >= int64(threshold) {
 			return
 		}
