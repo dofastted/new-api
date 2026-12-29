@@ -11,6 +11,7 @@ import (
 func newNativeUsage(c *gin.Context, info *relaycommon.RelayInfo) (func(string, []byte) error, func() *dto.Usage) {
 	state := &ClaudeResponseInfo{Usage: &dto.Usage{}}
 	counted := 0
+	var finalOutput *int
 	observe := func(event string, data []byte) error {
 		var r dto.ClaudeResponse
 		if err := common.Unmarshal(data, &r); err != nil {
@@ -55,6 +56,21 @@ func newNativeUsage(c *gin.Context, info *relaycommon.RelayInfo) (func(string, [
 			state.ResponseText.WriteString(*r.Delta.PartialJson)
 		}
 		FormatClaudeResponseInfo(&r, nil, state)
+		if r.Type == "message_delta" && r.Usage != nil {
+			// A refusal can replace a provisional message_start count with zero.
+			// The shared DTO also decodes missing and null counters as zero.
+			var delta struct {
+				Usage struct {
+					Output *int `json:"output_tokens"`
+				} `json:"usage"`
+			}
+			if err := common.Unmarshal(data, &delta); err != nil {
+				return err
+			}
+			if delta.Usage.Output != nil && *delta.Usage.Output >= 0 {
+				finalOutput = delta.Usage.Output
+			}
+		}
 		return nil
 	}
 	finish := func() *dto.Usage {
@@ -63,9 +79,12 @@ func newNativeUsage(c *gin.Context, info *relaycommon.RelayInfo) (func(string, [
 			// turn. With neither reported usage nor generated text, an input
 			// estimate would charge the entire prompt even on a rejection.
 			u := state.Usage
+			if finalOutput != nil {
+				u.CompletionTokens = *finalOutput
+			}
 			hasCache := u.PromptTokensDetails.CachedTokens > 0 || u.PromptTokensDetails.CachedCreationTokens > 0 ||
 				u.ClaudeCacheCreation5mTokens > 0 || u.ClaudeCacheCreation1hTokens > 0
-			if counted == 0 && state.ResponseText.Len() == 0 {
+			if finalOutput != nil || (counted == 0 && state.ResponseText.Len() == 0) {
 				u.TotalTokens = u.PromptTokens + u.CompletionTokens
 				u.UsageSemantic = "anthropic"
 				if u.TotalTokens == 0 && !hasCache && info.StreamStatus.IsNormalEnd() && !info.StreamStatus.HasErrors() {

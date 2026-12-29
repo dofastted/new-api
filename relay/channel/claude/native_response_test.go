@@ -207,6 +207,38 @@ func TestNativeClaudeNoEstimatedPromptForUnstartedTurn(t *testing.T) {
 	}
 }
 
+func TestNativeClaudeFinalOutputCounter(t *testing.T) {
+	const start = `data: {"type":"message_start","message":{"usage":{"input_tokens":20,"cache_read_input_tokens":12,"output_tokens":1}}}` + "\r\n\r\n"
+	const text = `data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Synthetic text for estimation"}}` + "\n\n"
+	for _, tc := range []struct {
+		name, content, usage string
+		want                 int
+	}{
+		{"explicit zero", "", `{"output_tokens":0}`, 0},
+		{"zero suppresses fallback", text, `{"output_tokens":0}`, 0},
+		{"missing counter", "", `{"input_tokens":20}`, 1},
+		{"null counter", "", `{"output_tokens":null}`, 1},
+		{"nonzero counter", text, `{"output_tokens":6}`, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, w, info := nativeClaude(t)
+			body := start + tc.content + `event: message_delta` + "\n" +
+				`data: {"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":` + tc.usage + "}\n\n"
+			resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}
+			result, err := new(Adaptor).DoResponse(c, resp, info)
+			require.Nil(t, err)
+			assert.Equal(t, body, w.Body.String())
+			usage := result.(*dto.Usage)
+			assert.Equal(t, 20, usage.PromptTokens)
+			assert.Equal(t, 12, usage.PromptTokensDetails.CachedTokens)
+			assert.Equal(t, tc.want, usage.CompletionTokens)
+			assert.Equal(t, 20+tc.want, usage.TotalTokens)
+			assert.False(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
+			assert.Equal(t, "claude_stop_reason=refusal", common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason))
+		})
+	}
+}
+
 func TestNativeClaudeCancelledTurn(t *testing.T) {
 	for _, tc := range []struct {
 		name, event   string
