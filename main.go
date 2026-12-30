@@ -596,29 +596,10 @@ func serveUntilStoppedWithBackground(httpServer *http.Server, cancelRequests con
 }
 
 func gracefulShutdown(httpServer *http.Server, cancelRequests context.CancelFunc) {
-	shutdownStarted := time.Now()
 	cancelAfter, total := shutdownDurations()
-	shutdownDeadline := shutdownStarted.Add(total)
 	activeHTTPRequests.beginDrain()
 	common.BeginShutdown()
-	leadershipContext, cancelLeadership := context.WithDeadline(context.Background(), shutdownDeadline)
-	if err := service.ReleaseNodeLeadershipWithContext(leadershipContext); err != nil {
-		common.SysError("node leadership release did not finish before deadline: " + err.Error())
-	}
-	cancelLeadership()
-
-	remainingTotal := time.Until(shutdownDeadline)
-	if remainingTotal <= 0 {
-		remainingTotal = time.Millisecond
-	}
-	remainingCancelAfter := cancelAfter - time.Since(shutdownStarted)
-	if remainingCancelAfter < 0 {
-		remainingCancelAfter = 0
-	}
-	if remainingCancelAfter >= remainingTotal {
-		remainingCancelAfter = remainingTotal / 2
-	}
-	err := serveUntilStoppedWithBackground(httpServer, cancelRequests, activeHTTPRequests, remainingCancelAfter, remainingTotal, service.WaitForSystemTasks, func() error {
+	err := gracefulShutdownWithLeadership(httpServer, cancelRequests, activeHTTPRequests, cancelAfter, total, service.WaitForSystemTasks, service.ReleaseNodeLeadershipWithContext, func() error {
 		batchErr := model.FlushBatchUpdates()
 		quotaDataErr := model.FlushQuotaDataCache()
 		if batchErr != nil {
@@ -636,6 +617,23 @@ func gracefulShutdown(httpServer *http.Server, cancelRequests context.CancelFunc
 	if err := model.CloseDB(); err != nil {
 		common.SysError("failed to close database after graceful shutdown: " + err.Error())
 	}
+}
+
+func gracefulShutdownWithLeadership(httpServer *http.Server, cancelRequests context.CancelFunc, tracker *requestTracker, cancelAfter time.Duration, total time.Duration, waitBackground func(context.Context) error, releaseLeadership func(context.Context) error, flush func() error) error {
+	shutdownDeadline := time.Now().Add(total)
+	leadershipContext, cancelLeadership := context.WithDeadline(context.Background(), shutdownDeadline)
+	defer cancelLeadership()
+	leadershipDone := make(chan error, 1)
+	go func() { leadershipDone <- releaseLeadership(leadershipContext) }()
+
+	shutdownErr := serveUntilStoppedWithBackground(httpServer, cancelRequests, tracker, cancelAfter, total, waitBackground, flush)
+	var leadershipErr error
+	select {
+	case leadershipErr = <-leadershipDone:
+	case <-leadershipContext.Done():
+		leadershipErr = fmt.Errorf("node leadership release did not finish before deadline: %w", leadershipContext.Err())
+	}
+	return errors.Join(shutdownErr, leadershipErr)
 }
 
 func InjectUmamiAnalytics() {

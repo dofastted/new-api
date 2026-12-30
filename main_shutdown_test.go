@@ -337,6 +337,95 @@ func TestShutdownReservesFlushTimeAfterBackgroundDeadline(t *testing.T) {
 	}
 }
 
+func TestGracefulShutdownRunsLeadershipReleaseAlongsideHTTPDrain(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+
+	requestContext, cancelRequests := context.WithCancel(context.Background())
+	t.Cleanup(cancelRequests)
+	tracker := newRequestTracker()
+	requestStarted := make(chan struct{})
+	requestCanceled := make(chan struct{})
+	server := &http.Server{
+		Handler: http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			if !tracker.enter() {
+				writer.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			defer tracker.leave()
+			close(requestStarted)
+			<-request.Context().Done()
+			close(requestCanceled)
+			writer.WriteHeader(http.StatusNoContent)
+		}),
+		BaseContext: func(net.Listener) context.Context { return requestContext },
+	}
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	requestDone := make(chan error, 1)
+	go func() {
+		response, requestErr := http.Get("http://" + listener.Addr().String())
+		if response != nil {
+			_ = response.Body.Close()
+		}
+		requestDone <- requestErr
+	}()
+	select {
+	case <-requestStarted:
+	case <-time.After(time.Second):
+		require.FailNow(t, "request did not enter the tracker")
+	}
+
+	releaseStarted := make(chan struct{})
+	flushFinished := make(chan struct{})
+	started := time.Now()
+	shutdownErr := make(chan error, 1)
+	go func() {
+		shutdownErr <- gracefulShutdownWithLeadership(
+			server,
+			cancelRequests,
+			tracker,
+			20*time.Millisecond,
+			200*time.Millisecond,
+			func(ctx context.Context) error {
+				<-ctx.Done()
+				return ctx.Err()
+			},
+			func(ctx context.Context) error {
+				close(releaseStarted)
+				<-ctx.Done()
+				return ctx.Err()
+			},
+			func() error {
+				time.Sleep(50 * time.Millisecond)
+				close(flushFinished)
+				return nil
+			},
+		)
+	}()
+
+	select {
+	case <-releaseStarted:
+	case <-time.After(time.Second):
+		require.FailNow(t, "leadership release did not start")
+	}
+	select {
+	case <-requestCanceled:
+	case <-time.After(100 * time.Millisecond):
+		require.FailNow(t, "HTTP cancellation did not start while leadership release was pending")
+	}
+	select {
+	case <-flushFinished:
+	case <-time.After(time.Second):
+		require.FailNow(t, "shutdown flush did not receive its reserved window")
+	}
+	require.Error(t, <-shutdownErr)
+	assert.Less(t, time.Since(started), 350*time.Millisecond)
+	require.NoError(t, <-requestDone)
+	require.ErrorIs(t, <-serverDone, http.ErrServerClosed)
+}
+
 func TestShutdownCancelsHijackedWebSocketThroughGinContext(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)

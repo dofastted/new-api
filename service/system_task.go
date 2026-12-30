@@ -237,6 +237,10 @@ func stopSystemTaskWorkers(ctx context.Context) error {
 	case <-workersDone:
 		return nil
 	case <-ctx.Done():
+		go func() {
+			<-workersDone
+			resumeSystemTaskWorkers()
+		}()
 		return fmt.Errorf("system task handlers did not stop before leadership handover deadline: %w", ctx.Err())
 	}
 }

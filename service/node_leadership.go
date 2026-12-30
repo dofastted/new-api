@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -75,8 +76,10 @@ func acquireNodeLeadership(nodeID string) bool {
 		common.SetNodeLeader(false)
 		return false
 	}
+	wasLeader := common.IsLeaderNode()
 	common.SetNodeLeader(acquired)
-	if acquired {
+	if acquired && !wasLeader {
+		resumePrimaryDuties()
 		resumeSystemTaskWorkers()
 	}
 	return acquired
@@ -108,13 +111,19 @@ func ReleaseNodeLeadershipWithContext(ctx context.Context) error {
 	if !common.IsLeaderNode() && !systemTaskExecutionAllowed() {
 		return nil
 	}
-	if err := stopSystemTaskWorkers(ctx); err != nil {
+	primaryDutyDone := make(chan error, 1)
+	go func() { primaryDutyDone <- stopPrimaryDuties(ctx) }()
+	systemTaskDone := make(chan error, 1)
+	go func() { systemTaskDone <- stopSystemTaskWorkers(ctx) }()
+	if err := errors.Join(<-primaryDutyDone, <-systemTaskDone); err != nil {
 		return err
 	}
 	nodeID := strings.TrimSpace(common.NodeName)
 	if nodeID != "" {
 		if err := model.ReleaseNodeLeadership(nodeID); err != nil {
 			logger.LogWarn(context.Background(), fmt.Sprintf("node leadership lease release failed: %v", err))
+			resumePrimaryDuties()
+			resumeSystemTaskWorkers()
 			return err
 		}
 	}
