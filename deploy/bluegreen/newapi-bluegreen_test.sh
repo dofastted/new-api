@@ -40,6 +40,7 @@ if [[ $command == inspect ]]; then
     *State.Status*) [[ $running == true ]] && echo running || echo exited ;;
     *Config.Env*) printf 'NODE_NAME=%s\n' "$node_name" ;;
     *Config.Hostname*) printf '%s\n' "$node_name" ;;
+    *HostConfig.RestartPolicy.Name*) printf '%s\n' "${restart_policy:-no}" ;;
     *'.Image'*) printf '%s\n' "$image_id" ;;
     *) exit 1 ;;
   esac
@@ -50,20 +51,33 @@ case $command in
   start)
     target=$1
     source "$root/$target"
-    printf 'configured_image=%q\nrunning=true\nimage_id=%q\nnode_name=%q\n' "$configured_image" "$image_id" "$node_name" >"$root/$target"
+    printf 'configured_image=%q\nrunning=true\nimage_id=%q\nnode_name=%q\nrestart_policy=%q\n' "$configured_image" "$image_id" "$node_name" "${restart_policy:-no}" >"$root/$target"
     ;;
   rm)
     printf 'rm %s\n' "$1" >>"${FAKE_DOCKER_LOG:-/dev/null}"
     rm -f "$root/$1"
     ;;
   update)
+    policy=
+    target=
+    while [[ $# -gt 0 ]]; do
+      case $1 in
+        --restart=*) policy=${1#--restart=} ;;
+        *) target=$1 ;;
+      esac
+      shift
+    done
+    [[ -n $target && -f "$root/$target" ]]
+    source "$root/$target"
+    [[ -n $policy ]] && restart_policy=$policy
+    printf 'configured_image=%q\nrunning=%q\nimage_id=%q\nnode_name=%q\nrestart_policy=%q\n' "$configured_image" "$running" "$image_id" "$node_name" "${restart_policy:-no}" >"$root/$target"
     ;;
   kill)
     if [[ ${1:-} == --signal ]]; then shift 2; fi
     while [[ $# -gt 0 && $1 == --* ]]; do shift; done
     target=$1
     source "$root/$target"
-    printf 'configured_image=%q\nrunning=false\nimage_id=%q\nnode_name=%q\n' "$configured_image" "$image_id" "$node_name" >"$root/$target"
+    printf 'configured_image=%q\nrunning=false\nimage_id=%q\nnode_name=%q\nrestart_policy=%q\n' "$configured_image" "$image_id" "$node_name" "${restart_policy:-no}" >"$root/$target"
     ;;
   compose)
     if [[ $* == *'run --rm --no-deps'* ]]; then
@@ -86,7 +100,7 @@ case $command in
     done
     [[ -n $target ]]
     printf 'compose %s %s\n' "$target" "$image" >>"${FAKE_DOCKER_LOG:-/dev/null}"
-    printf 'configured_image=%q\nrunning=true\nimage_id=%q\nnode_name=%q\n' "$image" "id-$image" "$node_name" >"$root/$target"
+    printf 'configured_image=%q\nrunning=true\nimage_id=%q\nnode_name=%q\nrestart_policy=no\n' "$image" "id-$image" "$node_name" >"$root/$target"
     echo fake-container
     ;;
   *)
@@ -102,6 +116,13 @@ url=${@: -1}
 port=$(sed -nE 's/.*:([0-9]+)\/.*$/\1/p' <<<"$url")
 if [[ -n ${FAKE_HEALTH_FAIL_PORT:-} && ${FAKE_HEALTH_FAIL_PORT} == "$port" ]]; then
   exit 22
+fi
+if [[ -n ${FAKE_TRAFFIC_FAIL_FILE:-} && -f $FAKE_TRAFFIC_FAIL_FILE && $url == "${BG_TRAFFIC_URL:-}" ]]; then
+  failures=$(cat "$FAKE_TRAFFIC_FAIL_FILE")
+  if [[ $failures =~ ^[0-9]+$ && $failures -gt 0 ]]; then
+    printf '%s\n' "$((failures - 1))" >"$FAKE_TRAFFIC_FAIL_FILE"
+    exit 22
+  fi
 fi
 color=unknown
 [[ $port == 3001 ]] && color=blue
@@ -160,7 +181,7 @@ services:
 COMPOSE
 
 old_image=old-v1
-printf 'configured_image=%q\nrunning=true\nimage_id=%q\nnode_name=host-old\n' "$old_image" "id-$old_image" >"$ROOT/docker/old"
+printf 'configured_image=%q\nrunning=true\nimage_id=%q\nnode_name=host-old\nrestart_policy=always\n' "$old_image" "id-$old_image" >"$ROOT/docker/old"
 
 export PATH="$BIN:$PATH"
 export FAKE_DOCKER_ROOT="$ROOT/docker"
@@ -193,6 +214,134 @@ run() {
 }
 
 run init
+export BG_LEADER_ELECTION=1 FAKE_LEADER_RELEASE_COLOR=green
+
+reset_fake_environment() {
+  rm -rf "$ROOT/docker" "$ROOT/state" "$ROOT/nginx" "$ROOT/docker.log"
+  mkdir -p "$ROOT/docker" "$ROOT/state" "$ROOT/nginx"
+  printf 'configured_image=%q\nrunning=true\nimage_id=%q\nnode_name=host-old\nrestart_policy=always\n' "$old_image" "id-$old_image" >"$ROOT/docker/old"
+  unset FAKE_HOLD_PORT FAKE_HOLD_UNTIL FAKE_TIME_WAIT_PORT FAKE_SS_FAILURE_PORT
+  unset FAKE_LEGACY_NO_NODE_HEADER FAKE_HEALTH_FAIL_PORT
+  unset FAKE_TRAFFIC_FAIL_FILE
+  rm -f "$ROOT/fail-once"
+  unset BG_TEST_KILL_SCRIPT_SIGNAL BG_TEST_KILL_PHASE
+  export BG_LEGACY_FLUSH_WAIT=0
+  run init
+}
+
+# Regression: legacy_color records the original slot. Once that slot has held
+# a blue-green release, default rollback must use that release instead of the
+# retired legacy container.
+run deploy v2
+run switch green
+run deploy v3
+run switch blue
+run deploy v4
+run switch green
+if ! run rollback blue >/dev/null 2>&1; then
+  echo 'rollback after repeated blue-green releases failed' >&2
+  exit 1
+fi
+grep -q '^blue_image=v3$' "$BG_STATE_DIR/state"
+grep -q '^blue_container=test-bg-blue$' "$BG_STATE_DIR/state"
+grep -q '^restart_policy=unless-stopped$' "$ROOT/docker/test-bg-blue"
+grep -q '^restart_policy=no$' "$ROOT/docker/old"
+grep -q '^legacy_restart_policy=always$' "$BG_STATE_DIR/state"
+
+# Regression: a failed legacy traffic verification must return through the
+# caller so the handover is aborted and the active instance is restored.
+reset_fake_environment
+run deploy handover-failure
+run switch green
+printf '1\n' >"$ROOT/fail-once"
+export FAKE_TRAFFIC_FAIL_FILE="$ROOT/fail-once"
+if run rollback blue >/dev/null 2>&1; then
+  echo 'legacy handover verification failure unexpectedly succeeded' >&2
+  exit 1
+fi
+grep -q '^active_color=green$' "$BG_STATE_DIR/state"
+grep -q '^pending_phase=$' "$BG_STATE_DIR/state"
+[[ $(sed -nE 's/.*:([0-9]+);/\1/p' "$BG_NGINX_INCLUDE") == 3002 ]]
+[[ -e $BG_LEADER_GATE_FILE ]]
+
+# Regression: a kill during abort must be recoverable as an abort, without
+# being mistaken for a forward switch to the legacy backend.
+reset_fake_environment
+run deploy abort-kill
+run switch green
+printf '1\n' >"$ROOT/fail-once"
+export FAKE_TRAFFIC_FAIL_FILE="$ROOT/fail-once"
+export BG_TEST_KILL_SCRIPT_SIGNAL=TERM BG_TEST_KILL_PHASE=after_abort_include
+if run rollback blue >/dev/null 2>&1; then
+  echo 'killed legacy abort unexpectedly completed' >&2
+  exit 1
+fi
+unset BG_TEST_KILL_SCRIPT_SIGNAL BG_TEST_KILL_PHASE FAKE_TRAFFIC_FAIL_FILE
+grep -q '^pending_phase=legacy_abort_include_written$' "$BG_STATE_DIR/state"
+[[ $(sed -nE 's/.*:([0-9]+);/\1/p' "$BG_NGINX_INCLUDE") == 3002 ]]
+run deploy recovery-after-abort
+grep -q '^active_color=green$' "$BG_STATE_DIR/state"
+grep -q '^pending_phase=$' "$BG_STATE_DIR/state"
+
+# Regression: every legacy handover phase must survive an operator kill and
+# recover without treating the legacy container as a blue-green candidate.
+prepare_stopped_legacy_handover() {
+  reset_fake_environment
+  run deploy legacy-phase-base
+  run switch green
+  export FAKE_LEGACY_NO_NODE_HEADER=1
+}
+
+prepare_stopped_legacy_handover
+export BG_TEST_KILL_SCRIPT_SIGNAL=TERM BG_TEST_KILL_PHASE=legacy_release
+if run rollback blue >/dev/null 2>&1; then
+  echo 'legacy_release kill unexpectedly completed' >&2
+  exit 1
+fi
+unset BG_TEST_KILL_SCRIPT_SIGNAL BG_TEST_KILL_PHASE
+grep -q '^pending_phase=legacy_release$' "$BG_STATE_DIR/state"
+if run switch >/dev/null 2>&1; then
+  echo 'legacy_release recovery unexpectedly selected a candidate' >&2
+  exit 1
+fi
+grep -q '^active_color=green$' "$BG_STATE_DIR/state"
+grep -q '^pending_phase=$' "$BG_STATE_DIR/state"
+[[ -e $BG_LEADER_GATE_FILE ]]
+
+prepare_stopped_legacy_handover
+export BG_TEST_KILL_SCRIPT_SIGNAL=TERM BG_TEST_KILL_PHASE=legacy_started
+if run rollback blue >/dev/null 2>&1; then
+  echo 'legacy_started kill unexpectedly completed' >&2
+  exit 1
+fi
+unset BG_TEST_KILL_SCRIPT_SIGNAL BG_TEST_KILL_PHASE
+grep -q '^pending_phase=legacy_started$' "$BG_STATE_DIR/state"
+if run switch >/dev/null 2>&1; then
+  echo 'legacy_started recovery unexpectedly selected a candidate' >&2
+  exit 1
+fi
+grep -q '^active_color=blue$' "$BG_STATE_DIR/state"
+grep -q '^legacy_active=yes$' "$BG_STATE_DIR/state"
+grep -q '^pending_phase=$' "$BG_STATE_DIR/state"
+
+prepare_stopped_legacy_handover
+export BG_TEST_KILL_SCRIPT_SIGNAL=TERM BG_TEST_KILL_PHASE=legacy_handover
+if run rollback blue >/dev/null 2>&1; then
+  echo 'legacy_handover kill unexpectedly completed' >&2
+  exit 1
+fi
+unset BG_TEST_KILL_SCRIPT_SIGNAL BG_TEST_KILL_PHASE
+grep -q '^pending_phase=legacy_handover$' "$BG_STATE_DIR/state"
+if run switch >/dev/null 2>&1; then
+  echo 'legacy_handover recovery unexpectedly selected a candidate' >&2
+  exit 1
+fi
+grep -q '^active_color=blue$' "$BG_STATE_DIR/state"
+grep -q '^legacy_active=yes$' "$BG_STATE_DIR/state"
+grep -q '^pending_phase=$' "$BG_STATE_DIR/state"
+
+reset_fake_environment
+export BG_LEGACY_FLUSH_WAIT=8
 export BG_BLUE_NODE_NAME=newapi-blue BG_GREEN_NODE_NAME=host-old
 if run deploy duplicate-node >/dev/null 2>&1; then
   echo 'duplicate NODE_NAME was accepted' >&2
@@ -421,7 +570,7 @@ run switch green >/tmp/newapi-bluegreen-switch.log 2>&1 &
 switch_pid=$!
 sleep 1
 export FAKE_LEGACY_NO_NODE_HEADER=1
-run rollback
+run rollback-legacy
 wait "$switch_pid" || true
 unset FAKE_LEGACY_NO_NODE_HEADER
 

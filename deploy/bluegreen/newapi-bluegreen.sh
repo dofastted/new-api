@@ -92,6 +92,7 @@ load_state() {
   LEGACY_ACTIVE=$(state_get legacy_active)
   LEGACY_COLOR=$(state_get legacy_color)
   LEGACY_CONTAINER=$(state_get legacy_container)
+  LEGACY_RESTART_POLICY=$(state_get legacy_restart_policy)
   if [[ -z ${LEGACY_COLOR:-} && ${LEGACY_ACTIVE:-no} == yes ]]; then
     LEGACY_COLOR=$ACTIVE_COLOR
   fi
@@ -128,6 +129,7 @@ pending_phase=$PENDING_PHASE
 legacy_active=$LEGACY_ACTIVE
 legacy_color=$LEGACY_COLOR
 legacy_container=$LEGACY_CONTAINER
+legacy_restart_policy=$LEGACY_RESTART_POLICY
 STATE
   chmod 600 "$temporary"
   mv -f "$temporary" "$BG_STATE_FILE"
@@ -149,24 +151,41 @@ legacy_container_for() {
 }
 
 is_legacy_color() {
-  [[ -n ${LEGACY_COLOR:-} && $1 == "$LEGACY_COLOR" ]]
+  is_legacy_container_color "$1"
 }
 
 is_legacy_container_color() {
   local color=$1 container
   container=$(container_for "$color")
-  is_legacy_color "$color" && [[ -n ${LEGACY_CONTAINER:-} && $container == "$LEGACY_CONTAINER" ]]
+  [[ -n ${LEGACY_COLOR:-} && $color == "$LEGACY_COLOR" && -n ${LEGACY_CONTAINER:-} && $container == "$LEGACY_CONTAINER" ]]
+}
+
+is_legacy_slot_color() {
+  [[ -n ${LEGACY_COLOR:-} && $1 == "$LEGACY_COLOR" ]]
+}
+
+is_legacy_default_rollback_target() {
+  is_legacy_container_color "$1" && return 0
+  is_legacy_slot_color "$1" && [[ -z $(image_for "$1") ]]
 }
 
 is_legacy_traffic_target() {
-  is_legacy_color "$1" || return 1
-  [[ ${LEGACY_ACTIVE:-no} == yes ]] && return 0
-  [[ ${PENDING_COLOR:-} == "$1" ]] && is_legacy_handover_phase "${PENDING_PHASE:-}"
+  if is_legacy_container_color "$1" && [[ ${LEGACY_ACTIVE:-no} == yes ]]; then
+    return 0
+  fi
+  [[ ${PENDING_COLOR:-} == "$1" ]] && is_legacy_slot_color "$1" && is_legacy_handover_phase "${PENDING_PHASE:-}"
 }
 
 is_legacy_handover_phase() {
   case $1 in
     legacy_release|legacy_started|legacy_handover|legacy_include_written|legacy_reloaded) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_legacy_abort_phase() {
+  case $1 in
+    legacy_abort|legacy_abort_include_written|legacy_abort_reloaded) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -293,9 +312,12 @@ initialise_state() {
   if [[ $LEGACY_ACTIVE == yes ]]; then
     LEGACY_COLOR=$ACTIVE_COLOR
     LEGACY_CONTAINER=$BG_INITIAL_CONTAINER
+    LEGACY_RESTART_POLICY=$(docker inspect --format '{{.HostConfig.RestartPolicy.Name}}' "$BG_INITIAL_CONTAINER" 2>/dev/null || true)
+    [[ -n $LEGACY_RESTART_POLICY ]] || LEGACY_RESTART_POLICY=no
   else
     LEGACY_COLOR=
     LEGACY_CONTAINER=
+    LEGACY_RESTART_POLICY=
   fi
   if [[ $LEGACY_ACTIVE == no ]]; then
     mkdir -p "$(dirname "$BG_LEADER_GATE_FILE")"
@@ -391,14 +413,27 @@ start_container() {
 start_legacy_container() {
   local container
   container=$(legacy_container_for)
-  [[ -n $container ]] || die 'legacy container is not recorded'
-  docker inspect "$container" >/dev/null 2>&1 || die "legacy container is missing: $container"
+  [[ -n $container ]] || {
+    log 'legacy container is not recorded'
+    return 1
+  }
+  if ! docker inspect "$container" >/dev/null 2>&1; then
+    log "legacy container is missing: $container"
+    return 1
+  fi
   if [[ $(docker inspect --format '{{.State.Running}}' "$container") == true ]]; then
     log "legacy container already running: $container"
     return 0
   fi
+  docker update --restart=no "$container" >/dev/null || return 1
   docker start "$container" >/dev/null
-  [[ $(docker inspect --format '{{.State.Running}}' "$container") == true ]] || die "legacy container did not start: $container"
+  if [[ $(docker inspect --format '{{.State.Running}}' "$container") != true ]]; then
+    log "legacy container did not start: $container"
+    return 1
+  fi
+  if [[ -n ${BG_TEST_KILL_SCRIPT_SIGNAL:-} && ${BG_TEST_KILL_PHASE:-} == legacy_started ]]; then
+    kill -"$BG_TEST_KILL_SCRIPT_SIGNAL" "$$"
+  fi
   log "started legacy container without changing its image or environment: $container"
 }
 
@@ -424,19 +459,38 @@ restore_legacy_color_state() {
 }
 
 stop_container_gracefully() {
-  local container=$1 preserve_config=${2:-no} deadline
+  local container=$1 deadline
   [[ -n $container ]] || return 0
   docker inspect "$container" >/dev/null 2>&1 || return 0
   [[ $(docker inspect --format '{{.State.Running}}' "$container") == true ]] || return 0
-  if [[ $preserve_config != yes ]]; then
-    docker update --restart=no "$container" >/dev/null
-  fi
+  docker update --restart=no "$container" >/dev/null
   docker kill --signal TERM "$container" >/dev/null
   deadline=$((SECONDS + BG_STOP_TIMEOUT))
   while [[ $(docker inspect --format '{{.State.Running}}' "$container") == true ]]; do
     (( SECONDS >= deadline )) && return 1
     sleep 1
   done
+}
+
+set_container_restart_policy() {
+  local container=$1 policy=$2
+  [[ -n $container ]] || return 0
+  docker inspect "$container" >/dev/null 2>&1 || return 0
+  docker update "--restart=$policy" "$container" >/dev/null
+}
+
+set_color_restart_policy() {
+  local color=$1 policy=$2
+  set_container_restart_policy "$(container_for "$color")" "$policy"
+}
+
+set_active_restart_policy() {
+  local color=$1
+  if is_legacy_container_color "$color"; then
+    set_container_restart_policy "$(container_for "$color")" "${LEGACY_RESTART_POLICY:-no}"
+  else
+    set_color_restart_policy "$color" unless-stopped
+  fi
 }
 
 health_check() {
@@ -477,6 +531,9 @@ release_leader_gate() {
     return 1
   }
   rm -f "$BG_LEADER_GATE_FILE"
+  if [[ -n ${BG_TEST_KILL_SCRIPT_SIGNAL:-} && ${BG_TEST_KILL_PHASE:-} == legacy_release ]]; then
+    kill -"$BG_TEST_KILL_SCRIPT_SIGNAL" "$$"
+  fi
   while (( SECONDS < deadline )); do
     if leader_released "$port"; then
       log "$color released the primary lease"
@@ -506,7 +563,10 @@ run_smoke() {
 verify_traffic() {
   local color=$1 port deadline headers route
   port=$(port_for "$color")
-  [[ -n ${BG_VERIFY_TRAFFIC_COMMAND:-} || -n ${BG_VERIFY_LEGACY_TRAFFIC_COMMAND:-} || -n ${BG_TRAFFIC_URL:-} ]] || die 'BG_TRAFFIC_URL or a traffic verification command is required to verify the Nginx backend after reload'
+  [[ -n ${BG_VERIFY_TRAFFIC_COMMAND:-} || -n ${BG_VERIFY_LEGACY_TRAFFIC_COMMAND:-} || -n ${BG_TRAFFIC_URL:-} ]] || {
+    log 'BG_TRAFFIC_URL or a traffic verification command is required to verify the Nginx backend after reload'
+    return 1
+  }
   log "verifying Nginx traffic reaches $color"
   deadline=$((SECONDS + BG_LEADER_WAIT_TIMEOUT))
   while (( SECONDS < deadline )); do
@@ -516,7 +576,10 @@ verify_traffic() {
       continue
     fi
     if is_legacy_traffic_target "$color"; then
-      [[ -n ${BG_TRAFFIC_URL:-} ]] || die 'BG_TRAFFIC_URL is required to verify legacy traffic without New API response headers'
+      [[ -n ${BG_TRAFFIC_URL:-} ]] || {
+        log 'BG_TRAFFIC_URL is required to verify legacy traffic without New API response headers'
+        return 1
+      }
       if headers=$(curl --silent --show-error --fail --max-time 10 -D - -o /dev/null "$BG_TRAFFIC_URL"); then
         if ! grep -Eiq '^X-New-API-Node:' <<<"$headers"; then
           if [[ -z ${BG_VERIFY_LEGACY_TRAFFIC_COMMAND:-} ]] || BG_PORT=$port BG_COLOR=$color bash -c "$BG_VERIFY_LEGACY_TRAFFIC_COMMAND"; then
@@ -539,7 +602,8 @@ verify_traffic() {
     fi
     sleep 1
   done
-  die "Nginx traffic did not reach $color within ${BG_LEADER_WAIT_TIMEOUT}s"
+  log "Nginx traffic did not reach $color within ${BG_LEADER_WAIT_TIMEOUT}s"
+  return 1
 }
 
 activate_leader_gate() {
@@ -566,14 +630,22 @@ update_nginx() {
   if [[ -n ${BG_TEST_BEFORE_INCLUDE_COMMAND:-} ]]; then
     BG_PORT=$port bash -c "$BG_TEST_BEFORE_INCLUDE_COMMAND"
   fi
+  if [[ -n ${BG_TEST_KILL_SCRIPT_SIGNAL:-} && ${BG_TEST_KILL_PHASE:-} == legacy_handover && ${PENDING_PHASE:-} == legacy_handover ]]; then
+    kill -"$BG_TEST_KILL_SCRIPT_SIGNAL" "$$"
+  fi
   mv -f "$temporary" "$BG_NGINX_INCLUDE"
   case ${PENDING_PHASE:-} in
     legacy_handover|legacy_started) PENDING_PHASE=legacy_include_written ;;
     legacy_include_written|legacy_reloaded) PENDING_PHASE=legacy_include_written ;;
+    legacy_abort) PENDING_PHASE=legacy_abort_include_written ;;
+    legacy_abort_include_written|legacy_abort_reloaded) PENDING_PHASE=legacy_abort_include_written ;;
     *) PENDING_PHASE=include_written ;;
   esac
   write_state
   if [[ -n ${BG_TEST_KILL_SCRIPT_SIGNAL:-} && ${BG_TEST_KILL_PHASE:-} == after_include ]]; then
+    kill -"$BG_TEST_KILL_SCRIPT_SIGNAL" "$$"
+  fi
+  if [[ -n ${BG_TEST_KILL_SCRIPT_SIGNAL:-} && ${BG_TEST_KILL_PHASE:-} == after_abort_include && ${PENDING_PHASE:-} == legacy_abort_include_written ]]; then
     kill -"$BG_TEST_KILL_SCRIPT_SIGNAL" "$$"
   fi
   if [[ -n ${BG_TEST_AFTER_INCLUDE_COMMAND:-} ]]; then
@@ -599,6 +671,8 @@ update_nginx() {
   fi
   if [[ ${PENDING_PHASE:-} == legacy_include_written ]]; then
     PENDING_PHASE=legacy_reloaded
+  elif [[ ${PENDING_PHASE:-} == legacy_abort_include_written ]]; then
+    PENDING_PHASE=legacy_abort_reloaded
   elif [[ ${PENDING_PHASE:-} != legacy_reloaded ]]; then
     PENDING_PHASE=reloaded
   fi
@@ -720,11 +794,15 @@ abort_legacy_handover() {
       log 'could not restore Nginx traffic to the active blue-green instance during legacy handover abort'
       return 1
     fi
+  elif [[ $(current_nginx_port || true) != "$old_port" ]]; then
+    log 'legacy handover abort found an unexpected Nginx backend'
+    return 1
   fi
   if legacy_container_running && ! stop_container_gracefully "$legacy_container" yes; then
     log "legacy container did not stop during handover abort: $legacy_container"
     return 1
   fi
+  set_container_restart_policy "$legacy_container" "${LEGACY_RESTART_POLICY:-no}"
   if ! restore_leader_gate "$old_color" "$old_port"; then
     log "active blue-green instance did not reacquire the primary lease after handover abort: $old_color"
     return 1
@@ -735,6 +813,15 @@ abort_legacy_handover() {
   PENDING_PHASE=
   write_state
   log "legacy handover aborted and traffic remained on $old_color"
+}
+
+recover_legacy_abort() {
+  local target=$PENDING_COLOR old_color=$ACTIVE_COLOR
+  [[ -n $target && -n $old_color ]] || {
+    log 'legacy abort recovery state is incomplete'
+    return 1
+  }
+  abort_legacy_handover "$target" "$old_color"
 }
 
 finalize_legacy_handover() {
@@ -751,6 +838,7 @@ finalize_legacy_handover() {
   PENDING_PORT=
   PENDING_PHASE=
   write_state
+  set_active_restart_policy "$target"
   drain_and_stop "$old_color" "$target"
 }
 
@@ -759,28 +847,28 @@ recover_legacy_handover() {
   old_port=$(port_for "$old_color")
   log "recovering legacy handover for $target from phase ${PENDING_PHASE:-unknown}"
   if [[ ${PENDING_PHASE:-} == legacy_release ]]; then
-    abort_legacy_handover "$target" "$old_color" || die 'legacy handover recovery could not restore the active instance'
+    abort_legacy_handover "$target" "$old_color" || return 1
     return 0
   fi
   if ! leader_released "$old_port"; then
-    abort_legacy_handover "$target" "$old_color" || die 'active instance did not release leadership during legacy handover recovery'
+    abort_legacy_handover "$target" "$old_color" || return 1
     return 0
   fi
   if ! legacy_container_running; then
-    start_legacy_container || {
+    if ! start_legacy_container; then
       abort_legacy_handover "$target" "$old_color" || true
-      die 'legacy container could not be started during handover recovery'
-    }
+      return 1
+    fi
   fi
   if ! health_check "$target_port" || ! detect_drain_status "$target" || ! run_smoke "$target"; then
     abort_legacy_handover "$target" "$old_color" || true
-    die 'legacy container failed handover recovery checks'
+    return 1
   fi
   PENDING_PHASE=legacy_handover
   write_state
   if ! update_nginx "$target_port" || ! verify_traffic "$target"; then
     abort_legacy_handover "$target" "$old_color" || true
-    die 'legacy handover recovery could not validate or reload Nginx'
+    return 1
   fi
   finalize_legacy_handover "$target" "$old_color"
 }
@@ -788,15 +876,19 @@ recover_legacy_handover() {
 recover_pending_switch() {
   [[ -n $PENDING_COLOR ]] || return 0
   local old_color=$ACTIVE_COLOR pending_color=$PENDING_COLOR pending_port=$PENDING_PORT
-  if is_legacy_color "$pending_color" && is_legacy_handover_phase "${PENDING_PHASE:-}"; then
+  if is_legacy_slot_color "$pending_color" && is_legacy_handover_phase "${PENDING_PHASE:-}"; then
     recover_legacy_handover
+    return $?
+  fi
+  if is_legacy_slot_color "$pending_color" && is_legacy_abort_phase "${PENDING_PHASE:-}"; then
+    recover_legacy_abort
     return $?
   fi
   log "recovering pending Nginx switch for $pending_color from phase ${PENDING_PHASE:-unknown}"
   health_check "$pending_port" || die "pending candidate $pending_color is not healthy"
   detect_drain_status "$pending_color"
   update_nginx "$pending_port" || die 'pending switch recovery could not validate or reload Nginx'
-  verify_traffic "$pending_color"
+  verify_traffic "$pending_color" || return 1
   ACTIVE_COLOR=$pending_color
   ACTIVE_PORT=$pending_port
   DRAINING_COLOR=$old_color
@@ -828,7 +920,6 @@ drain_and_stop() {
     log "drain for $old_color was superseded by another switch"
     return 0
   fi
-  if is_legacy_container_color "$old_color"; then preserve_config=yes; fi
   if ! stop_container_gracefully "$old_container" "$preserve_config"; then
     flock -u 9
     log "old container did not exit within ${BG_STOP_TIMEOUT}s. It remains running for rollback"
@@ -838,10 +929,13 @@ drain_and_stop() {
     activate_leader_gate
     LEGACY_ACTIVE=no
     set_color_value "$old_color" container "$(bluegreen_container_name "$old_color")"
+    set_color_value "$old_color" image ''
+    set_color_value "$old_color" image_id ''
     set_color_value "$old_color" node_name "$(node_name_for "$old_color")"
   elif is_legacy_traffic_target "$expected_active"; then
     LEGACY_ACTIVE=yes
   fi
+  set_active_restart_policy "$expected_active"
   if ! is_legacy_color "$expected_active" && ! leader_ready "$expected_active" "$ACTIVE_PORT"; then
     log "active color $expected_active is serving traffic but has not acquired the primary lease"
     flock -u 9
@@ -873,7 +967,13 @@ switch_traffic() {
     write_state
     die 'Nginx test or reload failed, traffic was left on the previous color'
   fi
-  verify_traffic "$new_color"
+  if ! verify_traffic "$new_color"; then
+    log "Nginx traffic did not reach $new_color. The pending switch remains recoverable"
+    return 1
+  fi
+
+  set_color_restart_policy "$old_color" no
+  set_active_restart_policy "$new_color"
 
   ACTIVE_COLOR=$new_color
   ACTIVE_PORT=$new_port
@@ -919,7 +1019,10 @@ deploy() {
 rollback_to_stopped_legacy() {
   local target=$1 old_color=$ACTIVE_COLOR old_port
   old_port=$(port_for "$old_color")
-  [[ ${BG_LEADER_ELECTION:-1} == 1 ]] || die 'stopped-legacy rollback requires NEW_API_LEADER_ELECTION=1'
+  if [[ ${BG_LEADER_ELECTION:-1} != 1 ]]; then
+    log 'stopped-legacy rollback requires NEW_API_LEADER_ELECTION=1'
+    return 1
+  fi
 
   PENDING_COLOR=$target
   PENDING_PORT=$(port_for "$target")
@@ -960,7 +1063,7 @@ rollback() {
   [[ $target != "$ACTIVE_COLOR" ]] || die "$target is already active"
   port=$(port_for "$target")
   [[ -n $port ]] || die "rollback state is incomplete for $target"
-  if is_legacy_color "$target"; then
+  if is_legacy_default_rollback_target "$target"; then
     if [[ ${LEGACY_ACTIVE:-no} != yes ]] || ! legacy_container_running; then
       rollback_to_stopped_legacy "$target"
       return $?
@@ -986,6 +1089,21 @@ rollback() {
     return 0
   fi
   return 1
+}
+
+rollback_legacy() {
+  recover_pending_switch
+  local target=${1:-${LEGACY_COLOR:-}} switch_result=0
+  [[ $target == blue || $target == green ]] || die 'no legacy color is recorded'
+  is_legacy_slot_color "$target" || die "$target is not the recorded legacy color"
+  [[ $target != "$ACTIVE_COLOR" ]] || die "$target is already active"
+  if [[ ${LEGACY_ACTIVE:-no} == yes ]] && legacy_container_running; then
+    restore_legacy_color_state "$target"
+    switch_traffic "$target" || switch_result=$?
+  else
+    rollback_to_stopped_legacy "$target" || switch_result=$?
+  fi
+  return "$switch_result"
 }
 
 continue_drain() {
@@ -1082,6 +1200,7 @@ Usage:
   newapi-bluegreen.sh deploy IMAGE
   newapi-bluegreen.sh switch [blue|green]
   newapi-bluegreen.sh rollback [blue|green]
+  newapi-bluegreen.sh rollback-legacy [blue|green]
   newapi-bluegreen.sh continue-drain
   newapi-bluegreen.sh abandon-candidate
 
@@ -1101,6 +1220,7 @@ case "$COMMAND" in
   deploy) deploy "$@" ;;
   switch) switch_command "$@" ;;
   rollback) rollback "$@" ;;
+  rollback-legacy) rollback_legacy "$@" ;;
   continue-drain) continue_drain "$@" ;;
   abandon-candidate) abandon_candidate "$@" ;;
   *) die "unknown command: $COMMAND" ;;

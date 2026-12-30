@@ -90,6 +90,7 @@ export BG_INITIAL_PORT=3001
 ./newapi-bluegreen.sh status
 ./newapi-bluegreen.sh switch green
 ./newapi-bluegreen.sh rollback blue
+./newapi-bluegreen.sh rollback-legacy blue
 ./newapi-bluegreen.sh continue-drain
 ./newapi-bluegreen.sh abandon-candidate
 ```
@@ -119,17 +120,32 @@ inspect `status` and the detached log. A failed drain leaves the new color
 active and the old color available for rollback. `continue-drain` is safe to
 repeat.
 
-`rollback` handles the recorded legacy container separately. If it is still
-running, the script switches to it directly and then drains the blue-green
-instance. If it is stopped, the script first removes the leader gate and waits
-for the serving blue-green process to report `X-New-API-Leader: false`. The
-legacy master then starts while traffic still uses the blue-green process. The
-script runs the legacy health and smoke checks, reloads Nginx, verifies a
-successful response without `X-New-API-Node`, and only then sends the serving
-traffic to legacy. It drains and stops the blue-green process after the route
-has moved. The script never deletes or recreates the legacy container. A
-handover failure restores the include and the leader gate while traffic stays
-on the blue-green process. It does not run a migration.
+`rollback` uses the image recorded for the target color by default. It selects
+the recorded legacy container only while that color still owns the legacy
+container, or after the legacy container has just retired and the color has no
+blue-green release recorded. Once a color has held a newer release, use the
+explicit `rollback-legacy` command when returning to the original container.
+This prevents a later rollback from silently starting the oldest legacy image.
+
+`rollback-legacy` handles the recorded legacy container separately. If it is
+still running, the script switches to it directly and then drains the
+blue-green instance. If it is stopped, the script first removes the leader gate
+and waits for the serving blue-green process to report
+`X-New-API-Leader: false`. The legacy master then starts while traffic still
+uses the blue-green process. The script runs the legacy health and smoke
+checks, reloads Nginx, verifies a successful response without
+`X-New-API-Node`, and only then sends the serving traffic to legacy. It drains
+and stops the blue-green process after the route has moved. The script never
+deletes or recreates the legacy container. A handover failure restores the
+include and the leader gate while traffic stays on the blue-green process. It
+does not run a migration.
+
+The serving color is changed to Docker `unless-stopped` after a successful
+switch. A drained color is changed to `no`. The original legacy restart policy
+is recorded during `init`, temporarily changed to `no` while the legacy
+container is retired, and restored after an explicit or eligible legacy
+rollback. A reboot during drain therefore starts the Nginx-selected color and
+does not auto-start a retired legacy master.
 
 The long blue-green drain happens before TERM and can use up to
 `BG_DRAIN_TIMEOUT`, which defaults to 900 seconds. After TERM, New API uses a
@@ -138,6 +154,10 @@ requests until `SHUTDOWN_CANCEL_AFTER_SECONDS`, gives request and background-
 task draining the first seven seconds by default, and reserves two seconds
 for batch and dashboard flushing. The two phases share the nine-second
 `SHUTDOWN_TIMEOUT_SECONDS` budget.
+When a process loses the primary lease, the system-task runner stops claiming
+new primary work, cancels claimed handlers, waits for them to finish, and only
+then reports that the lease was released. A task cancelled during a handover
+is requeued for the next primary node.
 The example Compose file gives Docker a twelve-second stop grace period so the
 application deadline has a small external margin. The script uses the same
 four, two, nine, and twelve-second application values.
@@ -163,10 +183,13 @@ reserved flush window as well.
 The `BG_TEST_KILL_SCRIPT_SIGNAL` and `BG_TEST_KILL_PHASE` variables are test
 hooks for the local regression script. They are intended for rehearsal only.
 The supported phases are `before_include`, `after_include`, `before_reload`,
-`after_reload`, and `drain`. After an interrupted operation, run `status` and then
-`continue-drain` or `rollback` as appropriate. Recovery re-runs `nginx -t`,
-reloads the expected include, and verifies the node through the public entry
-point before finalizing state.
+`after_reload`, `drain`, `legacy_release`, `legacy_started`,
+`legacy_handover`, and `after_abort_include`. The regression suite also
+exercises a kill while an aborted legacy handover is writing its restore
+include. After an interrupted operation, run `status` and then
+`continue-drain`, `rollback`, or `rollback-legacy` as appropriate. Recovery
+re-runs `nginx -t`, reloads the expected include, and verifies the node through
+the private entry point before finalizing state.
 
 `BG_TRAFFIC_URL`, `BG_VERIFY_TRAFFIC_COMMAND`, or
 `BG_VERIFY_LEGACY_TRAFFIC_COMMAND` is required. New colors are verified with a
