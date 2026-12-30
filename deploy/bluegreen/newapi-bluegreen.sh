@@ -564,7 +564,7 @@ run_smoke() {
 }
 
 verify_traffic() {
-  local color=$1 port deadline headers route
+  local color=$1 port deadline headers route response http_status
   port=$(port_for "$color")
   [[ -n ${BG_VERIFY_TRAFFIC_COMMAND:-} || -n ${BG_VERIFY_LEGACY_TRAFFIC_COMMAND:-} || -n ${BG_TRAFFIC_URL:-} ]] || {
     log 'BG_TRAFFIC_URL or a traffic verification command is required to verify the Nginx backend after reload'
@@ -583,8 +583,10 @@ verify_traffic() {
         log 'BG_TRAFFIC_URL is required to verify legacy traffic without New API response headers'
         return 1
       }
-      if headers=$(curl --silent --show-error --fail --max-time 10 -D - -o /dev/null "$BG_TRAFFIC_URL"); then
-        if ! grep -Eiq '^X-New-API-Node:' <<<"$headers"; then
+      if response=$(curl --silent --show-error --fail --max-time 10 -D - -o /dev/null -w '\n%{http_code}' "$BG_TRAFFIC_URL"); then
+        http_status=${response##*$'\n'}
+        headers=${response%$'\n'$http_status}
+        if [[ $http_status == 200 ]] && ! grep -Eiq '^X-New-API-Node:' <<<"$headers"; then
           if [[ -z ${BG_VERIFY_LEGACY_TRAFFIC_COMMAND:-} ]] || BG_PORT=$port BG_COLOR=$color bash -c "$BG_VERIFY_LEGACY_TRAFFIC_COMMAND"; then
             log "Nginx include selected legacy color $color and its traffic probe succeeded without X-New-API-Node"
             return
