@@ -61,6 +61,14 @@ func TestSubscriptionSettlementPostgres(t *testing.T) {
 		}
 		return session, info, nil
 	}
+	t.Run("drain outstanding refund", func(t *testing.T) {
+		session, _, err := start(6, 0)
+		require.NoError(t, err)
+		require.Equal(t, int64(6), getSubscriptionUsed(t, 6))
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		session.Refund(c)
+		require.Equal(t, int64(5), getSubscriptionUsed(t, 6))
+	})
 	t.Run("last request closes admission until reset", func(t *testing.T) {
 		session, info, err := start(1, 1)
 		require.NoError(t, err)

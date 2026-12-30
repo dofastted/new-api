@@ -34,7 +34,7 @@ func shouldAutoRefreshCodexChannelStatus(status int) bool {
 
 func StartCodexCredentialAutoRefreshTask() {
 	codexCredentialRefreshOnce.Do(func() {
-		if !common.IsMasterNode {
+		if !common.IsMasterNode && !common.NodeLeadershipEnabled() {
 			return
 		}
 
@@ -45,20 +45,29 @@ func StartCodexCredentialAutoRefreshTask() {
 			defer ticker.Stop()
 
 			runCodexCredentialAutoRefreshOnce()
-			for range ticker.C {
-				runCodexCredentialAutoRefreshOnce()
+			for {
+				select {
+				case <-ticker.C:
+					runCodexCredentialAutoRefreshOnce()
+				case <-common.ShutdownSignal():
+					return
+				}
 			}
 		})
 	})
 }
 
 func runCodexCredentialAutoRefreshOnce() {
+	ctx, finish, ok := beginPrimaryDuty("codex credential refresh")
+	if !ok {
+		return
+	}
+	defer finish()
 	if !codexCredentialRefreshRunning.CompareAndSwap(false, true) {
 		return
 	}
 	defer codexCredentialRefreshRunning.Store(false)
 
-	ctx := context.Background()
 	now := time.Now()
 
 	var refreshed int
@@ -66,6 +75,9 @@ func runCodexCredentialAutoRefreshOnce() {
 
 	offset := 0
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		var channels []*model.Channel
 		err := model.DB.
 			Select("id", "name", "key", "status", "channel_info").
@@ -88,6 +100,9 @@ func runCodexCredentialAutoRefreshOnce() {
 		offset += codexCredentialRefreshBatchSize
 
 		for _, ch := range channels {
+			if ctx.Err() != nil {
+				return
+			}
 			if ch == nil {
 				continue
 			}

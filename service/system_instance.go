@@ -69,8 +69,13 @@ func StartSystemInstanceReporter() {
 
 			ticker := time.NewTicker(systemInstanceReportInterval)
 			defer ticker.Stop()
-			for range ticker.C {
-				reportSystemInstanceWithLog()
+			for {
+				select {
+				case <-ticker.C:
+					reportSystemInstanceWithLog()
+				case <-common.ShutdownSignal():
+					return
+				}
 			}
 		})
 	})
@@ -94,7 +99,7 @@ func ReportCurrentSystemInstance() error {
 		SchemaVersion: 1,
 		Node:          identity,
 		Role: SystemInstanceRoleInfo{
-			IsMaster: common.IsMasterNode,
+			IsMaster: common.IsLeaderNode(),
 		},
 		Runtime: SystemInstanceRuntimeInfo{
 			Version:   common.Version,

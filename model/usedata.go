@@ -28,6 +28,37 @@ type QuotaData struct {
 	Quota     int    `json:"quota" gorm:"default:0"`
 }
 
+type quotaDataBucketKey struct {
+	UserID    int
+	Username  string
+	ModelName string
+	CreatedAt int64
+	UseGroup  string
+	TokenID   int
+	ChannelID int
+	NodeName  string
+}
+
+func quotaDataBucketKeyFromRow(row *QuotaData) quotaDataBucketKey {
+	return quotaDataBucketKey{
+		UserID:    row.UserID,
+		Username:  row.Username,
+		ModelName: row.ModelName,
+		CreatedAt: row.CreatedAt,
+		UseGroup:  row.UseGroup,
+		TokenID:   row.TokenID,
+		ChannelID: row.ChannelID,
+		NodeName:  row.NodeName,
+	}
+}
+
+func quotaDataBucketScope(db *gorm.DB, key quotaDataBucketKey) *gorm.DB {
+	return db.Table("quota_data").Where(
+		"user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
+		key.UserID, key.Username, key.ModelName, key.CreatedAt, key.UseGroup, key.TokenID, key.ChannelID, key.NodeName,
+	)
+}
+
 type QuotaDataLogParams struct {
 	UserID    int
 	Username  string
@@ -45,9 +76,15 @@ func UpdateQuotaData() {
 	for {
 		if common.DataExportEnabled {
 			common.SysLog("正在更新数据看板数据...")
-			SaveQuotaDataCache()
+			if err := FlushQuotaDataCache(); err != nil {
+				common.SysLog("保存数据看板数据失败: " + err.Error())
+			}
 		}
-		time.Sleep(time.Duration(common.DataExportInterval) * time.Minute)
+		select {
+		case <-time.After(time.Duration(common.DataExportInterval) * time.Minute):
+		case <-common.ShutdownSignal():
+			return
+		}
 	}
 }
 
@@ -101,44 +138,83 @@ func LogQuotaData(params QuotaDataLogParams) {
 }
 
 func SaveQuotaDataCache() {
+	if err := FlushQuotaDataCache(); err != nil {
+		common.SysLog("保存数据看板数据失败: " + err.Error())
+	}
+}
+
+// FlushQuotaDataCache persists the current dashboard cache and keeps failed
+// entries in memory so graceful shutdown can report the failure without
+// silently dropping dashboard data.
+func FlushQuotaDataCache() error {
 	CacheQuotaDataLock.Lock()
 	defer CacheQuotaDataLock.Unlock()
 	size := len(CacheQuotaData)
+	if size == 0 {
+		return nil
+	}
+	var flushErr error
+	flushed := make(map[string]struct{}, size)
 	// 如果缓存中有数据，就保存到数据库中
 	// 1. 先查询数据库中是否有数据
 	// 2. 如果有数据，就更新数据
 	// 3. 如果没有数据，就插入数据
-	for _, quotaData := range CacheQuotaData {
+	for key, quotaData := range CacheQuotaData {
 		quotaDataDB := &QuotaData{}
-		DB.Table("quota_data").
-			Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
-				quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.CreatedAt, quotaData.UseGroup, quotaData.TokenID, quotaData.ChannelID, quotaData.NodeName).
-			First(quotaDataDB)
+		queryErr := quotaDataBucketScope(DB, quotaDataBucketKeyFromRow(quotaData)).First(quotaDataDB).Error
+		if queryErr != nil && !errors.Is(queryErr, gorm.ErrRecordNotFound) {
+			flushErr = errors.Join(flushErr, queryErr)
+			continue
+		}
 		if quotaDataDB.Id > 0 {
 			//quotaDataDB.Count += quotaData.Count
 			//quotaDataDB.Quota += quotaData.Quota
 			//DB.Table("quota_data").Save(quotaDataDB)
-			increaseQuotaData(quotaData)
+			if err := increaseQuotaData(quotaData); err != nil {
+				flushErr = errors.Join(flushErr, err)
+				continue
+			}
 		} else {
-			DB.Table("quota_data").Create(quotaData)
+			if err := DB.Table("quota_data").Create(quotaData).Error; err != nil {
+				var concurrentQuotaData QuotaData
+				lookupErr := quotaDataBucketScope(DB, quotaDataBucketKeyFromRow(quotaData)).First(&concurrentQuotaData).Error
+				if lookupErr == nil {
+					if mergeErr := increaseQuotaData(quotaData); mergeErr == nil {
+						flushed[key] = struct{}{}
+						continue
+					} else {
+						flushErr = errors.Join(flushErr, err, mergeErr)
+						continue
+					}
+				}
+				if !errors.Is(lookupErr, gorm.ErrRecordNotFound) {
+					flushErr = errors.Join(flushErr, err, lookupErr)
+				} else {
+					flushErr = errors.Join(flushErr, err)
+				}
+				continue
+			}
 		}
+		flushed[key] = struct{}{}
 	}
-	CacheQuotaData = make(map[string]*QuotaData)
-	common.SysLog(fmt.Sprintf("保存数据看板数据成功，共保存%d条数据", size))
+	for key := range flushed {
+		delete(CacheQuotaData, key)
+	}
+	if flushErr == nil {
+		common.SysLog(fmt.Sprintf("保存数据看板数据成功，共保存%d条数据", size))
+	} else {
+		common.SysLog(fmt.Sprintf("保存数据看板数据部分失败，成功%d条，待重试%d条", len(flushed), len(CacheQuotaData)))
+	}
+	return flushErr
 }
 
-func increaseQuotaData(quotaData *QuotaData) {
-	err := DB.Table("quota_data").
-		Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
-			quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.CreatedAt, quotaData.UseGroup, quotaData.TokenID, quotaData.ChannelID, quotaData.NodeName).
+func increaseQuotaData(quotaData *QuotaData) error {
+	return quotaDataBucketScope(DB, quotaDataBucketKeyFromRow(quotaData)).
 		Updates(map[string]interface{}{
 			"count":      gorm.Expr("count + ?", quotaData.Count),
 			"quota":      gorm.Expr("quota + ?", quotaData.Quota),
 			"token_used": gorm.Expr("token_used + ?", quotaData.TokenUsed),
 		}).Error
-	if err != nil {
-		common.SysLog(fmt.Sprintf("increaseQuotaData error: %s", err))
-	}
 }
 
 func quotaDataLogBucketExpr(column string) string {

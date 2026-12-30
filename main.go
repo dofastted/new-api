@@ -4,12 +4,18 @@ import (
 	"bytes"
 	"context"
 	"embed"
+	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
+	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -48,7 +54,211 @@ var classicBuildFS embed.FS
 //go:embed web/classic/dist/index.html
 var classicIndexPage []byte
 
+type requestTracker struct {
+	mu                     sync.Mutex
+	cond                   *sync.Cond
+	active                 int
+	draining               bool
+	ready                  bool
+	statusFile             string
+	statusPublisherOnce    sync.Once
+	statusPublisherStop    chan struct{}
+	statusPublisherStopped chan struct{}
+}
+
+func newRequestTracker() *requestTracker {
+	tracker := &requestTracker{
+		statusPublisherStop:    make(chan struct{}),
+		statusPublisherStopped: make(chan struct{}),
+	}
+	tracker.cond = sync.NewCond(&tracker.mu)
+	return tracker
+}
+
+func (tracker *requestTracker) enter() bool {
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	if tracker.draining {
+		return false
+	}
+	tracker.active++
+	return true
+}
+
+func (tracker *requestTracker) leave() {
+	tracker.mu.Lock()
+	tracker.active--
+	if tracker.active == 0 {
+		tracker.cond.Broadcast()
+	}
+	tracker.mu.Unlock()
+}
+
+func (tracker *requestTracker) beginDrain() {
+	tracker.mu.Lock()
+	tracker.draining = true
+	tracker.mu.Unlock()
+	tracker.refreshStatus()
+}
+
+func (tracker *requestTracker) setStatusFile(path string) {
+	path = strings.TrimSpace(path)
+	tracker.mu.Lock()
+	tracker.statusFile = path
+	tracker.ready = false
+	tracker.mu.Unlock()
+	tracker.refreshStatus()
+	if path == "" {
+		return
+	}
+	tracker.statusPublisherOnce.Do(func() {
+		go tracker.runStatusPublisher()
+	})
+}
+
+func (tracker *requestTracker) markReady() {
+	tracker.mu.Lock()
+	tracker.ready = true
+	tracker.mu.Unlock()
+	tracker.refreshStatus()
+}
+
+func (tracker *requestTracker) statusSnapshot() (string, []byte) {
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	if tracker.statusFile == "" {
+		return "", nil
+	}
+	content := fmt.Sprintf("ready=%t\nactive=%d\ndraining=%t\nupdated_unix_seconds=%d\nupdated_unix_nano=%d\n",
+		tracker.ready, tracker.active, tracker.draining, time.Now().Unix(), time.Now().UnixNano())
+	return tracker.statusFile, []byte(content)
+}
+
+func (tracker *requestTracker) refreshStatus() {
+	path, content := tracker.statusSnapshot()
+	if path == "" {
+		return
+	}
+	if err := publishDrainStatus(path, content); err != nil {
+		common.SysError("failed to publish drain status: " + err.Error())
+	}
+}
+
+func (tracker *requestTracker) runStatusPublisher() {
+	defer close(tracker.statusPublisherStopped)
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			tracker.refreshStatus()
+		case <-tracker.statusPublisherStop:
+			return
+		}
+	}
+}
+
+func (tracker *requestTracker) stopStatusPublisher() {
+	tracker.mu.Lock()
+	started := tracker.statusFile != ""
+	tracker.mu.Unlock()
+	if !started {
+		return
+	}
+	select {
+	case <-tracker.statusPublisherStopped:
+		return
+	default:
+	}
+	close(tracker.statusPublisherStop)
+	<-tracker.statusPublisherStopped
+}
+
+func publishDrainStatus(path string, content []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		_ = os.Remove(path)
+		return fmt.Errorf("create status directory: %w", err)
+	}
+	temporary, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		_ = os.Remove(path)
+		return fmt.Errorf("create temporary status file: %w", err)
+	}
+	temporaryPath := temporary.Name()
+	defer os.Remove(temporaryPath)
+	if err := temporary.Chmod(0o644); err != nil {
+		_ = temporary.Close()
+		_ = os.Remove(path)
+		return fmt.Errorf("set temporary status file permissions: %w", err)
+	}
+	if _, err := temporary.Write(content); err != nil {
+		_ = temporary.Close()
+		_ = os.Remove(path)
+		return fmt.Errorf("write temporary status file: %w", err)
+	}
+	if err := temporary.Close(); err != nil {
+		_ = os.Remove(path)
+		return fmt.Errorf("close temporary status file: %w", err)
+	}
+	if err := os.Rename(temporaryPath, path); err != nil {
+		_ = os.Remove(path)
+		return fmt.Errorf("rename temporary status file: %w", err)
+	}
+	return nil
+}
+
+func (tracker *requestTracker) wait() {
+	tracker.mu.Lock()
+	for tracker.active > 0 {
+		tracker.cond.Wait()
+	}
+	tracker.mu.Unlock()
+}
+
+func (tracker *requestTracker) waitContext(ctx context.Context) error {
+	for {
+		tracker.mu.Lock()
+		active := tracker.active
+		tracker.mu.Unlock()
+		if active == 0 {
+			return nil
+		}
+
+		timer := time.NewTimer(10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				<-timer.C
+			}
+			return fmt.Errorf("shutdown deadline reached with %d active HTTP requests", active)
+		case <-timer.C:
+		}
+	}
+}
+
+func (tracker *requestTracker) beginDrainAndWait() {
+	tracker.beginDrain()
+	tracker.wait()
+}
+
+var activeHTTPRequests = newRequestTracker()
+
+const (
+	defaultShutdownCancelAfter  = 4 * time.Second
+	defaultShutdownTimeout      = 9 * time.Second
+	defaultShutdownFlushReserve = 2 * time.Second
+)
+
 func main() {
+	if os.Getenv("NEW_API_SCHEMA_CHECK") == "true" {
+		if err := runSchemaCheck(); err != nil {
+			log.Printf("schema compatibility check failed: %v", err)
+			os.Exit(1)
+		}
+		log.Println("schema compatibility check passed")
+		return
+	}
+
 	startTime := time.Now()
 
 	err := InitResources()
@@ -64,13 +274,6 @@ func main() {
 	if common.DebugEnabled {
 		common.SysLog("running in debug mode")
 	}
-
-	defer func() {
-		err := model.CloseDB()
-		if err != nil {
-			common.FatalLog("failed to close database: " + err.Error())
-		}
-	}()
 
 	if common.RedisEnabled {
 		// for compatibility with old versions
@@ -104,7 +307,7 @@ func main() {
 	// 数据看板
 	go model.UpdateQuotaData()
 
-	if os.Getenv("CHANNEL_UPDATE_FREQUENCY") != "" {
+	if (common.IsMasterNode || common.NodeLeadershipEnabled()) && os.Getenv("CHANNEL_UPDATE_FREQUENCY") != "" {
 		frequency, err := strconv.Atoi(os.Getenv("CHANNEL_UPDATE_FREQUENCY"))
 		if err != nil {
 			common.FatalLog("failed to parse CHANNEL_UPDATE_FREQUENCY: " + err.Error())
@@ -140,7 +343,7 @@ func main() {
 	// switch are enforced inside the runner and each handler's Enabled().
 	controller.RegisterScheduledSystemTasks()
 	service.StartSystemTaskRunner()
-	if common.IsMasterNode {
+	if common.IsLeaderNode() {
 		if err := service.DrainLegacyOfficialPricingSyncTasks(); err != nil {
 			common.SysError("failed to drain legacy official pricing sync tasks: " + err.Error())
 		}
@@ -175,7 +378,7 @@ func main() {
 	}
 
 	// Initialize HTTP server
-	server := gin.New()
+	server := newAPIGinEngine()
 	server.Use(gin.CustomRecovery(func(c *gin.Context, err any) {
 		common.SysLog(fmt.Sprintf("panic detected: %v", err))
 		if c.GetBool("native_response_committed") {
@@ -193,6 +396,8 @@ func main() {
 	server.Use(middleware.RequestId())
 	server.Use(middleware.PoweredBy())
 	server.Use(middleware.I18n())
+	server.Use(nodeIdentityMiddleware())
+	server.Use(gracefulDrainMiddleware())
 	middleware.SetUpLogger(server)
 	// Initialize session store
 	store := cookie.NewStore([]byte(common.SessionSecret))
@@ -221,12 +426,214 @@ func main() {
 	}
 
 	// Log startup success message
+	activeHTTPRequests.markReady()
 	common.LogStartupSuccess(startTime, port)
 
-	err = server.Run(":" + port)
-	if err != nil {
-		common.FatalLog("failed to start HTTP server: " + err.Error())
+	requestContext, cancelRequests := context.WithCancel(context.Background())
+	defer cancelRequests()
+	httpServer := &http.Server{
+		Addr:    ":" + port,
+		Handler: server,
+		BaseContext: func(net.Listener) context.Context {
+			return requestContext
+		},
 	}
+	serverErr := make(chan error, 1)
+	go func() {
+		if serveErr := httpServer.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			serverErr <- serveErr
+		}
+	}()
+
+	signalChannel := make(chan os.Signal, 1)
+	signal.Notify(signalChannel, syscall.SIGINT, syscall.SIGTERM)
+	select {
+	case serveErr := <-serverErr:
+		common.FatalLog("failed to start HTTP server: " + serveErr.Error())
+	case signalValue := <-signalChannel:
+		common.SysLog("graceful shutdown requested by signal: " + signalValue.String())
+		gracefulShutdown(httpServer, cancelRequests)
+	}
+	signal.Stop(signalChannel)
+}
+
+func gracefulDrainMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if !activeHTTPRequests.enter() {
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{"message": "server is draining"}})
+			return
+		}
+		defer activeHTTPRequests.leave()
+		c.Next()
+	}
+}
+
+func newAPIGinEngine() *gin.Engine {
+	server := gin.New()
+	server.ContextWithFallback = true
+	return server
+}
+
+func nodeIdentityMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Header("X-New-API-Node", common.NodeName)
+		c.Header("X-New-API-Leader", strconv.FormatBool(common.IsLeaderNode()))
+		c.Next()
+	}
+}
+
+func shutdownDurations() (time.Duration, time.Duration) {
+	totalSeconds := common.GetEnvOrDefault("SHUTDOWN_TIMEOUT_SECONDS", int(defaultShutdownTimeout/time.Second))
+	if totalSeconds <= 0 {
+		totalSeconds = int(defaultShutdownTimeout / time.Second)
+	}
+	total := time.Duration(totalSeconds) * time.Second
+	cancelSeconds := common.GetEnvOrDefault("SHUTDOWN_CANCEL_AFTER_SECONDS", int(defaultShutdownCancelAfter/time.Second))
+	if cancelSeconds < 0 {
+		cancelSeconds = 0
+	}
+	cancelAfter := time.Duration(cancelSeconds) * time.Second
+	if cancelAfter >= total {
+		cancelAfter = total / 2
+	}
+	return cancelAfter, total
+}
+
+func shutdownFlushReserve(total time.Duration) time.Duration {
+	reserveSeconds := common.GetEnvOrDefault("SHUTDOWN_FLUSH_RESERVE_SECONDS", int(defaultShutdownFlushReserve/time.Second))
+	if reserveSeconds <= 0 {
+		reserveSeconds = int(defaultShutdownFlushReserve / time.Second)
+	}
+	reserve := time.Duration(reserveSeconds) * time.Second
+	if reserve >= total {
+		reserve = total / 2
+	}
+	return reserve
+}
+
+func flushUntilDeadline(ctx context.Context, flush func() error) error {
+	var lastErr error
+	for {
+		result := make(chan error, 1)
+		go func() { result <- flush() }()
+		select {
+		case err := <-result:
+			if err == nil {
+				return nil
+			}
+			lastErr = err
+		case <-ctx.Done():
+			if lastErr != nil {
+				return fmt.Errorf("shutdown flush deadline reached after error: %w", lastErr)
+			}
+			return fmt.Errorf("shutdown flush deadline reached: %w", ctx.Err())
+		}
+
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				<-timer.C
+			}
+			return fmt.Errorf("shutdown flush deadline reached after error: %w", lastErr)
+		case <-timer.C:
+		}
+	}
+}
+
+func waitBackgroundUntilDeadline(ctx context.Context, wait func(context.Context) error) error {
+	result := make(chan error, 1)
+	go func() { result <- wait(ctx) }()
+	select {
+	case err := <-result:
+		return err
+	case <-ctx.Done():
+		return fmt.Errorf("background shutdown wait deadline reached: %w", ctx.Err())
+	}
+}
+
+func serveUntilStopped(httpServer *http.Server, cancelRequests context.CancelFunc, tracker *requestTracker, cancelAfter time.Duration, total time.Duration, flush func() error) error {
+	return serveUntilStoppedWithBackground(httpServer, cancelRequests, tracker, cancelAfter, total, nil, flush)
+}
+
+func serveUntilStoppedWithBackground(httpServer *http.Server, cancelRequests context.CancelFunc, tracker *requestTracker, cancelAfter time.Duration, total time.Duration, waitBackground func(context.Context) error, flush func() error) error {
+	if cancelRequests == nil {
+		return errors.New("shutdown request cancel function is required")
+	}
+	if tracker == nil {
+		return errors.New("shutdown request tracker is required")
+	}
+	if flush == nil {
+		return errors.New("shutdown flush function is required")
+	}
+	if total <= 0 {
+		return errors.New("shutdown timeout must be positive")
+	}
+	if cancelAfter < 0 || cancelAfter >= total {
+		return errors.New("shutdown cancel timeout must be less than total timeout")
+	}
+
+	flushReserve := shutdownFlushReserve(total)
+	drainTimeout := total - flushReserve
+	if drainTimeout <= 0 {
+		return errors.New("shutdown drain timeout must leave time for flush")
+	}
+	drainContext, cancelDrain := context.WithTimeout(context.Background(), drainTimeout)
+	defer cancelDrain()
+	cancelTimer := time.AfterFunc(cancelAfter, cancelRequests)
+	defer cancelTimer.Stop()
+
+	shutdownErr := httpServer.Shutdown(drainContext)
+	trackerErr := tracker.waitContext(drainContext)
+	var backgroundErr error
+	if waitBackground != nil {
+		backgroundErr = waitBackgroundUntilDeadline(drainContext, waitBackground)
+	}
+	flushContext, cancelFlush := context.WithTimeout(context.Background(), flushReserve)
+	defer cancelFlush()
+	flushErr := flushUntilDeadline(flushContext, flush)
+	return errors.Join(shutdownErr, trackerErr, backgroundErr, flushErr)
+}
+
+func gracefulShutdown(httpServer *http.Server, cancelRequests context.CancelFunc) {
+	cancelAfter, total := shutdownDurations()
+	activeHTTPRequests.beginDrain()
+	common.BeginShutdown()
+	err := gracefulShutdownWithLeadership(httpServer, cancelRequests, activeHTTPRequests, cancelAfter, total, service.WaitForSystemTasks, service.ReleaseNodeLeadershipWithContext, func() error {
+		batchErr := model.FlushBatchUpdates()
+		quotaDataErr := model.FlushQuotaDataCache()
+		if batchErr != nil {
+			common.SysError("batch accounting flush failed during shutdown: " + batchErr.Error())
+		}
+		if quotaDataErr != nil {
+			common.SysError("dashboard quota cache flush failed during shutdown: " + quotaDataErr.Error())
+		}
+		return errors.Join(batchErr, quotaDataErr)
+	})
+	if err != nil {
+		common.SysError("graceful shutdown did not finish before deadline: " + err.Error())
+		return
+	}
+	if err := model.CloseDB(); err != nil {
+		common.SysError("failed to close database after graceful shutdown: " + err.Error())
+	}
+}
+
+func gracefulShutdownWithLeadership(httpServer *http.Server, cancelRequests context.CancelFunc, tracker *requestTracker, cancelAfter time.Duration, total time.Duration, waitBackground func(context.Context) error, releaseLeadership func(context.Context) error, flush func() error) error {
+	shutdownDeadline := time.Now().Add(total)
+	leadershipContext, cancelLeadership := context.WithDeadline(context.Background(), shutdownDeadline)
+	defer cancelLeadership()
+	leadershipDone := make(chan error, 1)
+	go func() { leadershipDone <- releaseLeadership(leadershipContext) }()
+
+	shutdownErr := serveUntilStoppedWithBackground(httpServer, cancelRequests, tracker, cancelAfter, total, waitBackground, flush)
+	var leadershipErr error
+	select {
+	case leadershipErr = <-leadershipDone:
+	case <-leadershipContext.Done():
+		leadershipErr = fmt.Errorf("node leadership release did not finish before deadline: %w", leadershipContext.Err())
+	}
+	return errors.Join(shutdownErr, leadershipErr)
 }
 
 func InjectUmamiAnalytics() {
@@ -286,6 +693,13 @@ func InitResources() error {
 
 	// 加载环境变量
 	common.InitEnv()
+	activeHTTPRequests.setStatusFile(os.Getenv("NEW_API_DRAIN_STATUS_FILE"))
+	if !common.IsMasterNode && strings.TrimSpace(os.Getenv("SESSION_SECRET")) == "" {
+		return fmt.Errorf("SESSION_SECRET must be explicitly configured on slave nodes so sessions remain valid across colors")
+	}
+	if !common.IsMasterNode && strings.TrimSpace(os.Getenv("REDIS_CONN_STRING")) == "" {
+		return fmt.Errorf("REDIS_CONN_STRING must be configured on slave nodes so rate limits and shared caches remain consistent across colors")
+	}
 
 	logger.SetupLogger()
 
@@ -316,10 +730,12 @@ func InitResources() error {
 		common.SysError("failed to refresh pricing runtime: " + err.Error())
 	}
 	// Publish-only recovery for generations committed before process crash.
-	if n, err := service.RecoverCommittedCatalogPublications(context.Background()); err != nil {
-		common.SysError("catalog publish recovery: " + err.Error())
-	} else if n > 0 {
-		common.SysLog(fmt.Sprintf("recovered %d committed catalog generation(s)", n))
+	if common.IsMasterNode {
+		if n, err := service.RecoverCommittedCatalogPublications(context.Background()); err != nil {
+			common.SysError("catalog publish recovery: " + err.Error())
+		} else if n > 0 {
+			common.SysLog(fmt.Sprintf("recovered %d committed catalog generation(s)", n))
+		}
 	}
 
 	// 清理旧的磁盘缓存文件
@@ -337,6 +753,9 @@ func InitResources() error {
 	// Initialize Redis
 	err = common.InitRedisClient()
 	if err != nil {
+		return err
+	}
+	if err := service.InitializeNodeLeadership(); err != nil {
 		return err
 	}
 
@@ -364,4 +783,25 @@ func InitResources() error {
 	}
 
 	return nil
+}
+
+func runSchemaCheck() error {
+	if err := godotenv.Load(".env"); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("load environment: %w", err)
+	}
+	common.InitEnv()
+	if err := model.InitDBReadOnly(); err != nil {
+		return fmt.Errorf("open primary database read-only: %w", err)
+	}
+	model.LOG_DB = model.DB
+	if err := model.InitLogDBReadOnly(); err != nil {
+		_ = model.CloseDB()
+		return fmt.Errorf("open log database read-only: %w", err)
+	}
+	defer func() {
+		if err := model.CloseDB(); err != nil {
+			log.Printf("failed to close schema-check database: %v", err)
+		}
+	}()
+	return model.CheckSchemaCompatibility()
 }

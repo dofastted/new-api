@@ -63,6 +63,41 @@ func countSystemTasks(t *testing.T, taskType string) int64 {
 	return count
 }
 
+func TestStopSystemTaskWorkersCancelsAndWaits(t *testing.T) {
+	systemTaskLifecycleMu.Lock()
+	systemTaskStopping = false
+	systemTaskWorkerCancels = map[string]context.CancelFunc{}
+	systemTaskWorkers.Add(1)
+	workerContext, cancelWorker := context.WithCancel(context.Background())
+	systemTaskWorkerCancels["test-worker"] = cancelWorker
+	systemTaskLifecycleMu.Unlock()
+	t.Cleanup(func() {
+		systemTaskLifecycleMu.Lock()
+		systemTaskStopping = false
+		systemTaskWorkerCancels = map[string]context.CancelFunc{}
+		systemTaskLifecycleMu.Unlock()
+	})
+
+	workerDone := make(chan struct{})
+	go func() {
+		<-workerContext.Done()
+		close(workerDone)
+		systemTaskLifecycleMu.Lock()
+		delete(systemTaskWorkerCancels, "test-worker")
+		systemTaskLifecycleMu.Unlock()
+		systemTaskWorkers.Done()
+	}()
+
+	deadline, cancelDeadline := context.WithTimeout(context.Background(), time.Second)
+	defer cancelDeadline()
+	require.NoError(t, stopSystemTaskWorkers(deadline))
+	select {
+	case <-workerDone:
+	default:
+		require.FailNow(t, "system task worker was not cancelled")
+	}
+}
+
 func TestSystemTaskSchedulerCreatesWhenDueAndDedups(t *testing.T) {
 	truncate(t)
 

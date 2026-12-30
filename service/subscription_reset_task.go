@@ -28,7 +28,7 @@ var (
 
 func StartSubscriptionQuotaResetTask() {
 	subscriptionResetOnce.Do(func() {
-		if !common.IsMasterNode {
+		if !common.IsMasterNode && !common.NodeLeadershipEnabled() {
 			return
 		}
 		gopool.Go(func() {
@@ -37,23 +37,35 @@ func StartSubscriptionQuotaResetTask() {
 			defer ticker.Stop()
 
 			runSubscriptionQuotaResetOnce()
-			for range ticker.C {
-				runSubscriptionQuotaResetOnce()
+			for {
+				select {
+				case <-ticker.C:
+					runSubscriptionQuotaResetOnce()
+				case <-common.ShutdownSignal():
+					return
+				}
 			}
 		})
 	})
 }
 
 func runSubscriptionQuotaResetOnce() {
+	ctx, finish, ok := beginPrimaryDuty("subscription quota reset")
+	if !ok {
+		return
+	}
+	defer finish()
 	if !subscriptionResetRunning.CompareAndSwap(false, true) {
 		return
 	}
 	defer subscriptionResetRunning.Store(false)
 
-	ctx := context.Background()
 	totalReset := 0
 	totalExpired := 0
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		n, err := model.ExpireDueSubscriptions(subscriptionResetBatchSize)
 		if err != nil {
 			logger.LogWarn(ctx, fmt.Sprintf("subscription expire task failed: %v", err))
@@ -68,6 +80,9 @@ func runSubscriptionQuotaResetOnce() {
 		}
 	}
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		n, err := model.ResetDueSubscriptions(subscriptionResetBatchSize)
 		if err != nil {
 			logger.LogWarn(ctx, fmt.Sprintf("subscription quota reset task failed: %v", err))
@@ -80,6 +95,9 @@ func runSubscriptionQuotaResetOnce() {
 		if n < subscriptionResetBatchSize {
 			break
 		}
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	lastCleanup := time.Unix(subscriptionCleanupLast.Load(), 0)
 	if time.Since(lastCleanup) >= subscriptionCleanupInterval {

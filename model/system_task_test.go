@@ -89,6 +89,30 @@ func TestSystemTaskActiveKeyPreventsDuplicateActiveRun(t *testing.T) {
 	assert.Equal(t, task.TaskID, activeTask.TaskID)
 }
 
+func TestRequeueSystemTaskAfterShutdownKeepsItClaimable(t *testing.T) {
+	truncateTables(t)
+
+	task, err := CreateSystemTask(SystemTaskTypeLogCleanup, testSystemTaskPayload{TargetTimestamp: 1000}, testSystemTaskState{Processed: 4})
+	require.NoError(t, err)
+	claimedTask, claimed, err := ClaimSystemTask(task.ID, SystemTaskTypeLogCleanup, "runner-a", common.GetTimestamp()+60)
+	require.NoError(t, err)
+	require.True(t, claimed)
+
+	require.NoError(t, RequeueSystemTask(claimedTask.TaskID, "runner-a", "requeued after process shutdown"))
+
+	reloaded, err := GetSystemTaskByTaskID(task.TaskID)
+	require.NoError(t, err)
+	require.NotNil(t, reloaded)
+	assert.Equal(t, SystemTaskStatusPending, reloaded.Status)
+	require.NotNil(t, reloaded.ActiveKey)
+	assert.Equal(t, SystemTaskTypeLogCleanup, *reloaded.ActiveKey)
+	assert.Equal(t, "requeued after process shutdown", reloaded.Error)
+
+	_, claimed, err = ClaimSystemTask(task.ID, SystemTaskTypeLogCleanup, "runner-b", common.GetTimestamp()+60)
+	require.NoError(t, err)
+	assert.True(t, claimed)
+}
+
 func TestSystemTaskLockPreventsConcurrentClaim(t *testing.T) {
 	truncateTables(t)
 
@@ -111,6 +135,40 @@ func TestSystemTaskLockPreventsConcurrentClaim(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, reloadedSecond)
 	assert.Equal(t, SystemTaskStatusPending, reloadedSecond.Status)
+}
+
+func TestNodeLeadershipLeaseAllowsOnlyOneOwnerAndHandsOver(t *testing.T) {
+	truncateTables(t)
+	now := common.GetTimestamp()
+
+	acquired, err := AcquireNodeLeadership("node-a", now, now+30)
+	require.NoError(t, err)
+	require.True(t, acquired)
+
+	acquired, err = AcquireNodeLeadership("node-b", now, now+30)
+	require.NoError(t, err)
+	require.False(t, acquired)
+
+	require.NoError(t, ReleaseNodeLeadership("node-a"))
+	acquired, err = AcquireNodeLeadership("node-b", now+1, now+31)
+	require.NoError(t, err)
+	require.True(t, acquired)
+
+	var lock SystemTaskLock
+	require.NoError(t, DB.Where("type = ?", NodeLeadershipLeaseType).First(&lock).Error)
+	assert.Equal(t, "node-b", lock.LockedBy)
+}
+
+func TestNodeLeadershipLeaseCanReplaceAnExpiredOwner(t *testing.T) {
+	truncateTables(t)
+	now := common.GetTimestamp()
+
+	acquired, err := AcquireNodeLeadership("node-a", now, now-1)
+	require.NoError(t, err)
+	require.True(t, acquired)
+	acquired, err = AcquireNodeLeadership("node-b", now, now+30)
+	require.NoError(t, err)
+	require.True(t, acquired)
 }
 
 func TestExpiredSystemTaskLockFailsOldRunAndClaimsLegacyPendingRun(t *testing.T) {

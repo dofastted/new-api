@@ -2,6 +2,7 @@ package model
 
 import (
 	"errors"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 
@@ -24,6 +25,7 @@ const (
 	SystemTaskTypeOfficialPricingSync = "official_pricing_sync" // legacy history only
 	SystemTaskTypeCatalogSync         = "catalog_sync"
 	SystemTaskTypeQuotaDataRebuild    = "quota_data_rebuild"
+	NodeLeadershipLeaseType           = "newapi_primary_leader"
 )
 
 var ErrSystemTaskLockLost = errors.New("system task lock lost")
@@ -366,6 +368,9 @@ func ExpireStaleSystemTaskLocks(now int64) error {
 		return err
 	}
 	for _, lock := range locks {
+		if lock.Type == NodeLeadershipLeaseType {
+			continue
+		}
 		if err := MarkSystemTaskLeaseExpired(lock.TaskID); err != nil {
 			return err
 		}
@@ -381,6 +386,68 @@ func ExpireStaleSystemTaskLocks(now int64) error {
 func ReleaseSystemTaskLock(taskID string, lockedBy string) error {
 	result := DB.Where("task_id = ? AND locked_by = ?", taskID, lockedBy).Delete(&SystemTaskLock{})
 	return result.Error
+}
+
+// AcquireNodeLeadership uses the same row-level database lease mechanism as
+// system tasks, with a dedicated type so task expiration cannot revoke or
+// mutate the node lease.
+func AcquireNodeLeadership(nodeID string, now int64, leaseUntil int64) (bool, error) {
+	if nodeID == "" {
+		return false, errors.New("node leadership requires a node id")
+	}
+	var existing SystemTaskLock
+	if err := DB.Where("type = ?", NodeLeadershipLeaseType).First(&existing).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			lock := &SystemTaskLock{
+				Type:        NodeLeadershipLeaseType,
+				TaskID:      NodeLeadershipLeaseType,
+				LockedBy:    nodeID,
+				LockedUntil: leaseUntil,
+				UpdatedAt:   now,
+			}
+			if createErr := DB.Create(lock).Error; createErr == nil {
+				return true, nil
+			} else if !isDuplicateKeyError(createErr) {
+				return false, createErr
+			}
+			if reloadErr := DB.Where("type = ?", NodeLeadershipLeaseType).First(&existing).Error; reloadErr != nil {
+				if errors.Is(reloadErr, gorm.ErrRecordNotFound) {
+					return false, nil
+				}
+				return false, reloadErr
+			}
+		} else {
+			return false, err
+		}
+	}
+	if existing.LockedBy == nodeID && existing.LockedUntil >= now {
+		result := DB.Model(&SystemTaskLock{}).
+			Where("type = ? AND locked_by = ?", NodeLeadershipLeaseType, nodeID).
+			Updates(map[string]any{"locked_until": leaseUntil, "updated_at": now})
+		return result.RowsAffected == 1, result.Error
+	}
+	if existing.LockedUntil >= now {
+		return false, nil
+	}
+
+	result := DB.Model(&SystemTaskLock{}).
+		Where("type = ? AND locked_until < ?", NodeLeadershipLeaseType, now).
+		Updates(map[string]any{
+			"task_id":      NodeLeadershipLeaseType,
+			"locked_by":    nodeID,
+			"locked_until": leaseUntil,
+			"updated_at":   now,
+		})
+	return result.RowsAffected == 1, result.Error
+}
+
+func isDuplicateKeyError(err error) bool {
+	return strings.Contains(strings.ToLower(err.Error()), "duplicate") ||
+		strings.Contains(strings.ToLower(err.Error()), "unique constraint")
+}
+
+func ReleaseNodeLeadership(nodeID string) error {
+	return DB.Where("type = ? AND locked_by = ?", NodeLeadershipLeaseType, nodeID).Delete(&SystemTaskLock{}).Error
 }
 
 func FinishSystemTask(taskID string, lockedBy string, status SystemTaskStatus, resultPayload any, errorMessage string) error {
@@ -406,6 +473,36 @@ func FinishSystemTask(taskID string, lockedBy string, status SystemTaskStatus, r
 		return ErrSystemTaskLockLost
 	}
 	return ReleaseSystemTaskLock(taskID, lockedBy)
+}
+
+// RequeueSystemTask returns a task interrupted by process shutdown to the
+// pending queue. A task that already finished successfully is left untouched.
+// Keeping the row and state allows the next leader to continue from its last
+// checkpoint instead of treating a bounded shutdown as a terminal failure.
+func RequeueSystemTask(taskID string, lockedBy string, errorMessage string) error {
+	now := common.GetTimestamp()
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var task SystemTask
+		err := tx.Where("task_id = ? AND locked_by = ? AND status IN ?", taskID, lockedBy,
+			[]SystemTaskStatus{SystemTaskStatusRunning, SystemTaskStatusFailed}).First(&task).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+
+		if err := tx.Model(&SystemTask{}).Where("task_id = ?", taskID).Updates(map[string]any{
+			"status":     SystemTaskStatusPending,
+			"active_key": task.Type,
+			"locked_by":  "",
+			"error":      errorMessage,
+			"updated_at": now,
+		}).Error; err != nil {
+			return err
+		}
+		return tx.Where("task_id = ? AND locked_by = ?", taskID, lockedBy).Delete(&SystemTaskLock{}).Error
+	})
 }
 
 // ForceFailSystemTask terminates a pending/running task without requiring the

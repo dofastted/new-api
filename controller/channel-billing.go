@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -503,12 +504,15 @@ func UpdateChannelBalance(c *gin.Context) {
 	})
 }
 
-func updateAllChannelsBalance() error {
+func updateAllChannelsBalance(ctx context.Context) error {
 	channels, err := model.GetAllChannels(0, 0, true, false)
 	if err != nil {
 		return err
 	}
 	for _, channel := range channels {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if channel.Status != common.ChannelStatusEnabled {
 			continue
 		}
@@ -523,19 +527,28 @@ func updateAllChannelsBalance() error {
 		if err != nil {
 			continue
 		} else {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			// err is nil & balance <= 0 means quota is used up
 			if balance <= 0 {
 				service.DisableChannel(*types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, "", channel.GetAutoBan()), "余额不足")
 			}
 		}
-		time.Sleep(common.RequestInterval)
+		timer := time.NewTimer(common.RequestInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 	return nil
 }
 
 func UpdateAllChannelsBalance(c *gin.Context) {
 	// TODO: make it async
-	err := updateAllChannelsBalance()
+	err := updateAllChannelsBalance(context.Background())
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -549,9 +562,18 @@ func UpdateAllChannelsBalance(c *gin.Context) {
 
 func AutomaticallyUpdateChannels(frequency int) {
 	for {
-		time.Sleep(time.Duration(frequency) * time.Minute)
-		common.SysLog("updating all channels")
-		_ = updateAllChannelsBalance()
-		common.SysLog("channels update done")
+		select {
+		case <-time.After(time.Duration(frequency) * time.Minute):
+			ctx, finish, ok := service.BeginPrimaryDuty("channel balance update")
+			if !ok {
+				continue
+			}
+			common.SysLog("updating all channels")
+			_ = updateAllChannelsBalance(ctx)
+			finish()
+			common.SysLog("channels update done")
+		case <-common.ShutdownSignal():
+			return
+		}
 	}
 }

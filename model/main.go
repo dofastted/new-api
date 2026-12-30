@@ -83,6 +83,11 @@ func CheckSetup() {
 		// No setup record exists, check if we have a root user
 		if RootUserExists() {
 			common.SysLog("system is not initialized, but root user exists")
+			if !common.IsMasterNode {
+				common.SysLog("slave node will not create the setup record")
+				constant.Setup = true
+				return
+			}
 			// Create setup record
 			newSetup := Setup{
 				Version:       common.Version,
@@ -267,8 +272,35 @@ func migrateDB() error {
 	if err := migrateTokenModelLimitsToText(); err != nil {
 		return err
 	}
+	err := DB.AutoMigrate(primaryMigrationModels()...)
+	if err != nil {
+		return err
+	}
+	for _, foundation := range CatalogFoundationModels() {
+		if err := DB.AutoMigrate(foundation); err != nil {
+			return err
+		}
+	}
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		if err := ensureSubscriptionPlanTableSQLite(); err != nil {
+			return err
+		}
+	} else {
+		if err := DB.AutoMigrate(&SubscriptionPlan{}); err != nil {
+			return err
+		}
+	}
+	if err := EnsureProviderGroupsSeededFromLegacy(); err != nil {
+		return err
+	}
+	if err := EnsureCatalogFoundation(); err != nil {
+		return err
+	}
+	return nil
+}
 
-	err := DB.AutoMigrate(
+func primaryMigrationModels() []any {
+	return []any{
 		&Channel{},
 		&ChannelEndpoint{},
 		&Token{},
@@ -305,31 +337,8 @@ func migrateDB() error {
 		&OfficialModelPrice{},
 		&ModelPricingOverride{},
 		&RiskEvent{},
-	)
-	if err != nil {
-		return err
+		&SubscriptionPlan{},
 	}
-	for _, foundation := range CatalogFoundationModels() {
-		if err := DB.AutoMigrate(foundation); err != nil {
-			return err
-		}
-	}
-	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
-		if err := ensureSubscriptionPlanTableSQLite(); err != nil {
-			return err
-		}
-	} else {
-		if err := DB.AutoMigrate(&SubscriptionPlan{}); err != nil {
-			return err
-		}
-	}
-	if err := EnsureProviderGroupsSeededFromLegacy(); err != nil {
-		return err
-	}
-	if err := EnsureCatalogFoundation(); err != nil {
-		return err
-	}
-	return nil
 }
 
 func migrateDBFast() error {

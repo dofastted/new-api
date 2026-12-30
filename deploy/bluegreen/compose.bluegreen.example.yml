@@ -1,0 +1,28 @@
+# Copy this example to a private host directory and add the service-specific
+# volumes and runtime environment required by the deployment.
+services:
+  newapi-app:
+    image: ${NEW_API_IMAGE:?set NEW_API_IMAGE for the selected release}
+    env_file:
+      - ${BG_RUNTIME_ENV_FILE:?set BG_RUNTIME_ENV_FILE to a private env file}
+    environment:
+      PORT: "3000"
+      NODE_TYPE: "slave"
+      NEW_API_LEADER_ELECTION: "true"
+      NEW_API_LEADER_WAIT_FOR_HANDOVER: "true"
+      NEW_API_LEADER_ACTIVATION_FILE: "/run/newapi-bluegreen/leader-active"
+      SQL_MAX_IDLE_CONNS: "5"
+      SQL_MAX_OPEN_CONNS: "20"
+      SHUTDOWN_CANCEL_AFTER_SECONDS: "4"
+      SHUTDOWN_TIMEOUT_SECONDS: "9"
+      SHUTDOWN_FLUSH_RESERVE_SECONDS: "2"
+      # The blue-green script overrides this with a per-color path.
+      NEW_API_DRAIN_STATUS_FILE: "/run/newapi-drain/drain.status"
+    volumes:
+      # The leader gate is readable by New API. The state and lock directory is
+      # intentionally not mounted into the container.
+      - ${BG_LEADER_DIR:?set BG_LEADER_DIR}:/run/newapi-bluegreen:ro
+      # Only the status directory is writable by New API.
+      - ${BG_DRAIN_STATUS_DIR:?set BG_DRAIN_STATUS_DIR}:/run/newapi-drain:rw
+    stop_grace_period: 12s
+    restart: "no"
