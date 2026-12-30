@@ -123,6 +123,10 @@ cat >"$BIN/curl" <<'CURL'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 url=${@: -1}
+write_status=0
+for argument in "$@"; do
+  [[ $argument == -w ]] && write_status=1
+done
 port=$(sed -nE 's/.*:([0-9]+)\/.*$/\1/p' <<<"$url")
 if [[ -n ${FAKE_HEALTH_FAIL_PORT:-} && ${FAKE_HEALTH_FAIL_PORT} == "$port" ]]; then
   exit 22
@@ -146,9 +150,19 @@ if [[ $url == "$BG_TRAFFIC_URL" ]]; then
   [[ $route == 3001 ]] && color=blue || color=green
 fi
 if [[ ${FAKE_LEGACY_NO_NODE_HEADER:-0} == 1 && $color == blue ]]; then
+  if [[ ${FAKE_TRAFFIC_STATUS:-200} != 200 && $url == "${BG_TRAFFIC_URL:-}" ]]; then
+    printf 'HTTP/1.1 %s Found\r\nLocation: https://traffic.test/status\r\n\r\n' "$FAKE_TRAFFIC_STATUS"
+    if [[ $write_status == 1 ]]; then
+      printf '%s\n' "$FAKE_TRAFFIC_STATUS"
+    fi
+    exit 0
+  fi
   printf 'HTTP/1.1 200 OK\r\n\r\n'
 else
   printf 'HTTP/1.1 200 OK\r\nX-New-API-Node: newapi-%s\r\nX-New-API-Leader: %s\r\n\r\n' "$color" "$leader"
+fi
+if [[ $write_status == 1 ]]; then
+  printf '200\n'
 fi
 CURL
 
@@ -421,6 +435,21 @@ if grep -q '^rm old$\|^compose old ' "$FAKE_DOCKER_LOG"; then
   echo 'stopped legacy rollback deleted or recreated the old container' >&2
   exit 1
 fi
+
+# A legacy traffic probe must reject redirects. curl --fail accepts a 3xx
+# response, so checking only the command exit status can claim that Nginx
+# reached the legacy backend when it actually reached a redirect endpoint.
+reset_fake_environment
+run deploy legacy-redirect
+run switch green
+export FAKE_LEGACY_NO_NODE_HEADER=1 FAKE_TRAFFIC_STATUS=301
+if run rollback-legacy blue >/dev/null 2>&1; then
+  echo 'legacy traffic redirect was accepted as a successful probe' >&2
+  exit 1
+fi
+unset FAKE_LEGACY_NO_NODE_HEADER FAKE_TRAFFIC_STATUS
+grep -q '^active_color=green$' "$BG_STATE_DIR/state"
+reset_fake_environment
 
 run deploy v2
 export FAKE_TIME_WAIT_PORT=3001
