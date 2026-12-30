@@ -596,12 +596,29 @@ func serveUntilStoppedWithBackground(httpServer *http.Server, cancelRequests con
 }
 
 func gracefulShutdown(httpServer *http.Server, cancelRequests context.CancelFunc) {
+	shutdownStarted := time.Now()
+	cancelAfter, total := shutdownDurations()
+	shutdownDeadline := shutdownStarted.Add(total)
 	activeHTTPRequests.beginDrain()
 	common.BeginShutdown()
-	service.ReleaseNodeLeadership()
+	leadershipContext, cancelLeadership := context.WithDeadline(context.Background(), shutdownDeadline)
+	if err := service.ReleaseNodeLeadershipWithContext(leadershipContext); err != nil {
+		common.SysError("node leadership release did not finish before deadline: " + err.Error())
+	}
+	cancelLeadership()
 
-	cancelAfter, total := shutdownDurations()
-	err := serveUntilStoppedWithBackground(httpServer, cancelRequests, activeHTTPRequests, cancelAfter, total, service.WaitForSystemTasks, func() error {
+	remainingTotal := time.Until(shutdownDeadline)
+	if remainingTotal <= 0 {
+		remainingTotal = time.Millisecond
+	}
+	remainingCancelAfter := cancelAfter - time.Since(shutdownStarted)
+	if remainingCancelAfter < 0 {
+		remainingCancelAfter = 0
+	}
+	if remainingCancelAfter >= remainingTotal {
+		remainingCancelAfter = remainingTotal / 2
+	}
+	err := serveUntilStoppedWithBackground(httpServer, cancelRequests, activeHTTPRequests, remainingCancelAfter, remainingTotal, service.WaitForSystemTasks, func() error {
 		batchErr := model.FlushBatchUpdates()
 		quotaDataErr := model.FlushQuotaDataCache()
 		if batchErr != nil {

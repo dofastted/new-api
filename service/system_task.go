@@ -129,9 +129,13 @@ type LogCleanupResult struct {
 }
 
 var (
-	systemTaskRunnerOnce sync.Once
-	systemTaskRunnerDone chan struct{}
-	systemTaskWorkers    sync.WaitGroup
+	systemTaskRunnerOnce     sync.Once
+	systemTaskRunnerDone     chan struct{}
+	systemTaskWorkers        sync.WaitGroup
+	systemTaskLifecycleMu    sync.Mutex
+	systemTaskStopping       bool
+	systemTaskWorkerCancels  = map[string]context.CancelFunc{}
+	systemTaskWorkerSequence uint64
 	// systemTaskWakeup signals the runner to check for runnable tasks
 	// immediately instead of waiting for the idle poll. Buffered so a signal
 	// raised while the runner is busy is not lost and is handled on the next loop.
@@ -166,7 +170,7 @@ func StartSystemTaskRunner() {
 			var lastScheduler time.Time
 			var lastStaleLockCleanup time.Time
 			runPass := func() {
-				if !common.IsLeaderNode() {
+				if !systemTaskExecutionAllowed() {
 					return
 				}
 				// The scheduler/stale-lock pass is throttled independently of the
@@ -198,6 +202,50 @@ func StartSystemTaskRunner() {
 			}
 		})
 	})
+}
+
+func systemTaskExecutionAllowed() bool {
+	if !common.IsLeaderNode() {
+		return false
+	}
+	systemTaskLifecycleMu.Lock()
+	defer systemTaskLifecycleMu.Unlock()
+	return !systemTaskStopping
+}
+
+// stopSystemTaskWorkers prevents new primary work, cancels claimed handlers,
+// and waits for them to finish before the leadership lease is released.
+func stopSystemTaskWorkers(ctx context.Context) error {
+	systemTaskLifecycleMu.Lock()
+	systemTaskStopping = true
+	cancels := make([]context.CancelFunc, 0, len(systemTaskWorkerCancels))
+	for _, cancel := range systemTaskWorkerCancels {
+		cancels = append(cancels, cancel)
+	}
+	systemTaskLifecycleMu.Unlock()
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+
+	workersDone := make(chan struct{})
+	go func() {
+		systemTaskWorkers.Wait()
+		close(workersDone)
+	}()
+	select {
+	case <-workersDone:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("system task handlers did not stop before leadership handover deadline: %w", ctx.Err())
+	}
+}
+
+func resumeSystemTaskWorkers() {
+	systemTaskLifecycleMu.Lock()
+	systemTaskStopping = false
+	systemTaskLifecycleMu.Unlock()
+	notifySystemTaskRunner()
 }
 
 // WaitForSystemTasks waits for the scheduler and claimed handlers to stop
@@ -300,6 +348,11 @@ func EnqueueSystemTask(taskType string, payload any) (*model.SystemTask, bool, e
 // and dispatches each claimed task in its own goroutine so a long-running
 // handler (e.g. channel test) never blocks another type (e.g. log cleanup).
 func runSystemTaskClaimPass(runnerID string) {
+	systemTaskLifecycleMu.Lock()
+	defer systemTaskLifecycleMu.Unlock()
+	if systemTaskStopping {
+		return
+	}
 	handlers := registeredSystemTaskHandlers()
 	taskTypes := make([]string, 0, len(handlers))
 	for _, handler := range handlers {
@@ -325,10 +378,19 @@ func runSystemTaskClaimPass(runnerID string) {
 		}
 		dispatchHandler := handler
 		dispatchTask := claimedTask
+		systemTaskWorkerSequence++
+		workerID := fmt.Sprintf("%s-%d", dispatchTask.TaskID, systemTaskWorkerSequence)
+		workerContext, cancelWorker := context.WithCancel(context.Background())
+		systemTaskWorkerCancels[workerID] = cancelWorker
 		systemTaskWorkers.Add(1)
 		gopool.Go(func() {
 			defer systemTaskWorkers.Done()
-			runWithLeaseHeartbeat(dispatchTask, runnerID, func(ctx context.Context) {
+			defer func() {
+				systemTaskLifecycleMu.Lock()
+				delete(systemTaskWorkerCancels, workerID)
+				systemTaskLifecycleMu.Unlock()
+			}()
+			runWithLeaseHeartbeat(workerContext, cancelWorker, dispatchTask, runnerID, func(ctx context.Context) {
 				dispatchHandler.Run(ctx, dispatchTask, runnerID)
 			})
 		})
@@ -384,8 +446,7 @@ func runSystemTaskScheduler() {
 // runWithLeaseHeartbeat renews the per-type lock on a background ticker while
 // fn runs. The TTL is a crash-detection window, not a task time limit: an
 // arbitrarily long handler stays alive as long as the heartbeat succeeds.
-func runWithLeaseHeartbeat(task *model.SystemTask, runnerID string, fn func(ctx context.Context)) {
-	ctx, cancel := context.WithCancel(context.Background())
+func runWithLeaseHeartbeat(ctx context.Context, cancel context.CancelFunc, task *model.SystemTask, runnerID string, fn func(ctx context.Context)) {
 	defer cancel()
 
 	interval := systemTaskLockTTL / 3
@@ -420,9 +481,13 @@ func runWithLeaseHeartbeat(task *model.SystemTask, runnerID string, fn func(ctx 
 	}()
 
 	fn(ctx)
-	if common.ShutdownRequested() {
-		if err := model.RequeueSystemTask(task.TaskID, runnerID, "requeued after process shutdown"); err != nil {
-			logger.LogWarn(context.Background(), fmt.Sprintf("system task %s could not be requeued after shutdown: %v", task.TaskID, err))
+	if ctx.Err() != nil {
+		requeueReason := "requeued after primary leadership release"
+		if common.ShutdownRequested() {
+			requeueReason = "requeued after process shutdown"
+		}
+		if err := model.RequeueSystemTask(task.TaskID, runnerID, requeueReason); err != nil {
+			logger.LogWarn(context.Background(), fmt.Sprintf("system task %s could not be requeued: %v", task.TaskID, err))
 		}
 	}
 	close(done)

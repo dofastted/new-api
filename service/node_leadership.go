@@ -21,6 +21,7 @@ const (
 )
 
 var nodeLeadershipOnce sync.Once
+var nodeLeadershipReleaseMu sync.Mutex
 
 // InitializeNodeLeadership acquires the primary lease synchronously before
 // any scheduled primary work starts, then renews it until shutdown.
@@ -75,22 +76,50 @@ func acquireNodeLeadership(nodeID string) bool {
 		return false
 	}
 	common.SetNodeLeader(acquired)
+	if acquired {
+		resumeSystemTaskWorkers()
+	}
 	return acquired
 }
 
 // ReleaseNodeLeadership relinquishes the lease before the database is closed
 // so a replacement process can take over without waiting for lease expiry.
 func ReleaseNodeLeadership() {
+	timeoutSeconds := common.GetEnvOrDefault("SHUTDOWN_TIMEOUT_SECONDS", 9)
+	if timeoutSeconds <= 0 {
+		timeoutSeconds = 9
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSeconds)*time.Second)
+	defer cancel()
+	if err := ReleaseNodeLeadershipWithContext(ctx); err != nil {
+		logger.LogWarn(context.Background(), fmt.Sprintf("node leadership release did not complete: %v", err))
+	}
+}
+
+// ReleaseNodeLeadershipWithContext stops primary work before relinquishing the
+// database lease. The caller owns the deadline shared with shutdown or a
+// blue-green handover.
+func ReleaseNodeLeadershipWithContext(ctx context.Context) error {
 	if !common.NodeLeadershipEnabled() {
-		return
+		return nil
+	}
+	nodeLeadershipReleaseMu.Lock()
+	defer nodeLeadershipReleaseMu.Unlock()
+	if !common.IsLeaderNode() && !systemTaskExecutionAllowed() {
+		return nil
+	}
+	if err := stopSystemTaskWorkers(ctx); err != nil {
+		return err
 	}
 	nodeID := strings.TrimSpace(common.NodeName)
 	if nodeID != "" {
 		if err := model.ReleaseNodeLeadership(nodeID); err != nil {
 			logger.LogWarn(context.Background(), fmt.Sprintf("node leadership lease release failed: %v", err))
+			return err
 		}
 	}
 	common.SetNodeLeader(false)
+	return nil
 }
 
 func runNodeLeadershipLease(nodeID string) {
