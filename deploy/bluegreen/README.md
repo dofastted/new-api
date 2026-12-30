@@ -24,8 +24,10 @@ environment file stay outside the public repository.
    Enable `NEW_API_LEADER_ELECTION`. Mount only the leader gate directory
    read-only at `/run/newapi-bluegreen` and mount the separate drain status
    directory read-write at `/run/newapi-drain`. The script state and lock
-   directory must not be mounted into New API. The gate stays absent until the
-   first legacy master has stopped.
+   directory must not be mounted into New API. A stopped-legacy rollback
+   removes the gate so the active blue-green process releases its primary
+   lease before the original legacy master starts. The gate is restored if
+   the handover cannot complete.
 4. Set `NODE_TYPE=master` only on the existing color. The candidate always
    receives `NODE_TYPE=slave` from the script. The slave serves normal HTTP
    billing traffic and therefore still needs the shared database and Redis.
@@ -119,11 +121,15 @@ repeat.
 
 `rollback` handles the recorded legacy container separately. If it is still
 running, the script switches to it directly and then drains the blue-green
-instance. If it is stopped, the active blue-green instance must exit first,
-then the original legacy container is started with its original configuration.
-The script never deletes or recreates that container. A stopped-legacy rollback
-has a bounded handover interval while the new primary releases its lease. It
-does not run a migration.
+instance. If it is stopped, the script first removes the leader gate and waits
+for the serving blue-green process to report `X-New-API-Leader: false`. The
+legacy master then starts while traffic still uses the blue-green process. The
+script runs the legacy health and smoke checks, reloads Nginx, verifies a
+successful response without `X-New-API-Node`, and only then sends the serving
+traffic to legacy. It drains and stops the blue-green process after the route
+has moved. The script never deletes or recreates the legacy container. A
+handover failure restores the include and the leader gate while traffic stays
+on the blue-green process. It does not run a migration.
 
 The long blue-green drain happens before TERM and can use up to
 `BG_DRAIN_TIMEOUT`, which defaults to 900 seconds. After TERM, New API uses a
@@ -144,7 +150,9 @@ drain, which leaves rollback available.
 For a legacy master whose shutdown does not flush the five-second batch window,
 keep `BG_INITIAL_LEGACY_ACTIVE=yes` and set `BG_LEGACY_FLUSH_WAIT` above the
 configured batch interval. The first cutover waits this period before sending
-TERM and activates the leader gate only after the legacy color has stopped.
+TERM. A stopped-legacy rollback releases the blue-green lease through the
+leader gate before starting the original master, then restores the gate if the
+handover is aborted.
 
 `SHUTDOWN_TIMEOUT_SECONDS` applies to ordinary TERM handling. It does not
 shorten the blue-green pre-TERM drain. Keep the private runtime environment,
@@ -163,9 +171,9 @@ point before finalizing state.
 `BG_TRAFFIC_URL`, `BG_VERIFY_TRAFFIC_COMMAND`, or
 `BG_VERIFY_LEGACY_TRAFFIC_COMMAND` is required. New colors are verified with a
 request through the New API Nginx entry point and the expected
-`X-New-API-Node` value. The legacy path does not require a New API response
-header. It checks that the active private include names the legacy port and
-that a request through `BG_TRAFFIC_URL` succeeds. A private
+`X-New-API-Node` value. Legacy verification requires `BG_TRAFFIC_URL`, a
+successful response, and no `X-New-API-Node` response header. The active
+private include must select the legacy port as well. A private
 `BG_VERIFY_LEGACY_TRAFFIC_COMMAND` can add a legacy-specific response check.
 Direct health checks alone do not prove that Nginx reloaded the new include.
 
@@ -176,6 +184,21 @@ mounted into the application. The leader gate is read-only, and the script
 state and lock directory remain outside the container. The status writer
 updates the file atomically on a 500 millisecond timer. A status read failure
 or stale timestamp keeps the old instance in the pre-TERM drain phase.
+
+## HTTP/2 client note
+
+The WSL rehearsal found a client-specific behavior in httpx 0.28.1 with
+`http2=True`. During a normal Nginx GOAWAY, httpcore can raise
+`RemoteProtocolError` to a stream that had already been accepted. The observed
+stream IDs were within the GOAWAY `last_stream_id`. Concurrent curl HTTP/2,
+Go `net/http`, and Node `http2` requests completed through ten reloads with no
+failures, and HTTP/1.1 httpx requests also completed without failures.
+
+httpx keeps HTTP/2 disabled by default. Users that explicitly enable
+`http2=True` can see this client exception during a reload and should retry the
+request according to their client policy. The server-side drain and reload
+path does not treat this client behavior as proof that an accepted stream was
+lost.
 
 ## Resource guardrails
 

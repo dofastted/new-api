@@ -57,6 +57,10 @@ func leaderActivationReady() bool {
 	return activationFile != "" && fileExists(activationFile)
 }
 
+func shouldReleaseNodeLeadership() bool {
+	return common.NodeLeadershipEnabled() && !common.IsMasterNode && !leaderActivationReady()
+}
+
 func fileExists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
@@ -99,8 +103,8 @@ func runNodeLeadershipLease(nodeID string) {
 				ReleaseNodeLeadership()
 				return
 			}
-			if !leaderActivationReady() {
-				common.SetNodeLeader(false)
+			if shouldReleaseNodeLeadership() {
+				ReleaseNodeLeadership()
 				continue
 			}
 			acquireNodeLeadership(nodeID)

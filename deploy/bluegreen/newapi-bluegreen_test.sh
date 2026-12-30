@@ -106,6 +106,10 @@ fi
 color=unknown
 [[ $port == 3001 ]] && color=blue
 [[ $port == 3002 ]] && color=green
+leader=true
+if [[ ${FAKE_LEADER_RELEASE_COLOR:-} == "$color" && -n ${BG_LEADER_GATE_FILE:-} && ! -e $BG_LEADER_GATE_FILE ]]; then
+  leader=false
+fi
 if [[ $url == "$BG_TRAFFIC_URL" ]]; then
   route=$(sed -nE 's/.*:([0-9]+);/\1/p' "$BG_NGINX_INCLUDE")
   [[ $route == 3001 ]] && color=blue || color=green
@@ -113,7 +117,7 @@ fi
 if [[ ${FAKE_LEGACY_NO_NODE_HEADER:-0} == 1 && $color == blue ]]; then
   printf 'HTTP/1.1 200 OK\r\n\r\n'
 else
-  printf 'HTTP/1.1 200 OK\r\nX-New-API-Node: newapi-%s\r\nX-New-API-Leader: true\r\n\r\n' "$color"
+  printf 'HTTP/1.1 200 OK\r\nX-New-API-Node: newapi-%s\r\nX-New-API-Leader: %s\r\n\r\n' "$color" "$leader"
 fi
 CURL
 
@@ -176,6 +180,8 @@ export BG_HEALTH_TIMEOUT=2
 export BG_DRAIN_STABLE_SECONDS=1
 export BG_STOP_TIMEOUT=2
 export BG_DRAIN_TIMEOUT=2
+export BG_LEADER_WAIT_TIMEOUT=2
+export BG_LEADER_GATE_FILE="$ROOT/state/leader-active"
 export BG_NGINX_TEST_COMMAND=true
 export BG_NGINX_RELOAD_COMMAND=true
 export BG_LEADER_ELECTION=0
@@ -223,10 +229,22 @@ fi
 run deploy legacy-stopped
 run switch green
 export FAKE_LEGACY_NO_NODE_HEADER=1
+export BG_LEADER_ELECTION=1 FAKE_LEADER_RELEASE_COLOR=green BG_DRAIN_STATUS_MAX_AGE=10
+printf 'ready=true\nactive=1\ndraining=true\nupdated_unix_seconds=%s\n' "$(date +%s)" >"$BG_DRAIN_STATUS_DIR/drain-green.status"
+sed 's/^green_drain_status=.*/green_drain_status=supported/' "$BG_STATE_DIR/state" >"$BG_STATE_DIR/state.next"
+mv "$BG_STATE_DIR/state.next" "$BG_STATE_DIR/state"
+(
+  while ! grep -q ':3001;' "$BG_NGINX_INCLUDE"; do sleep 0.1; done
+  printf 'ready=true\nactive=0\ndraining=true\nupdated_unix_seconds=%s\n' "$(date +%s)" >"$BG_DRAIN_STATUS_DIR/drain-green.status"
+) &
+handover_release_pid=$!
 if ! run rollback blue >/dev/null 2>&1; then
-  echo 'stopped legacy rollback failed' >&2
+  kill "$handover_release_pid" 2>/dev/null || true
+  wait "$handover_release_pid" || true
+  echo 'stopped legacy rollback failed while traffic was active' >&2
   exit 1
 fi
+wait "$handover_release_pid"
 unset FAKE_LEGACY_NO_NODE_HEADER
 grep -q '^active_color=blue$' "$BG_STATE_DIR/state"
 grep -q '^legacy_active=yes$' "$BG_STATE_DIR/state"
@@ -402,8 +420,10 @@ mv "$BG_STATE_DIR/state.next" "$BG_STATE_DIR/state"
 run switch green >/tmp/newapi-bluegreen-switch.log 2>&1 &
 switch_pid=$!
 sleep 1
+export FAKE_LEGACY_NO_NODE_HEADER=1
 run rollback
 wait "$switch_pid" || true
+unset FAKE_LEGACY_NO_NODE_HEADER
 
 grep -q '^active_color=blue$' "$BG_STATE_DIR/state"
 grep -q '^candidate_color=$' "$BG_STATE_DIR/state"
