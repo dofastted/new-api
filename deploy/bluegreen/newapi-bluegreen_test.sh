@@ -17,7 +17,9 @@ shift || true
 
 if [[ $command == image && ${1:-} == inspect ]]; then
   image=${@: -1}
-  [[ $image != bad ]]
+  if [[ $image == bad ]]; then
+    exit 1
+  fi
   printf 'id-%s\n' "$image"
   exit 0
 fi
@@ -31,7 +33,9 @@ if [[ $command == inspect ]]; then
       *) target=$1; shift ;;
     esac
   done
-  [[ -f "$root/$target" ]]
+  if [[ ! -f "$root/$target" ]]; then
+    exit 1
+  fi
   source "$root/$target"
   [[ -n $format ]] || exit 0
   case "$format" in
@@ -67,7 +71,9 @@ case $command in
       esac
       shift
     done
-    [[ -n $target && -f "$root/$target" ]]
+    if [[ -z $target || ! -f "$root/$target" ]]; then
+      exit 1
+    fi
     source "$root/$target"
     [[ -n $policy ]] && restart_policy=$policy
     printf 'configured_image=%q\nrunning=%q\nimage_id=%q\nnode_name=%q\nrestart_policy=%q\n' "$configured_image" "$running" "$image_id" "$node_name" "${restart_policy:-no}" >"$root/$target"
@@ -81,7 +87,9 @@ case $command in
     ;;
   compose)
     if [[ $* == *'run --rm --no-deps'* ]]; then
-      [[ ${NEW_API_IMAGE:-} != bad ]]
+      if [[ ${NEW_API_IMAGE:-} == bad ]]; then
+        exit 1
+      fi
       exit 0
     fi
     target=
@@ -98,7 +106,9 @@ case $command in
         shift
       fi
     done
-    [[ -n $target ]]
+    if [[ -z $target ]]; then
+      exit 1
+    fi
     printf 'compose %s %s\n' "$target" "$image" >>"${FAKE_DOCKER_LOG:-/dev/null}"
     printf 'configured_image=%q\nrunning=true\nimage_id=%q\nnode_name=%q\nrestart_policy=no\n' "$image" "id-$image" "$node_name" >"$root/$target"
     echo fake-container
@@ -261,6 +271,10 @@ if run rollback blue >/dev/null 2>&1; then
 fi
 grep -q '^active_color=green$' "$BG_STATE_DIR/state"
 grep -q '^pending_phase=$' "$BG_STATE_DIR/state"
+if [[ $(sed -nE 's/^restart_policy=//p' "$ROOT/docker/old") != no ]]; then
+  echo 'aborted legacy handover restored the old restart policy' >&2
+  exit 1
+fi
 [[ $(sed -nE 's/.*:([0-9]+);/\1/p' "$BG_NGINX_INCLUDE") == 3002 ]]
 [[ -e $BG_LEADER_GATE_FILE ]]
 
@@ -316,6 +330,10 @@ if run rollback blue >/dev/null 2>&1; then
 fi
 unset BG_TEST_KILL_SCRIPT_SIGNAL BG_TEST_KILL_PHASE
 grep -q '^pending_phase=legacy_started$' "$BG_STATE_DIR/state"
+if [[ $(sed -nE 's/^restart_policy=//p' "$ROOT/docker/old") != no ]]; then
+  echo 'legacy_started abort restored the old restart policy' >&2
+  exit 1
+fi
 if run switch >/dev/null 2>&1; then
   echo 'legacy_started recovery unexpectedly selected a candidate' >&2
   exit 1

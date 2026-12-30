@@ -343,7 +343,10 @@ run_schema_check() {
   docker compose "${COMPOSE_ARGS[@]}" run --rm --no-deps \
     -e NEW_API_SCHEMA_CHECK=true -e NODE_TYPE=slave \
     -e SHUTDOWN_TIMEOUT_SECONDS="$BG_SHUTDOWN_TIMEOUT_SECONDS" \
-    -e SHUTDOWN_CANCEL_AFTER_SECONDS="$BG_SHUTDOWN_CANCEL_AFTER_SECONDS" "$BG_SERVICE"
+    -e SHUTDOWN_CANCEL_AFTER_SECONDS="$BG_SHUTDOWN_CANCEL_AFTER_SECONDS" "$BG_SERVICE" || {
+      log "schema compatibility check failed for $image"
+      return 1
+    }
 }
 
 start_container() {
@@ -802,7 +805,6 @@ abort_legacy_handover() {
     log "legacy container did not stop during handover abort: $legacy_container"
     return 1
   fi
-  set_container_restart_policy "$legacy_container" "${LEGACY_RESTART_POLICY:-no}"
   if ! restore_leader_gate "$old_color" "$old_port"; then
     log "active blue-green instance did not reacquire the primary lease after handover abort: $old_color"
     return 1

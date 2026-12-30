@@ -158,6 +158,12 @@ When a process loses the primary lease, the system-task runner stops claiming
 new primary work, cancels claimed handlers, waits for them to finish, and only
 then reports that the lease was released. A task cancelled during a handover
 is requeued for the next primary node.
+Subscription reset, Codex credential refresh, and channel balance detection use
+the same primary-duty gate. They stop accepting new rounds when handover
+starts, cancel the current round, and keep the lease until the round has
+finished or the handover deadline is reached. A failed handover leaves the
+serving process primary and reopens the duty gate after the in-flight work
+finishes.
 The example Compose file gives Docker a twelve-second stop grace period so the
 application deadline has a small external margin. The script uses the same
 four, two, nine, and twelve-second application values.
