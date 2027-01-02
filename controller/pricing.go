@@ -18,15 +18,22 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
 
 	filtered := make([]model.Pricing, 0, len(pricing))
 	for _, item := range pricing {
-		if common.StringsContains(item.EnableGroup, "all") {
-			filtered = append(filtered, item)
-			continue
-		}
+		visibleGroups := make([]string, 0, len(item.EnableGroup))
+		hasAll := false
 		for _, group := range item.EnableGroup {
-			if _, ok := usableGroup[group]; ok {
-				filtered = append(filtered, item)
-				break
+			if group == "all" {
+				hasAll = true
+				visibleGroups = append(visibleGroups, group)
+				continue
 			}
+			if _, ok := usableGroup[group]; ok {
+				visibleGroups = append(visibleGroups, group)
+			}
+		}
+		if hasAll || len(visibleGroups) > 0 {
+			copied := item
+			copied.EnableGroup = visibleGroups
+			filtered = append(filtered, copied)
 		}
 	}
 	return filtered
@@ -34,7 +41,7 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
 
 func GetPricing(c *gin.Context) {
 	pricing := model.GetPricing()
-	providerGroups, err := model.ListOnlineProviderGroupOptions()
+	providerGroups, err := model.ListOnlineProviderGroupOptionsForUser(c.GetInt("id"), c.GetString("user_group"))
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -55,7 +62,7 @@ func GetPricing(c *gin.Context) {
 		"group_ratio":        groupRatio,
 		"usable_group":       usableGroup,
 		"supported_endpoint": model.GetSupportedEndpointMap(),
-		"auto_groups":        service.GetUserAutoGroup(""),
+		"auto_groups":        service.GetUserAutoGroupForContext(c),
 		"pricing_version":    "a42d372ccf0b5dd13ecf71203521f9d2",
 	})
 }

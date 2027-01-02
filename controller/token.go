@@ -273,13 +273,17 @@ func validateTokenProviderGroup(c *gin.Context, group string) bool {
 	if group == "" {
 		return true
 	}
-	online, err := model.IsProviderGroupOnline(group)
+	access, err := model.CheckProviderGroupAccessForUser(group, c.GetInt("id"), c.GetString("user_group"))
 	if err != nil {
 		common.ApiError(c, err)
 		return false
 	}
-	if !online {
+	if !access.Online {
 		common.ApiErrorMsg(c, model.ProviderGroupOfflineMessage)
+		return false
+	}
+	if !access.Allowed {
+		common.ApiErrorMsg(c, model.ProviderGroupNoAccessMessage)
 		return false
 	}
 	return true

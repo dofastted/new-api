@@ -153,7 +153,8 @@ func authorizeCodexNative(ctx *gin.Context, channel *model.Channel, requested st
 		if requireResponses && !model.ChannelSupportsRequestPath(channel, "/v1/responses") {
 			return denied
 		}
-		groups = filterRouteAutoGroups(ctx, filterAutoGroupsByRequestFamily(ctx, groups))
+		userGroup := common.GetContextKeyString(ctx, constant.ContextKeyUserGroup)
+		groups = filterRouteAutoGroups(ctx, filterAutoGroupsByRequestFamily(ctx, filterAccessibleProviderGroups(ctx, userGroup, groups)))
 	}
 	limited := common.GetContextKeyBool(ctx, constant.ContextKeyTokenModelLimitEnabled)
 	limits, _ := common.GetContextKeyType[map[string]bool](ctx, constant.ContextKeyTokenModelLimit)

@@ -17,6 +17,26 @@ type providerGroupAutoRulesRequest struct {
 	Items []model.ProviderGroupAutoRule `json:"items"`
 }
 
+type updateProviderGroupRequest struct {
+	DisplayName          string                `json:"display_name"`
+	Description          string                `json:"description"`
+	Status               int                   `json:"status"`
+	UsageRatio           float64               `json:"usage_ratio"`
+	RequiredClientFamily string                `json:"required_client_family"`
+	AllowedUserGroups    *model.JSONStringList `json:"allowed_user_groups"`
+	IsAuto               bool                  `json:"is_auto"`
+	SortOrder            int                   `json:"sort_order"`
+}
+
+func GetProviderGroupUserGroups(c *gin.Context) {
+	groups, err := model.ListKnownUserGroups()
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, groups)
+}
+
 func GetProviderGroups(c *gin.Context) {
 	var groups []model.ProviderGroup
 	if err := model.DB.
@@ -43,6 +63,12 @@ func CreateProviderGroup(c *gin.Context) {
 		common.ApiErrorMsg(c, "用户等级分组不能作为 provider 分组")
 		return
 	}
+	allowedUserGroups, err := model.ValidateProviderGroupAllowedUserGroups(group.AllowedUserGroups)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	group.AllowedUserGroups = allowedUserGroups
 	if group.DisplayName == "" {
 		group.DisplayName = group.Name
 	}
@@ -67,7 +93,7 @@ func UpdateProviderGroup(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效分组 ID")
 		return
 	}
-	var input model.ProviderGroup
+	var input updateProviderGroupRequest
 	if err := c.ShouldBindJSON(&input); err != nil {
 		common.ApiError(c, err)
 		return
@@ -90,6 +116,14 @@ func UpdateProviderGroup(c *gin.Context) {
 	if input.UsageRatio == 0 {
 		updates["usage_ratio"] = 1
 	}
+	if input.AllowedUserGroups != nil {
+		allowedUserGroups, err := model.ValidateProviderGroupAllowedUserGroups(*input.AllowedUserGroups)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		updates["allowed_user_groups"] = allowedUserGroups
+	}
 	if err := model.DB.Model(&group).Updates(updates).Error; err != nil {
 		common.ApiError(c, err)
 		return
@@ -102,6 +136,10 @@ func UpdateProviderGroup(c *gin.Context) {
 			return
 		}
 		model.InitChannelCache()
+	}
+	if err := model.DB.First(&group, id).Error; err != nil {
+		common.ApiError(c, err)
+		return
 	}
 	common.ApiSuccess(c, group)
 }

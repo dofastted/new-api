@@ -1,6 +1,7 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -19,7 +20,10 @@ const (
 	ProviderGroupStatusDisabled = 0
 	ProviderGroupStatusEnabled  = 1
 
-	ProviderGroupOfflineMessage = "分组已下线"
+	ProviderGroupOfflineMessage  = "分组已下线"
+	ProviderGroupNoAccessMessage = "当前用户组无权使用该分组"
+
+	MaxProviderGroupAllowedUserGroupsBytes = 2048
 )
 
 const (
@@ -65,6 +69,7 @@ type ProviderGroup struct {
 	Status               int            `json:"status" gorm:"default:1;index"`
 	UsageRatio           float64        `json:"usage_ratio" gorm:"default:1"`
 	RequiredClientFamily string         `json:"required_client_family,omitempty" gorm:"type:varchar(32)"`
+	AllowedUserGroups    JSONStringList `json:"allowed_user_groups" gorm:"type:varchar(2048);not null;default:''"`
 	IsAuto               bool           `json:"is_auto" gorm:"index"`
 	SortOrder            int            `json:"sort_order" gorm:"default:0;index"`
 	CreatedTime          int64          `json:"created_time" gorm:"bigint"`
@@ -104,12 +109,38 @@ type ProviderGroupAutoRule struct {
 }
 
 type ProviderGroupOption struct {
-	Name                 string  `json:"name"`
-	DisplayName          string  `json:"display_name"`
-	Description          string  `json:"description"`
-	UsageRatio           float64 `json:"usage_ratio"`
-	RequiredClientFamily string  `json:"required_client_family,omitempty"`
-	IsAuto               bool    `json:"is_auto"`
+	Name                 string         `json:"name"`
+	DisplayName          string         `json:"display_name"`
+	Description          string         `json:"description"`
+	UsageRatio           float64        `json:"usage_ratio"`
+	RequiredClientFamily string         `json:"required_client_family,omitempty"`
+	AllowedUserGroups    JSONStringList `json:"allowed_user_groups"`
+	IsAuto               bool           `json:"is_auto"`
+}
+
+// IsAllowedForUserGroup is the single access predicate for provider-group
+// visibility and usage. An empty AllowedUserGroups list means unrestricted.
+func (g ProviderGroup) IsAllowedForUserGroup(userGroup string) bool {
+	return g.AllowedUserGroups.Allows(userGroup)
+}
+
+func (g ProviderGroupOption) IsAllowedForUserGroup(userGroup string) bool {
+	return g.AllowedUserGroups.Allows(userGroup)
+}
+
+func ValidateProviderGroupAllowedUserGroups(groups JSONStringList) (JSONStringList, error) {
+	normalized := groups.Normalized()
+	if len(normalized) == 0 {
+		return JSONStringList{}, nil
+	}
+	encoded, err := normalized.Value()
+	if err != nil {
+		return nil, err
+	}
+	if raw, ok := encoded.(string); ok && len(raw) > MaxProviderGroupAllowedUserGroupsBytes {
+		return nil, fmt.Errorf("allowed user groups exceeds maximum length (%d bytes)", MaxProviderGroupAllowedUserGroupsBytes)
+	}
+	return normalized, nil
 }
 
 func EnsureProviderGroupsSeededFromLegacy() error {
@@ -440,11 +471,7 @@ func inferRelayModelFamily(modelName string) string {
 	}
 }
 
-func ListOnlineProviderGroupOptions() ([]ProviderGroupOption, error) {
-	groups, err := ListOnlineProviderGroups()
-	if err != nil {
-		return nil, err
-	}
+func providerGroupOptionsFromModels(groups []ProviderGroup) []ProviderGroupOption {
 	options := make([]ProviderGroupOption, 0, len(groups))
 	for _, group := range groups {
 		options = append(options, ProviderGroupOption{
@@ -453,10 +480,236 @@ func ListOnlineProviderGroupOptions() ([]ProviderGroupOption, error) {
 			Description:          group.Description,
 			UsageRatio:           group.UsageRatio,
 			RequiredClientFamily: group.RequiredClientFamily,
+			AllowedUserGroups:    group.AllowedUserGroups.Normalized(),
 			IsAuto:               group.IsAuto,
 		})
 	}
-	return options, nil
+	return options
+}
+
+func ListOnlineProviderGroupOptions() ([]ProviderGroupOption, error) {
+	groups, err := ListOnlineProviderGroups()
+	if err != nil {
+		return nil, err
+	}
+	return providerGroupOptionsFromModels(groups), nil
+}
+
+func getUserGroupFromDB(userID int) (string, error) {
+	var group string
+	err := DB.Model(&User{}).Where("id = ?", userID).Select(commonGroupCol).Find(&group).Error
+	return group, err
+}
+
+func ListOnlineProviderGroupsForUser(userID int, fallbackUserGroup string) ([]ProviderGroup, error) {
+	groups, err := ListOnlineProviderGroups()
+	if err != nil {
+		return nil, err
+	}
+	hasRestricted := false
+	for _, group := range groups {
+		if len(group.AllowedUserGroups.Normalized()) > 0 {
+			hasRestricted = true
+			break
+		}
+	}
+	if !hasRestricted {
+		return groups, nil
+	}
+	userGroup := fallbackUserGroup
+	if userID > 0 {
+		freshGroup, err := getUserGroupFromDB(userID)
+		if err != nil {
+			return nil, err
+		}
+		userGroup = freshGroup
+	}
+	filtered := make([]ProviderGroup, 0, len(groups))
+	for _, group := range groups {
+		if group.IsAllowedForUserGroup(userGroup) {
+			filtered = append(filtered, group)
+		}
+	}
+	return filtered, nil
+}
+
+func ListOnlineProviderGroupOptionsForUser(userID int, fallbackUserGroup string) ([]ProviderGroupOption, error) {
+	groups, err := ListOnlineProviderGroupsForUser(userID, fallbackUserGroup)
+	if err != nil {
+		return nil, err
+	}
+	return providerGroupOptionsFromModels(groups), nil
+}
+
+type ProviderGroupAccessResult struct {
+	Online  bool
+	Allowed bool
+}
+
+// CheckProviderGroupAccessForUser checks whether name is an enabled provider
+// group and whether the caller may use it. When AllowedUserGroups is set and
+// userID > 0, the user's current group is read directly from the database so
+// group switches take effect immediately without waiting for cache expiry.
+func CheckProviderGroupAccessForUser(name string, userID int, fallbackUserGroup string) (ProviderGroupAccessResult, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || !providerGroupTableReady(&ProviderGroup{}) {
+		return ProviderGroupAccessResult{Online: true, Allowed: true}, nil
+	}
+	var group ProviderGroup
+	err := DB.Where("name = ? AND status = ?", name, ProviderGroupStatusEnabled).First(&group).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return ProviderGroupAccessResult{Online: false, Allowed: false}, nil
+	}
+	if err != nil {
+		return ProviderGroupAccessResult{}, err
+	}
+	if len(group.AllowedUserGroups.Normalized()) == 0 {
+		return ProviderGroupAccessResult{Online: true, Allowed: true}, nil
+	}
+	userGroup := fallbackUserGroup
+	if userID > 0 {
+		freshGroup, err := getUserGroupFromDB(userID)
+		if err != nil {
+			return ProviderGroupAccessResult{}, err
+		}
+		userGroup = freshGroup
+	}
+	return ProviderGroupAccessResult{
+		Online:  true,
+		Allowed: group.IsAllowedForUserGroup(userGroup),
+	}, nil
+}
+
+// FilterAccessibleProviderGroupsForUser keeps only enabled provider groups
+// allowed for the caller, preserving input order.
+func FilterAccessibleProviderGroupsForUser(names []string, userID int, fallbackUserGroup string) ([]string, error) {
+	return filterProviderGroupNamesForUser(names, userID, fallbackUserGroup, true)
+}
+
+// FilterVisibleProviderGroupsForUser removes provider groups that are disabled
+// or restricted away from the caller while leaving legacy names that do not
+// correspond to a ProviderGroup record untouched.
+func FilterVisibleProviderGroupsForUser(names []string, userID int, fallbackUserGroup string) ([]string, error) {
+	return filterProviderGroupNamesForUser(names, userID, fallbackUserGroup, false)
+}
+
+func filterProviderGroupNamesForUser(names []string, userID int, fallbackUserGroup string, requireOnline bool) ([]string, error) {
+	if len(names) == 0 {
+		return []string{}, nil
+	}
+	if !providerGroupTableReady(&ProviderGroup{}) {
+		copied := make([]string, len(names))
+		copy(copied, names)
+		return copied, nil
+	}
+	uniqueNames := make([]string, 0, len(names))
+	seen := make(map[string]struct{}, len(names))
+	for _, raw := range names {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		uniqueNames = append(uniqueNames, name)
+	}
+	if len(uniqueNames) == 0 {
+		return []string{}, nil
+	}
+
+	var rows []ProviderGroup
+	if err := DB.Where("name IN ?", uniqueNames).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	byName := make(map[string]ProviderGroup, len(rows))
+	hasRestricted := false
+	for _, row := range rows {
+		byName[row.Name] = row
+		if row.Status == ProviderGroupStatusEnabled && len(row.AllowedUserGroups.Normalized()) > 0 {
+			hasRestricted = true
+		}
+	}
+
+	userGroup := fallbackUserGroup
+	if hasRestricted && userID > 0 {
+		freshGroup, err := getUserGroupFromDB(userID)
+		if err != nil {
+			return nil, err
+		}
+		userGroup = freshGroup
+	}
+
+	filtered := make([]string, 0, len(names))
+	for _, raw := range names {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		group, exists := byName[name]
+		if !exists {
+			if !requireOnline {
+				filtered = append(filtered, raw)
+			}
+			continue
+		}
+		if group.Status != ProviderGroupStatusEnabled {
+			continue
+		}
+		if group.IsAllowedForUserGroup(userGroup) {
+			filtered = append(filtered, raw)
+		}
+	}
+	return filtered, nil
+}
+
+// ListKnownUserGroups returns sorted distinct user group names from reserved
+// user tiers, existing users, legacy group settings, and existing provider-group
+// allowlists for admin UI selection.
+func ListKnownUserGroups() ([]string, error) {
+	seen := make(map[string]struct{})
+	add := func(name string) {
+		name = strings.TrimSpace(name)
+		if name != "" {
+			seen[name] = struct{}{}
+		}
+	}
+	for _, name := range ReservedUserProviderGroupNames() {
+		add(name)
+	}
+	for name := range ratio_setting.GetGroupRatioCopy() {
+		add(name)
+	}
+	for name := range setting.GetUserUsableGroupsCopy() {
+		add(name)
+	}
+	if DB != nil && DB.Migrator().HasTable(&User{}) {
+		var userGroups []string
+		if err := DB.Model(&User{}).Distinct(commonGroupCol).Where(commonGroupCol+" <> ''").Pluck(commonGroupCol, &userGroups).Error; err != nil {
+			return nil, err
+		}
+		for _, name := range userGroups {
+			add(name)
+		}
+	}
+	if providerGroupTableReady(&ProviderGroup{}) {
+		var groups []ProviderGroup
+		if err := DB.Select("allowed_user_groups").Find(&groups).Error; err != nil {
+			return nil, err
+		}
+		for _, group := range groups {
+			for _, name := range group.AllowedUserGroups.Normalized() {
+				add(name)
+			}
+		}
+	}
+	result := make([]string, 0, len(seen))
+	for name := range seen {
+		result = append(result, name)
+	}
+	sort.Strings(result)
+	return result, nil
 }
 
 func providerGroupTableReady(modelValue interface{}) bool {
@@ -565,12 +818,13 @@ func RebuildAbilitiesFromProviderGroups() error {
 // ProviderGroupMetadataUpdate is the metadata half of a unified group save.
 // Fields map 1:1 to the editable provider-group detail form.
 type ProviderGroupMetadataUpdate struct {
-	DisplayName          string  `json:"display_name"`
-	Description          string  `json:"description"`
-	Status               int     `json:"status"`
-	UsageRatio           float64 `json:"usage_ratio"`
-	RequiredClientFamily string  `json:"required_client_family,omitempty"`
-	SortOrder            *int    `json:"sort_order,omitempty"`
+	DisplayName          string          `json:"display_name"`
+	Description          string          `json:"description"`
+	Status               int             `json:"status"`
+	UsageRatio           float64         `json:"usage_ratio"`
+	RequiredClientFamily string          `json:"required_client_family,omitempty"`
+	AllowedUserGroups    *JSONStringList `json:"allowed_user_groups,omitempty"`
+	SortOrder            *int            `json:"sort_order,omitempty"`
 }
 
 // ProviderGroupConfigurationUpdate is the transactional save payload for the
@@ -710,6 +964,13 @@ func ApplyProviderGroupConfiguration(id int, update ProviderGroupConfigurationUp
 			"usage_ratio":            usageRatio,
 			"required_client_family": clientFamily,
 			"updated_time":           now,
+		}
+		if update.Metadata.AllowedUserGroups != nil {
+			normalizedAllowed, err := ValidateProviderGroupAllowedUserGroups(*update.Metadata.AllowedUserGroups)
+			if err != nil {
+				return nil, err
+			}
+			metadataUpdates["allowed_user_groups"] = normalizedAllowed
 		}
 		if update.Metadata.SortOrder != nil {
 			metadataUpdates["sort_order"] = *update.Metadata.SortOrder

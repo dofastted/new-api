@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/QuantumNous/new-api/model"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
@@ -20,7 +21,15 @@ func GetPerfMetricsSummary(c *gin.Context) {
 	}
 
 	activeGroups := append(lo.Keys(ratio_setting.GetGroupRatioCopy()), "auto")
-	result, err := perfmetrics.QuerySummaryAll(hours, activeGroups)
+	visibleGroups, err := model.FilterVisibleProviderGroupsForUser(activeGroups, c.GetInt("id"), c.GetString("user_group"))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"success": false,
+			"message": err.Error(),
+		})
+		return
+	}
+	result, err := perfmetrics.QuerySummaryAll(hours, visibleGroups)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"success": false,
@@ -65,7 +74,15 @@ func GetPerfMetrics(c *gin.Context) {
 		return
 	}
 
-	result.Groups = filterActiveGroups(result.Groups)
+	filtered, err := filterActiveGroupsForUser(c, result.Groups)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"success": false,
+			"message": err.Error(),
+		})
+		return
+	}
+	result.Groups = filtered
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -73,10 +90,26 @@ func GetPerfMetrics(c *gin.Context) {
 	})
 }
 
-func filterActiveGroups(groups []perfmetrics.GroupResult) []perfmetrics.GroupResult {
+func filterActiveGroupsForUser(c *gin.Context, groups []perfmetrics.GroupResult) ([]perfmetrics.GroupResult, error) {
 	activeRatios := ratio_setting.GetGroupRatioCopy()
-	return lo.Filter(groups, func(g perfmetrics.GroupResult, _ int) bool {
+	active := lo.Filter(groups, func(g perfmetrics.GroupResult, _ int) bool {
 		_, ok := activeRatios[g.Group]
 		return ok || g.Group == "auto"
 	})
+	names := make([]string, 0, len(active))
+	for _, g := range active {
+		names = append(names, g.Group)
+	}
+	visibleNames, err := model.FilterVisibleProviderGroupsForUser(names, c.GetInt("id"), c.GetString("user_group"))
+	if err != nil {
+		return nil, err
+	}
+	allowed := make(map[string]struct{}, len(visibleNames))
+	for _, name := range visibleNames {
+		allowed[name] = struct{}{}
+	}
+	return lo.Filter(active, func(g perfmetrics.GroupResult, _ int) bool {
+		_, ok := allowed[g.Group]
+		return ok
+	}), nil
 }

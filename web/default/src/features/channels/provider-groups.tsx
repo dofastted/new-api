@@ -35,6 +35,10 @@ import { toast } from 'sonner'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { SectionPageLayout } from '@/components/layout'
+import {
+  MultiSelect,
+  type Option as MultiSelectOption,
+} from '@/components/multi-select'
 import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -78,6 +82,7 @@ import {
   deleteProviderGroup,
   getProviderGroupChannels,
   getProviderGroups,
+  getProviderGroupUserGroups,
   providerGroupQueryKeys,
   updateProviderGroupConfiguration,
   type ProviderGroup,
@@ -105,6 +110,7 @@ type MetadataDraft = {
   description: string
   usage_ratio: number
   required_client_family: string
+  allowed_user_groups: string[]
   status: number
 }
 
@@ -125,12 +131,36 @@ function getChannelTypeLabel(channel: ProviderGroupChannelInfo): string {
   )
 }
 
+function normalizeAllowedUserGroups(
+  values: string[] | null | undefined
+): string[] {
+  if (!values || values.length === 0) return []
+  const seen = new Set<string>()
+  const normalized: string[] = []
+  for (const raw of values) {
+    const item = raw.trim()
+    if (!item || seen.has(item)) continue
+    seen.add(item)
+    normalized.push(item)
+  }
+  return normalized
+}
+
+function stringArraysEqual(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
 function buildMetadataDraft(group: ProviderGroup): MetadataDraft {
   return {
     display_name: group.display_name || group.name,
     description: group.description || '',
     usage_ratio: group.usage_ratio || 1,
     required_client_family: group.required_client_family || '',
+    allowed_user_groups: normalizeAllowedUserGroups(group.allowed_user_groups),
     status: group.status,
   }
 }
@@ -140,6 +170,7 @@ function metadataEqual(a: MetadataDraft, b: MetadataDraft): boolean {
     a.display_name === b.display_name &&
     a.description === b.description &&
     a.required_client_family === b.required_client_family &&
+    stringArraysEqual(a.allowed_user_groups, b.allowed_user_groups) &&
     a.usage_ratio === b.usage_ratio &&
     a.status === b.status
   )
@@ -236,10 +267,22 @@ export function ProviderGroups() {
     queryKey: providerGroupQueryKeys.list(),
     queryFn: getProviderGroups,
   })
+  const userGroupsQuery = useQuery({
+    queryKey: providerGroupQueryKeys.userGroups(),
+    queryFn: getProviderGroupUserGroups,
+  })
 
   const groups = useMemo<ProviderGroup[]>(
     () => groupsQuery.data?.data ?? [],
     [groupsQuery.data]
+  )
+  const userGroupOptions = useMemo<MultiSelectOption[]>(
+    () =>
+      (userGroupsQuery.data?.data ?? []).map((name) => ({
+        value: name,
+        label: name,
+      })),
+    [userGroupsQuery.data]
   )
 
   const [selectedId, setSelectedId] = useState<number | null>(null)
@@ -316,12 +359,16 @@ export function ProviderGroups() {
       <SectionPageLayout.Actions>
         <CreateProviderGroupButton
           existingNames={groups.map((group) => group.name)}
+          userGroupOptions={userGroupOptions}
           open={createOpen}
           onOpenChange={setCreateOpen}
           onRequestOpen={requestCreate}
           onCreated={(group) => {
             queryClient.invalidateQueries({
               queryKey: providerGroupQueryKeys.list(),
+            })
+            queryClient.invalidateQueries({
+              queryKey: providerGroupQueryKeys.userGroups(),
             })
             setSelectedId(group.id)
             setDetailDirty(false)
@@ -404,11 +451,15 @@ export function ProviderGroups() {
             <ProviderGroupDetail
               key={`${selectedGroup.id}:${detailVersion}`}
               group={selectedGroup}
+              userGroupOptions={userGroupOptions}
               focusAddProviderToken={addProviderFocusRequest.current}
               onDirtyChange={setDetailDirty}
               onChanged={() => {
                 queryClient.invalidateQueries({
                   queryKey: providerGroupQueryKeys.list(),
+                })
+                queryClient.invalidateQueries({
+                  queryKey: providerGroupQueryKeys.userGroups(),
                 })
               }}
               onDeleted={() => {
@@ -459,6 +510,9 @@ function GroupNavItem({
 }) {
   const { t } = useTranslation()
   const routingEnabled = group.status === PROVIDER_GROUP_STATUS.enabled
+  const restrictedUserGroupCount = normalizeAllowedUserGroups(
+    group.allowed_user_groups
+  ).length
 
   return (
     <button
@@ -483,6 +537,14 @@ function GroupNavItem({
             copyable={false}
           />
         )}
+        {restrictedUserGroupCount > 0 && (
+          <StatusBadge
+            label={t('Restricted')}
+            variant='warning'
+            size='sm'
+            copyable={false}
+          />
+        )}
       </div>
       <div className='flex min-w-0 items-center justify-between gap-2'>
         <span className='text-muted-foreground truncate font-mono text-[11px]'>
@@ -501,12 +563,14 @@ function GroupNavItem({
 
 function CreateProviderGroupButton({
   existingNames,
+  userGroupOptions,
   open,
   onOpenChange,
   onRequestOpen,
   onCreated,
 }: {
   existingNames: string[]
+  userGroupOptions: MultiSelectOption[]
   open: boolean
   onOpenChange: (open: boolean) => void
   onRequestOpen: () => void
@@ -517,6 +581,7 @@ function CreateProviderGroupButton({
   const [displayName, setDisplayName] = useState('')
   const [ratio, setRatio] = useState('1')
   const [description, setDescription] = useState('')
+  const [allowedUserGroups, setAllowedUserGroups] = useState<string[]>([])
   const [showAdvanced, setShowAdvanced] = useState(false)
 
   const reset = () => {
@@ -524,6 +589,7 @@ function CreateProviderGroupButton({
     setDisplayName('')
     setRatio('1')
     setDescription('')
+    setAllowedUserGroups([])
     setShowAdvanced(false)
   }
 
@@ -541,6 +607,7 @@ function CreateProviderGroupButton({
         display_name: displayName.trim() || trimmed,
         usage_ratio: Number.parseFloat(ratio) || 1,
         description: description.trim(),
+        allowed_user_groups: normalizeAllowedUserGroups(allowedUserGroups),
         status: PROVIDER_GROUP_STATUS.enabled,
       })
       if (!response.success || !response.data) {
@@ -636,6 +703,30 @@ function CreateProviderGroupButton({
                     onChange={(event) => setDescription(event.target.value)}
                   />
                 </label>
+                <div className='space-y-1.5 text-sm'>
+                  <label
+                    htmlFor='create-provider-group-allowed-user-groups'
+                    className='block font-medium'
+                  >
+                    {t('Allowed user groups')}
+                  </label>
+                  <MultiSelect
+                    id='create-provider-group-allowed-user-groups'
+                    options={userGroupOptions}
+                    selected={allowedUserGroups}
+                    onChange={setAllowedUserGroups}
+                    allowCreate
+                    placeholder={t(
+                      'All user groups (leave empty for everyone)'
+                    )}
+                    emptyText={t('No matching user groups')}
+                  />
+                  <p className='text-muted-foreground text-xs'>
+                    {t(
+                      'Only users in these user groups can see and use this provider group. Leave empty to allow everyone.'
+                    )}
+                  </p>
+                </div>
               </CollapsibleContent>
             </Collapsible>
           </div>
@@ -658,12 +749,14 @@ function CreateProviderGroupButton({
 
 function ProviderGroupDetail({
   group,
+  userGroupOptions,
   focusAddProviderToken,
   onDirtyChange,
   onChanged,
   onDeleted,
 }: {
   group: ProviderGroup
+  userGroupOptions: MultiSelectOption[]
   focusAddProviderToken: number
   onDirtyChange: (dirty: boolean) => void
   onChanged: () => void
@@ -807,6 +900,7 @@ function ProviderGroupDetail({
           status: number
           usage_ratio: number
           required_client_family: string
+          allowed_user_groups: string[]
         }
         members?: ProviderGroupChannel[]
       } = {}
@@ -816,6 +910,9 @@ function ProviderGroupDetail({
           description: metadata.description,
           status: metadata.status,
           required_client_family: metadata.required_client_family,
+          allowed_user_groups: normalizeAllowedUserGroups(
+            metadata.allowed_user_groups
+          ),
           usage_ratio: metadata.usage_ratio || 1,
         }
       }
@@ -1083,6 +1180,16 @@ function ProviderGroupDetail({
                 size='sm'
                 copyable={false}
               />
+              {!group.is_auto && metadata.allowed_user_groups.length > 0 && (
+                <StatusBadge
+                  label={t('Allowed user groups: {{groups}}', {
+                    groups: metadata.allowed_user_groups.join(', '),
+                  })}
+                  variant='warning'
+                  size='sm'
+                  copyable={false}
+                />
+              )}
               {dirty && (
                 <StatusBadge
                   label={t('Unsaved')}
@@ -1390,7 +1497,7 @@ function ProviderGroupDetail({
                     </div>
                     <div className='text-muted-foreground text-xs'>
                       {t(
-                        'Display name, billing multiplier, client access policy, description, and routing status.'
+                        'Display name, billing multiplier, allowed user groups, client access policy, description, and routing status.'
                       )}
                     </div>
                   </div>
@@ -1434,6 +1541,35 @@ function ProviderGroupDetail({
                         }
                       />
                     </label>
+                    <div className='space-y-1 text-xs md:col-span-2'>
+                      <label
+                        htmlFor={`provider-group-allowed-user-groups-${group.id}`}
+                        className='block font-medium'
+                      >
+                        {t('Allowed user groups')}
+                      </label>
+                      <MultiSelect
+                        id={`provider-group-allowed-user-groups-${group.id}`}
+                        options={userGroupOptions}
+                        selected={metadata.allowed_user_groups}
+                        onChange={(allowed_user_groups) =>
+                          setMetadata((current) => ({
+                            ...current,
+                            allowed_user_groups,
+                          }))
+                        }
+                        allowCreate
+                        placeholder={t(
+                          'All user groups (leave empty for everyone)'
+                        )}
+                        emptyText={t('No matching user groups')}
+                      />
+                      <span className='text-muted-foreground block'>
+                        {t(
+                          'Only users in these user groups can see and use this provider group. Leave empty to allow everyone.'
+                        )}
+                      </span>
+                    </div>
                     <label className='space-y-1 text-xs md:col-span-2'>
                       <span className='font-medium'>
                         {t('Client access policy')}
