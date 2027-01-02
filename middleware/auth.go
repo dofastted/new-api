@@ -181,6 +181,8 @@ func TryUserAuth() func(c *gin.Context) {
 	return func(c *gin.Context) {
 		if user := sessionUser(c); user != nil && user.Status == common.UserStatusEnabled {
 			c.Set("id", user.Id)
+			c.Set("group", user.Group)
+			c.Set("user_group", user.Group)
 		}
 		c.Next()
 	}
@@ -215,6 +217,8 @@ func TokenOrUserAuth() func(c *gin.Context) {
 		// Try session auth first (dashboard users)
 		if user := sessionUser(c); user != nil && user.Status == common.UserStatusEnabled {
 			c.Set("id", user.Id)
+			c.Set("group", user.Group)
+			c.Set("user_group", user.Group)
 			c.Next()
 			return
 		}
@@ -401,15 +405,19 @@ func TokenAuth() func(c *gin.Context) {
 		userGroup := userCache.Group
 		tokenGroup := token.Group
 		if tokenGroup != "" {
-			online, err := model.IsProviderGroupOnline(tokenGroup)
+			access, err := model.CheckProviderGroupAccessForUser(tokenGroup, token.UserId, userCache.Group)
 			if err != nil {
-				common.SysLog(fmt.Sprintf("TokenAuth IsProviderGroupOnline error for group %s: %v", tokenGroup, err))
+				common.SysLog(fmt.Sprintf("TokenAuth CheckProviderGroupAccessForUser error for group %s: %v", tokenGroup, err))
 				abortWithOpenAiMessage(c, http.StatusInternalServerError,
 					common.TranslateMessage(c, i18n.MsgDatabaseError))
 				return
 			}
-			if !online {
+			if !access.Online {
 				abortWithOpenAiMessage(c, http.StatusForbidden, model.ProviderGroupOfflineMessage)
+				return
+			}
+			if !access.Allowed {
+				abortWithOpenAiMessage(c, http.StatusForbidden, model.ProviderGroupNoAccessMessage, types.ErrorCodeAccessDenied)
 				return
 			}
 			userGroup = tokenGroup

@@ -42,6 +42,7 @@ export type ProviderGroup = {
   status: number
   usage_ratio: number
   required_client_family?: string
+  allowed_user_groups?: string[]
   is_auto: boolean
   sort_order: number
   created_time: number
@@ -126,6 +127,7 @@ export function serializeRouteTypes(routeTypes: ProviderRouteType[]): string {
 export const providerGroupQueryKeys = {
   all: ['provider-groups'] as const,
   list: () => [...providerGroupQueryKeys.all, 'list'] as const,
+  userGroups: () => [...providerGroupQueryKeys.all, 'user-groups'] as const,
   channels: (id: number) =>
     [...providerGroupQueryKeys.all, 'channels', id] as const,
   autoRules: () => [...providerGroupQueryKeys.all, 'auto-rules'] as const,
@@ -135,6 +137,13 @@ export async function getProviderGroups(): Promise<
   ProviderGroupApiResponse<ProviderGroup[]>
 > {
   const res = await api.get('/api/provider-group/')
+  return res.data
+}
+
+export async function getProviderGroupUserGroups(): Promise<
+  ProviderGroupApiResponse<string[]>
+> {
+  const res = await api.get('/api/provider-group/user-groups')
   return res.data
 }
 
@@ -181,6 +190,7 @@ export type ProviderGroupMetadataUpdate = {
   status: number
   usage_ratio: number
   required_client_family?: string
+  allowed_user_groups?: string[]
   sort_order?: number
 }
 

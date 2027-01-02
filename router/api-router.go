@@ -75,7 +75,7 @@ func SetApiRouter(router *gin.Engine) {
 			userRoute.GET("/logout", controller.Logout)
 			userRoute.POST("/epay/notify", anonymousRequestBodyLimit, controller.EpayNotify)
 			userRoute.GET("/epay/notify", controller.EpayNotify)
-			userRoute.GET("/groups", controller.GetUserGroups)
+			userRoute.GET("/groups", middleware.TryUserAuth(), controller.GetUserGroups)
 
 			selfRoute := userRoute.Group("/")
 			selfRoute.Use(middleware.UserAuth())
@@ -390,6 +390,7 @@ func SetApiRouter(router *gin.Engine) {
 		providerGroupRoute.Use(middleware.AdminAuth())
 		{
 			providerGroupRoute.GET("/", controller.GetProviderGroups)
+			providerGroupRoute.GET("/user-groups", controller.GetProviderGroupUserGroups)
 			providerGroupRoute.POST("/", controller.CreateProviderGroup)
 			providerGroupRoute.GET("/auto-rules", controller.GetProviderGroupAutoRules)
 			providerGroupRoute.PUT("/auto-rules", controller.UpdateProviderGroupAutoRules)

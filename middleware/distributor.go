@@ -151,7 +151,22 @@ func Distribute() func(c *gin.Context) {
 						return
 					}
 					if playgroundRequest.Group != "" {
-						if !service.GroupInUserUsableGroups(usingGroup, playgroundRequest.Group) && playgroundRequest.Group != usingGroup {
+						userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+						access, accessErr := model.CheckProviderGroupAccessForUser(playgroundRequest.Group, c.GetInt("id"), userGroup)
+						if accessErr != nil {
+							abortWithOpenAiMessage(c, http.StatusInternalServerError, common.TranslateMessage(c, i18n.MsgDatabaseError))
+							return
+						}
+						if access.Restricted {
+							if !access.Online {
+								abortWithOpenAiMessage(c, http.StatusForbidden, model.ProviderGroupOfflineMessage)
+								return
+							}
+							if !access.Allowed {
+								abortWithOpenAiMessage(c, http.StatusForbidden, model.ProviderGroupNoAccessMessage, types.ErrorCodeAccessDenied)
+								return
+							}
+						} else if !service.GroupInUserUsableGroups(usingGroup, playgroundRequest.Group) && playgroundRequest.Group != usingGroup {
 							abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorGroupAccessDenied))
 							return
 						}

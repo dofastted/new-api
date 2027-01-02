@@ -8,7 +8,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string]string) []model.Pricing {
+func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string]string, hiddenGroups map[string]struct{}) []model.Pricing {
 	if len(pricing) == 0 {
 		return pricing
 	}
@@ -18,15 +18,37 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
 
 	filtered := make([]model.Pricing, 0, len(pricing))
 	for _, item := range pricing {
-		if common.StringsContains(item.EnableGroup, "all") {
-			filtered = append(filtered, item)
+		if len(hiddenGroups) == 0 {
+			if common.StringsContains(item.EnableGroup, "all") {
+				filtered = append(filtered, item)
+				continue
+			}
+			for _, group := range item.EnableGroup {
+				if _, ok := usableGroup[group]; ok {
+					filtered = append(filtered, item)
+					break
+				}
+			}
 			continue
 		}
+		visibleGroups := make([]string, 0, len(item.EnableGroup))
+		hasAll := false
+		hasUsable := false
 		for _, group := range item.EnableGroup {
-			if _, ok := usableGroup[group]; ok {
-				filtered = append(filtered, item)
-				break
+			if _, hidden := hiddenGroups[group]; hidden {
+				continue
 			}
+			visibleGroups = append(visibleGroups, group)
+			if group == "all" {
+				hasAll = true
+			} else if _, ok := usableGroup[group]; ok {
+				hasUsable = true
+			}
+		}
+		if hasAll || hasUsable {
+			copied := item
+			copied.EnableGroup = visibleGroups
+			filtered = append(filtered, copied)
 		}
 	}
 	return filtered
@@ -34,7 +56,7 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
 
 func GetPricing(c *gin.Context) {
 	pricing := model.GetPricing()
-	providerGroups, err := model.ListOnlineProviderGroupOptions()
+	providerGroups, hiddenGroups, err := model.ListOnlineProviderGroupOptionsWithHiddenForUser(c.GetInt("id"), c.GetString("user_group"))
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -46,7 +68,7 @@ func GetPricing(c *gin.Context) {
 		groupRatio[group.Name] = group.UsageRatio
 	}
 
-	pricing = filterPricingByUsableGroups(pricing, usableGroup)
+	pricing = filterPricingByUsableGroups(pricing, usableGroup, hiddenGroups)
 
 	c.JSON(200, gin.H{
 		"success":            true,
@@ -55,7 +77,7 @@ func GetPricing(c *gin.Context) {
 		"group_ratio":        groupRatio,
 		"usable_group":       usableGroup,
 		"supported_endpoint": model.GetSupportedEndpointMap(),
-		"auto_groups":        service.GetUserAutoGroup(""),
+		"auto_groups":        service.GetUserAutoGroupForContext(c),
 		"pricing_version":    "a42d372ccf0b5dd13ecf71203521f9d2",
 	})
 }

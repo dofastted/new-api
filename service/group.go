@@ -55,25 +55,39 @@ func GroupInUserUsableGroups(userGroup, groupName string) bool {
 	return ok
 }
 
-// GetUserAutoGroup returns the admin-managed auto provider-group order. The
-// userGroup argument is kept for compatibility; provider group access is not
-// user-tier scoped in the redesigned contract.
+// GetUserAutoGroup returns the admin-managed auto provider-group order filtered
+// to groups accessible to userGroup.
 func GetUserAutoGroup(userGroup string) []string {
+	return getUserAutoGroups(nil, userGroup)
+}
+
+// GetUserAutoGroupForContext resolves auto provider-group candidates for the
+// current HTTP request (using the authenticated user's fresh group when any
+// candidate restricts allowed_user_groups).
+func GetUserAutoGroupForContext(c *gin.Context) []string {
+	userGroup := ""
+	if c != nil {
+		userGroup = common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+	}
+	return getUserAutoGroups(c, userGroup)
+}
+
+func getUserAutoGroups(c *gin.Context, userGroup string) []string {
 	groups, err := model.GetProviderAutoGroups(model.ProviderRouteTypeOther)
 	if err == nil && len(groups) > 0 {
-		return filterOnlineProviderGroups(groups)
+		return filterAccessibleProviderGroups(c, userGroup, groups)
 	}
-	return filterOnlineProviderGroups(setting.GetAutoGroups())
+	return filterAccessibleProviderGroups(c, userGroup, setting.GetAutoGroups())
 }
 
 // GetRequestAutoModelGroups returns the provider groups whose models should be
 // visible to an auto token for the current request. Model listing is route-neutral,
 // so provider auto candidates from every route type are authoritative here, but
-// official-client family gates still apply.
+// user-group access and official-client family gates still apply.
 func GetRequestAutoModelGroups(c *gin.Context, userGroup string) []string {
 	groups, err := model.GetProviderAutoModelGroups()
 	if err == nil && len(groups) > 0 {
-		groups = filterOnlineProviderGroups(groups)
+		groups = filterAccessibleProviderGroups(c, userGroup, groups)
 		return filterAutoGroupsByRequestFamily(c, groups)
 	}
 	return GetRequestAutoGroup(c, userGroup)
@@ -86,14 +100,13 @@ func GetRequestAutoGroup(c *gin.Context, userGroup string) []string {
 }
 
 func requestAutoGroupCandidates(c *gin.Context, userGroup string) []string {
-	autoGroups := GetUserAutoGroup(userGroup)
 	if c != nil && c.Request != nil && c.Request.URL != nil {
 		groups, err := model.GetProviderAutoGroups(model.ProviderRouteTypeForPath(c.Request.URL.Path))
 		if err == nil && len(groups) > 0 {
-			autoGroups = filterOnlineProviderGroups(groups)
+			return filterAccessibleProviderGroups(c, userGroup, groups)
 		}
 	}
-	return autoGroups
+	return getUserAutoGroups(c, userGroup)
 }
 
 func filterRouteAutoGroups(c *gin.Context, autoGroups []string) []string {
@@ -168,6 +181,9 @@ func filterAutoGroupsByRequestFamily(c *gin.Context, groups []string) []string {
 }
 
 func ProviderGroupAccessError(c *gin.Context, group string) *types.NewAPIError {
+	if accessErr := providerUserGroupAccessError(c, group); accessErr != nil {
+		return accessErr
+	}
 	family, ok := model.ProviderGroupRequiredClientFamily(group)
 	if !ok {
 		return nil
@@ -186,6 +202,32 @@ func ProviderGroupAccessError(c *gin.Context, group string) *types.NewAPIError {
 	default:
 		return nil
 	}
+}
+
+func providerUserGroupAccessError(c *gin.Context, group string) *types.NewAPIError {
+	group = strings.TrimSpace(group)
+	if group == "" || group == "auto" {
+		return nil
+	}
+	var userID int
+	var userGroup string
+	if c != nil {
+		userID = c.GetInt("id")
+		userGroup = common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+	}
+	access, err := model.CheckProviderGroupAccessForUser(group, userID, userGroup)
+	if err != nil {
+		return types.NewErrorWithStatusCode(
+			err,
+			types.ErrorCodeQueryDataError,
+			http.StatusInternalServerError,
+			types.ErrOptionWithSkipRetry(),
+		)
+	}
+	if access.Restricted && access.Online && !access.Allowed {
+		return providerFamilyAccessError(model.ProviderGroupNoAccessMessage)
+	}
+	return nil
 }
 
 func providerFamilyAccessError(message string) *types.NewAPIError {
@@ -282,13 +324,17 @@ func requestJSONBody(c *gin.Context) []byte {
 	}
 	return body
 }
-func filterOnlineProviderGroups(groups []string) []string {
-	filtered := make([]string, 0, len(groups))
-	for _, group := range groups {
-		online, err := model.IsProviderGroupOnline(group)
-		if err == nil && online {
-			filtered = append(filtered, group)
+func filterAccessibleProviderGroups(c *gin.Context, userGroup string, groups []string) []string {
+	userID := 0
+	if c != nil {
+		userID = c.GetInt("id")
+		if userGroup == "" {
+			userGroup = common.GetContextKeyString(c, constant.ContextKeyUserGroup)
 		}
+	}
+	filtered, err := model.FilterAccessibleProviderGroupsForUser(groups, userID, userGroup)
+	if err != nil {
+		return []string{}
 	}
 	return filtered
 }

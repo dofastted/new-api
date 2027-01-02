@@ -589,9 +589,18 @@ func GetUserModels(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	groups := service.GetUserUsableGroups(user.Group)
+	legacyGroupsMap := service.GetUserUsableGroups(user.Group)
+	legacyGroups := make([]string, 0, len(legacyGroupsMap))
+	for group := range legacyGroupsMap {
+		legacyGroups = append(legacyGroups, group)
+	}
+	groups, err := model.ApplyProviderGroupAccessPolicy(legacyGroups, id, user.Group)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	var models []string
-	for group := range groups {
+	for _, group := range groups {
 		for _, g := range model.GetGroupEnabledModels(group) {
 			if !common.StringsContains(models, g) {
 				models = append(models, g)

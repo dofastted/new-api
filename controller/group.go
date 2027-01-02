@@ -27,7 +27,7 @@ func GetGroups(c *gin.Context) {
 }
 
 func GetUserGroups(c *gin.Context) {
-	groups, err := model.ListOnlineProviderGroupOptions()
+	groups, err := model.ListOnlineProviderGroupOptionsForUser(c.GetInt("id"), c.GetString("user_group"))
 	if err != nil {
 		common.ApiError(c, err)
 		return
