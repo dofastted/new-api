@@ -118,6 +118,12 @@ type ProviderGroupOption struct {
 	IsAuto               bool           `json:"is_auto"`
 }
 
+// IsRestricted reports whether this provider group limits access to a specific
+// set of user groups. An empty AllowedUserGroups list means unrestricted.
+func (g ProviderGroup) IsRestricted() bool {
+	return len(g.AllowedUserGroups.Normalized()) > 0
+}
+
 // IsAllowedForUserGroup is the single access predicate for provider-group
 // visibility and usage. An empty AllowedUserGroups list means unrestricted.
 func (g ProviderGroup) IsAllowedForUserGroup(userGroup string) bool {
@@ -502,35 +508,46 @@ func getUserGroupFromDB(userID int) (string, error) {
 }
 
 func ListOnlineProviderGroupsForUser(userID int, fallbackUserGroup string) ([]ProviderGroup, error) {
+	visible, _, err := listOnlineProviderGroupsWithHiddenForUser(userID, fallbackUserGroup)
+	return visible, err
+}
+
+func listOnlineProviderGroupsWithHiddenForUser(userID int, fallbackUserGroup string) ([]ProviderGroup, map[string]struct{}, error) {
 	groups, err := ListOnlineProviderGroups()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	hasRestricted := false
 	for _, group := range groups {
-		if len(group.AllowedUserGroups.Normalized()) > 0 {
+		if group.IsRestricted() {
 			hasRestricted = true
 			break
 		}
 	}
 	if !hasRestricted {
-		return groups, nil
+		return groups, nil, nil
 	}
 	userGroup := fallbackUserGroup
 	if userID > 0 {
 		freshGroup, err := getUserGroupFromDB(userID)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		userGroup = freshGroup
 	}
 	filtered := make([]ProviderGroup, 0, len(groups))
+	var hidden map[string]struct{}
 	for _, group := range groups {
 		if group.IsAllowedForUserGroup(userGroup) {
 			filtered = append(filtered, group)
+			continue
 		}
+		if hidden == nil {
+			hidden = make(map[string]struct{})
+		}
+		hidden[group.Name] = struct{}{}
 	}
-	return filtered, nil
+	return filtered, hidden, nil
 }
 
 func ListOnlineProviderGroupOptionsForUser(userID int, fallbackUserGroup string) ([]ProviderGroupOption, error) {
@@ -541,9 +558,22 @@ func ListOnlineProviderGroupOptionsForUser(userID int, fallbackUserGroup string)
 	return providerGroupOptionsFromModels(groups), nil
 }
 
+// ListOnlineProviderGroupOptionsWithHiddenForUser returns enabled provider
+// groups visible to the caller along with the set of enabled restricted group
+// names hidden from the caller (nil when no group is hidden).
+func ListOnlineProviderGroupOptionsWithHiddenForUser(userID int, fallbackUserGroup string) ([]ProviderGroupOption, map[string]struct{}, error) {
+	groups, hidden, err := listOnlineProviderGroupsWithHiddenForUser(userID, fallbackUserGroup)
+	if err != nil {
+		return nil, nil, err
+	}
+	return providerGroupOptionsFromModels(groups), hidden, nil
+}
+
 type ProviderGroupAccessResult struct {
-	Online  bool
-	Allowed bool
+	Exists     bool
+	Online     bool
+	Restricted bool
+	Allowed    bool
 }
 
 // CheckProviderGroupAccessForUser checks whether name is an enabled provider
@@ -556,15 +586,20 @@ func CheckProviderGroupAccessForUser(name string, userID int, fallbackUserGroup 
 		return ProviderGroupAccessResult{Online: true, Allowed: true}, nil
 	}
 	var group ProviderGroup
-	err := DB.Where("name = ? AND status = ?", name, ProviderGroupStatusEnabled).First(&group).Error
+	err := DB.Where("name = ?", name).First(&group).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return ProviderGroupAccessResult{Online: false, Allowed: false}, nil
+		return ProviderGroupAccessResult{Exists: false, Online: false, Restricted: false, Allowed: false}, nil
 	}
 	if err != nil {
 		return ProviderGroupAccessResult{}, err
 	}
-	if len(group.AllowedUserGroups.Normalized()) == 0 {
-		return ProviderGroupAccessResult{Online: true, Allowed: true}, nil
+	online := group.Status == ProviderGroupStatusEnabled
+	restricted := group.IsRestricted()
+	if !online {
+		return ProviderGroupAccessResult{Exists: true, Online: false, Restricted: restricted, Allowed: false}, nil
+	}
+	if !restricted {
+		return ProviderGroupAccessResult{Exists: true, Online: true, Restricted: false, Allowed: true}, nil
 	}
 	userGroup := fallbackUserGroup
 	if userID > 0 {
@@ -575,9 +610,84 @@ func CheckProviderGroupAccessForUser(name string, userID int, fallbackUserGroup 
 		userGroup = freshGroup
 	}
 	return ProviderGroupAccessResult{
-		Online:  true,
-		Allowed: group.IsAllowedForUserGroup(userGroup),
+		Exists:     true,
+		Online:     true,
+		Restricted: true,
+		Allowed:    group.IsAllowedForUserGroup(userGroup),
 	}, nil
+}
+
+// ApplyProviderGroupAccessPolicy reconciles a caller's legacy usable-group set
+// against provider-group allowed_user_groups policies:
+//   - Groups without a ProviderGroup record or with empty AllowedUserGroups keep
+//     the legacy decision verbatim.
+//   - Provider groups with non-empty AllowedUserGroups are decided solely by
+//     IsAllowedForUserGroup (and enabled status): listed users gain access even
+//     when the group is absent from UserUsableGroups; unlisted users lose access
+//     even when the group is present in UserUsableGroups.
+func ApplyProviderGroupAccessPolicy(legacyGroups []string, userID int, fallbackUserGroup string) ([]string, error) {
+	if !providerGroupTableReady(&ProviderGroup{}) {
+		copied := make([]string, len(legacyGroups))
+		copy(copied, legacyGroups)
+		return copied, nil
+	}
+	var allGroups []ProviderGroup
+	if err := DB.Order("sort_order ASC, id ASC").Find(&allGroups).Error; err != nil {
+		return nil, err
+	}
+	restrictedByName := make(map[string]ProviderGroup)
+	for _, group := range allGroups {
+		if group.IsRestricted() {
+			restrictedByName[group.Name] = group
+		}
+	}
+	if len(restrictedByName) == 0 {
+		copied := make([]string, len(legacyGroups))
+		copy(copied, legacyGroups)
+		return copied, nil
+	}
+
+	userGroup := fallbackUserGroup
+	if userID > 0 {
+		freshGroup, err := getUserGroupFromDB(userID)
+		if err != nil {
+			return nil, err
+		}
+		userGroup = freshGroup
+	}
+
+	result := make([]string, 0, len(legacyGroups)+len(restrictedByName))
+	seen := make(map[string]struct{}, len(legacyGroups)+len(restrictedByName))
+	for _, raw := range legacyGroups {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		if group, isRestricted := restrictedByName[name]; isRestricted {
+			if group.Status != ProviderGroupStatusEnabled || !group.IsAllowedForUserGroup(userGroup) {
+				continue
+			}
+		}
+		if _, exists := seen[name]; exists {
+			continue
+		}
+		seen[name] = struct{}{}
+		result = append(result, name)
+	}
+	for _, group := range allGroups {
+		if !group.IsRestricted() || group.Status != ProviderGroupStatusEnabled {
+			continue
+		}
+		if !group.IsAllowedForUserGroup(userGroup) {
+			continue
+		}
+		if _, exists := seen[group.Name]; exists {
+			continue
+		}
+		seen[group.Name] = struct{}{}
+		result = append(result, group.Name)
+	}
+	return result, nil
 }
 
 // FilterAccessibleProviderGroupsForUser keeps only enabled provider groups
@@ -586,9 +696,9 @@ func FilterAccessibleProviderGroupsForUser(names []string, userID int, fallbackU
 	return filterProviderGroupNamesForUser(names, userID, fallbackUserGroup, true)
 }
 
-// FilterVisibleProviderGroupsForUser removes provider groups that are disabled
-// or restricted away from the caller while leaving legacy names that do not
-// correspond to a ProviderGroup record untouched.
+// FilterVisibleProviderGroupsForUser hides provider groups whose
+// allowed_user_groups excludes the caller (or that are restricted and disabled)
+// while leaving unrestricted groups and non-provider group names untouched.
 func FilterVisibleProviderGroupsForUser(names []string, userID int, fallbackUserGroup string) ([]string, error) {
 	return filterProviderGroupNamesForUser(names, userID, fallbackUserGroup, false)
 }
@@ -627,7 +737,7 @@ func filterProviderGroupNamesForUser(names []string, userID int, fallbackUserGro
 	hasRestricted := false
 	for _, row := range rows {
 		byName[row.Name] = row
-		if row.Status == ProviderGroupStatusEnabled && len(row.AllowedUserGroups.Normalized()) > 0 {
+		if row.Status == ProviderGroupStatusEnabled && row.IsRestricted() {
 			hasRestricted = true
 		}
 	}
@@ -654,12 +764,22 @@ func filterProviderGroupNamesForUser(names []string, userID int, fallbackUserGro
 			}
 			continue
 		}
-		if group.Status != ProviderGroupStatusEnabled {
+		if requireOnline {
+			if group.Status != ProviderGroupStatusEnabled {
+				continue
+			}
+			if group.IsAllowedForUserGroup(userGroup) {
+				filtered = append(filtered, raw)
+			}
 			continue
 		}
-		if group.IsAllowedForUserGroup(userGroup) {
-			filtered = append(filtered, raw)
+		if group.IsRestricted() {
+			if group.Status == ProviderGroupStatusEnabled && group.IsAllowedForUserGroup(userGroup) {
+				filtered = append(filtered, raw)
+			}
+			continue
 		}
+		filtered = append(filtered, raw)
 	}
 	return filtered, nil
 }

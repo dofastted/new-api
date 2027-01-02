@@ -157,12 +157,17 @@ func Distribute() func(c *gin.Context) {
 							abortWithOpenAiMessage(c, http.StatusInternalServerError, common.TranslateMessage(c, i18n.MsgDatabaseError))
 							return
 						}
-						if !access.Online {
-							abortWithOpenAiMessage(c, http.StatusForbidden, model.ProviderGroupOfflineMessage)
-							return
-						}
-						if !access.Allowed {
-							abortWithOpenAiMessage(c, http.StatusForbidden, model.ProviderGroupNoAccessMessage, types.ErrorCodeAccessDenied)
+						if access.Restricted {
+							if !access.Online {
+								abortWithOpenAiMessage(c, http.StatusForbidden, model.ProviderGroupOfflineMessage)
+								return
+							}
+							if !access.Allowed {
+								abortWithOpenAiMessage(c, http.StatusForbidden, model.ProviderGroupNoAccessMessage, types.ErrorCodeAccessDenied)
+								return
+							}
+						} else if !service.GroupInUserUsableGroups(usingGroup, playgroundRequest.Group) && playgroundRequest.Group != usingGroup {
+							abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorGroupAccessDenied))
 							return
 						}
 						usingGroup = playgroundRequest.Group

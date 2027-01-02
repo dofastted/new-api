@@ -190,3 +190,58 @@ func TestListKnownUserGroupsIncludesReservedUsersAndAllowlists(t *testing.T) {
 	assert.Contains(t, groups, "custom-user-tier")
 	assert.Contains(t, groups, "allowlist-only-tier")
 }
+
+func TestCheckProviderGroupAccessAndApplyPolicyLegacyParity(t *testing.T) {
+	clearProviderGroupTestTables(t)
+	require.NoError(t, DB.AutoMigrate(&User{}))
+	require.NoError(t, DB.Where("username IN ?", []string{"policy-insider", "policy-outsider"}).Unscoped().Delete(&User{}).Error)
+	t.Cleanup(func() {
+		DB.Where("username IN ?", []string{"policy-insider", "policy-outsider"}).Unscoped().Delete(&User{})
+	})
+
+	insider := User{Username: "policy-insider", Group: "vip-tier", Status: common.UserStatusEnabled, AffCode: "polin1"}
+	outsider := User{Username: "policy-outsider", Group: "default", Status: common.UserStatusEnabled, AffCode: "polout1"}
+	require.NoError(t, DB.Create(&insider).Error)
+	require.NoError(t, DB.Create(&outsider).Error)
+
+	require.NoError(t, DB.Create(&[]ProviderGroup{
+		{Name: "open-listed", DisplayName: "Open Listed", Status: ProviderGroupStatusEnabled, UsageRatio: 1},
+		{Name: "open-unlisted", DisplayName: "Open Unlisted", Status: ProviderGroupStatusEnabled, UsageRatio: 1},
+		{Name: "scoped-unlisted", DisplayName: "Scoped Unlisted", Status: ProviderGroupStatusEnabled, UsageRatio: 1, AllowedUserGroups: JSONStringList{"vip-tier"}},
+		{Name: "scoped-in-usable", DisplayName: "Scoped In Usable", Status: ProviderGroupStatusEnabled, UsageRatio: 1, AllowedUserGroups: JSONStringList{"vip-tier"}},
+		{Name: "scoped-disabled", DisplayName: "Scoped Disabled", Status: ProviderGroupStatusEnabled, UsageRatio: 1, AllowedUserGroups: JSONStringList{"vip-tier"}},
+	}).Error)
+	require.NoError(t, DB.Model(&ProviderGroup{}).Where("name = ?", "scoped-disabled").Update("status", ProviderGroupStatusDisabled).Error)
+
+	// CheckProviderGroupAccessForUser distinguishes missing, unrestricted, restricted, and disabled groups.
+	missingRes, err := CheckProviderGroupAccessForUser("default", outsider.Id, "default")
+	require.NoError(t, err)
+	assert.Equal(t, ProviderGroupAccessResult{Exists: false, Online: false, Restricted: false, Allowed: false}, missingRes)
+
+	openRes, err := CheckProviderGroupAccessForUser("open-unlisted", outsider.Id, "default")
+	require.NoError(t, err)
+	assert.Equal(t, ProviderGroupAccessResult{Exists: true, Online: true, Restricted: false, Allowed: true}, openRes)
+
+	scopedInRes, err := CheckProviderGroupAccessForUser("scoped-unlisted", insider.Id, "default")
+	require.NoError(t, err)
+	assert.Equal(t, ProviderGroupAccessResult{Exists: true, Online: true, Restricted: true, Allowed: true}, scopedInRes)
+
+	scopedOutRes, err := CheckProviderGroupAccessForUser("scoped-unlisted", outsider.Id, "vip-tier")
+	require.NoError(t, err)
+	assert.Equal(t, ProviderGroupAccessResult{Exists: true, Online: true, Restricted: true, Allowed: false}, scopedOutRes)
+
+	disabledRes, err := CheckProviderGroupAccessForUser("scoped-disabled", insider.Id, "vip-tier")
+	require.NoError(t, err)
+	assert.Equal(t, ProviderGroupAccessResult{Exists: true, Online: false, Restricted: true, Allowed: false}, disabledRes)
+
+	// ApplyProviderGroupAccessPolicy preserves legacy choices for unrestricted/non-provider groups
+	// while making restricted groups follow AllowedUserGroups exclusively.
+	legacy := []string{"default", "open-listed", "scoped-in-usable"}
+	insiderGroups, err := ApplyProviderGroupAccessPolicy(legacy, insider.Id, "default")
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"default", "open-listed", "scoped-in-usable", "scoped-unlisted"}, insiderGroups)
+
+	outsiderGroups, err := ApplyProviderGroupAccessPolicy(legacy, outsider.Id, "vip-tier")
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"default", "open-listed"}, outsiderGroups)
+}

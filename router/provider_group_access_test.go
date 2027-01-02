@@ -1137,3 +1137,251 @@ func TestProviderGroupAllowedUserGroupsUserGroupChangeTakesEffectImmediatelyWith
 	assert.Equal(t, http.StatusOK, staleInRelay.Code, staleInRelay.Body.String())
 	assert.Equal(t, []string{"Bearer restricted-upstream-key"}, attempts)
 }
+
+func TestProviderGroupEmptyAllowlistLegacyParityPlaygroundAndUserModels(t *testing.T) {
+	var upstreamAuths []string
+	env := setupProviderGroupAccessEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		upstreamAuths = append(upstreamAuths, r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"chatcmpl_1","object":"chat.completion","model":"gpt-shared","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+	})
+
+	// Setup three groups with EMPTY allowed_user_groups (or no provider_groups row at all):
+	// 1. public-group: in provider_groups, empty allowlist, IN UserUsableGroups.
+	// 2. restricted-group: in provider_groups, empty allowlist, NOT in UserUsableGroups.
+	// 3. default: NO provider_groups record at all, user's own group.
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","public-group":"Public"}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"public-group":1,"restricted-group":1.1}`))
+
+	// Seed a channel + abilities for legacy "default" (no provider_groups row).
+	require.NoError(t, model.DB.Create(&model.Channel{
+		Id:      102,
+		Type:    constant.ChannelTypeOpenAI,
+		Key:     "default-upstream-key",
+		Status:  common.ChannelStatusEnabled,
+		Name:    "default-ch",
+		BaseURL: &env.upstream.URL,
+		Group:   "default",
+		Models:  "gpt-shared,gpt-default-only",
+	}).Error)
+	pDef, wDef := int64(10), uint(10)
+	require.NoError(t, model.DB.Create(&[]model.Ability{
+		{Group: "default", Model: "gpt-shared", ChannelId: 102, Enabled: true, Priority: &pDef, Weight: wDef},
+		{Group: "default", Model: "gpt-default-only", ChannelId: 102, Enabled: true, Priority: &pDef, Weight: wDef},
+	}).Error)
+	model.InitChannelCache()
+	model.InvalidatePricingCache()
+
+	// 1. /api/user/models for user in "default":
+	// Must match pre-change GetUserUsableGroups("default") behavior:
+	// - includes public-group (in UserUsableGroups) and default (no provider_groups row)
+	// - MUST NOT include restricted-group (empty allowlist, NOT in UserUsableGroups)
+	modelsRec := env.doSession(t, env.outsider, http.MethodGet, "/api/user/models", nil)
+	require.Equal(t, http.StatusOK, modelsRec.Code)
+	var modelsResp struct {
+		Success bool     `json:"success"`
+		Data    []string `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(modelsRec.Body.Bytes(), &modelsResp))
+	require.True(t, modelsResp.Success)
+	assert.Contains(t, modelsResp.Data, "gpt-public-only", "empty-allowlist group in UserUsableGroups must remain visible")
+	assert.Contains(t, modelsResp.Data, "gpt-default-only", "default without provider_groups record must remain visible")
+	assert.NotContains(t, modelsResp.Data, "gpt-restricted-only", "empty-allowlist group NOT in UserUsableGroups must NOT leak into /api/user/models")
+
+	// 2. Playground (/pg/chat/completions) for user in "default":
+	// - public-group (empty allowlist, in UserUsableGroups) -> 200
+	upstreamAuths = nil
+	pgPublic := env.doSession(t, env.outsider, http.MethodPost, "/pg/chat/completions", map[string]any{
+		"model":    "gpt-shared",
+		"group":    "public-group",
+		"messages": []map[string]string{{"role": "user", "content": "hi"}},
+	})
+	assert.Equal(t, http.StatusOK, pgPublic.Code, pgPublic.Body.String())
+	assert.Equal(t, []string{"Bearer public-upstream-key"}, upstreamAuths)
+
+	// - default (no provider_groups record, matches user's own group) -> 200 (must NOT say offline)
+	upstreamAuths = nil
+	pgDefault := env.doSession(t, env.outsider, http.MethodPost, "/pg/chat/completions", map[string]any{
+		"model":    "gpt-shared",
+		"group":    "default",
+		"messages": []map[string]string{{"role": "user", "content": "hi"}},
+	})
+	assert.Equal(t, http.StatusOK, pgDefault.Code, pgDefault.Body.String())
+	assert.Equal(t, []string{"Bearer default-upstream-key"}, upstreamAuths)
+
+	// - restricted-group (empty allowlist, NOT in UserUsableGroups) -> 403 (legacy behavior preserved)
+	upstreamAuths = nil
+	pgUnlisted := env.doSession(t, env.outsider, http.MethodPost, "/pg/chat/completions", map[string]any{
+		"model":    "gpt-shared",
+		"group":    "restricted-group",
+		"messages": []map[string]string{{"role": "user", "content": "hi"}},
+	})
+	assert.Equal(t, http.StatusForbidden, pgUnlisted.Code, pgUnlisted.Body.String())
+	assert.Empty(t, upstreamAuths, "empty-allowlist group outside UserUsableGroups must stay blocked in Playground")
+
+	// 3. Pricing with empty allowlists must preserve non-provider group entries (like "default") in enable_groups.
+	pricingRec := env.doSession(t, 0, http.MethodGet, "/api/pricing", nil)
+	require.Equal(t, http.StatusOK, pricingRec.Code)
+	var pricingResp struct {
+		Data []model.Pricing `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(pricingRec.Body.Bytes(), &pricingResp))
+	var sharedPricing *model.Pricing
+	for i := range pricingResp.Data {
+		if pricingResp.Data[i].ModelName == "gpt-shared" {
+			sharedPricing = &pricingResp.Data[i]
+			break
+		}
+	}
+	require.NotNil(t, sharedPricing)
+	assert.Contains(t, sharedPricing.EnableGroup, "default", "pricing must not strip non-provider group entries when no restricted groups are hidden")
+}
+
+func TestProviderGroupRestrictedAllowlistPlaygroundAndUserModels(t *testing.T) {
+	var upstreamAuths []string
+	env := setupProviderGroupAccessEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		upstreamAuths = append(upstreamAuths, r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"chatcmpl_1","object":"chat.completion","model":"gpt-shared","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+	})
+
+	// Add:
+	// - unlisted-public: enabled, empty allowlist, NOT in UserUsableGroups.
+	// - restricted-in-usable: enabled, allowed_user_groups=["alpha-users"], IS in UserUsableGroups.
+	// - restricted-disabled: disabled, allowed_user_groups=["alpha-users"].
+	// - default: NO provider_groups row, IN UserUsableGroups.
+	// And keep:
+	// - public-group: enabled, empty allowlist, IN UserUsableGroups.
+	// - restricted-group: enabled, allowed_user_groups=["alpha-users"], NOT in UserUsableGroups.
+	require.NoError(t, model.DB.Create(&[]model.ProviderGroup{
+		{Id: 13, Name: "unlisted-public", DisplayName: "Unlisted Public", Status: model.ProviderGroupStatusEnabled, UsageRatio: 1.0, SortOrder: 3},
+		{Id: 14, Name: "restricted-in-usable", DisplayName: "Restricted In Usable", Status: model.ProviderGroupStatusEnabled, UsageRatio: 1.0, AllowedUserGroups: model.JSONStringList{"alpha-users"}, SortOrder: 4},
+		{Id: 15, Name: "restricted-disabled", DisplayName: "Restricted Disabled", Status: model.ProviderGroupStatusEnabled, UsageRatio: 1.0, AllowedUserGroups: model.JSONStringList{"alpha-users"}, SortOrder: 5},
+	}).Error)
+	require.NoError(t, model.DB.Model(&model.ProviderGroup{}).Where("id = ?", 15).Update("status", model.ProviderGroupStatusDisabled).Error)
+	env.setAllowedUserGroups(t, 11, []string{"alpha-users"})
+
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","public-group":"Public","restricted-in-usable":"Restricted In Usable"}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"public-group":1,"restricted-group":1.1,"unlisted-public":1,"restricted-in-usable":1}`))
+
+	require.NoError(t, model.DB.Create(&[]model.Channel{
+		{Id: 102, Type: constant.ChannelTypeOpenAI, Key: "default-upstream-key", Status: common.ChannelStatusEnabled, Name: "default-ch", BaseURL: &env.upstream.URL, Group: "default", Models: "gpt-shared,gpt-default-only"},
+		{Id: 103, Type: constant.ChannelTypeOpenAI, Key: "unlisted-upstream-key", Status: common.ChannelStatusEnabled, Name: "unlisted-ch", BaseURL: &env.upstream.URL, Group: "unlisted-public", Models: "gpt-shared,gpt-unlisted-only"},
+		{Id: 104, Type: constant.ChannelTypeOpenAI, Key: "restricted-usable-key", Status: common.ChannelStatusEnabled, Name: "restricted-usable-ch", BaseURL: &env.upstream.URL, Group: "restricted-in-usable", Models: "gpt-shared,gpt-restricted-usable-only"},
+		{Id: 105, Type: constant.ChannelTypeOpenAI, Key: "restricted-disabled-key", Status: common.ChannelStatusEnabled, Name: "restricted-disabled-ch", BaseURL: &env.upstream.URL, Group: "restricted-disabled", Models: "gpt-shared,gpt-restricted-disabled-only"},
+	}).Error)
+	p, w := int64(10), uint(10)
+	require.NoError(t, model.DB.Create(&[]model.ProviderGroupChannel{
+		{ProviderGroupId: 13, GroupName: "unlisted-public", ChannelId: 103, Priority: &p, Weight: &w, RouteTypes: `["completions","responses","messages","other"]`, Enabled: true},
+		{ProviderGroupId: 14, GroupName: "restricted-in-usable", ChannelId: 104, Priority: &p, Weight: &w, RouteTypes: `["completions","responses","messages","other"]`, Enabled: true},
+		{ProviderGroupId: 15, GroupName: "restricted-disabled", ChannelId: 105, Priority: &p, Weight: &w, RouteTypes: `["completions","responses","messages","other"]`, Enabled: true},
+	}).Error)
+	require.NoError(t, model.RebuildAbilitiesFromProviderGroups())
+	require.NoError(t, model.DB.Create(&[]model.Ability{
+		{Group: "default", Model: "gpt-shared", ChannelId: 102, Enabled: true, Priority: &p, Weight: w},
+		{Group: "default", Model: "gpt-default-only", ChannelId: 102, Enabled: true, Priority: &p, Weight: w},
+	}).Error)
+	// Force-enable the disabled group's ability row to verify policy filtering does not rely solely on ability rebuilds.
+	require.NoError(t, model.DB.Model(&model.Ability{}).
+		Where(&model.Ability{Group: "restricted-disabled", Model: "gpt-restricted-disabled-only", ChannelId: 105}).
+		Update("enabled", true).Error)
+	model.InitChannelCache()
+
+	getUserModels := func(uid int) []string {
+		rec := env.doSession(t, uid, http.MethodGet, "/api/user/models", nil)
+		require.Equal(t, http.StatusOK, rec.Code)
+		var resp struct {
+			Data []string `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &resp))
+		return resp.Data
+	}
+
+	callPlayground := func(uid int, group string) *httptest.ResponseRecorder {
+		upstreamAuths = nil
+		return env.doSession(t, uid, http.MethodPost, "/pg/chat/completions", map[string]any{
+			"model":    "gpt-shared",
+			"group":    group,
+			"messages": []map[string]string{{"role": "user", "content": "hi"}},
+		})
+	}
+
+	// --- Insider (group = alpha-users) ---
+	insiderModels := getUserModels(env.insider)
+	assert.Contains(t, insiderModels, "gpt-public-only")
+	assert.Contains(t, insiderModels, "gpt-default-only")
+	assert.Contains(t, insiderModels, "gpt-restricted-only", "listed user must see restricted group models even when not in UserUsableGroups")
+	assert.Contains(t, insiderModels, "gpt-restricted-usable-only")
+	assert.NotContains(t, insiderModels, "gpt-unlisted-only", "empty-allowlist group outside UserUsableGroups must remain hidden")
+	assert.NotContains(t, insiderModels, "gpt-restricted-disabled-only", "disabled restricted group must remain hidden")
+
+	assert.Equal(t, http.StatusOK, callPlayground(env.insider, "restricted-group").Code)
+	assert.Equal(t, []string{"Bearer restricted-upstream-key"}, upstreamAuths)
+	assert.Equal(t, http.StatusOK, callPlayground(env.insider, "restricted-in-usable").Code)
+	assert.Equal(t, []string{"Bearer restricted-usable-key"}, upstreamAuths)
+	assert.Equal(t, http.StatusOK, callPlayground(env.insider, "public-group").Code)
+	assert.Equal(t, http.StatusOK, callPlayground(env.insider, "default").Code)
+	assert.Equal(t, http.StatusForbidden, callPlayground(env.insider, "unlisted-public").Code)
+	assert.Empty(t, upstreamAuths)
+	pgDisabled := callPlayground(env.insider, "restricted-disabled")
+	assert.Equal(t, http.StatusForbidden, pgDisabled.Code)
+	assert.Contains(t, pgDisabled.Body.String(), model.ProviderGroupOfflineMessage)
+	assert.Empty(t, upstreamAuths)
+
+	// --- Outsider (group = default) ---
+	outsiderModels := getUserModels(env.outsider)
+	assert.Contains(t, outsiderModels, "gpt-public-only")
+	assert.Contains(t, outsiderModels, "gpt-default-only")
+	assert.NotContains(t, outsiderModels, "gpt-unlisted-only")
+	assert.NotContains(t, outsiderModels, "gpt-restricted-only")
+	assert.NotContains(t, outsiderModels, "gpt-restricted-usable-only", "restricted allowlist must override UserUsableGroups for outsiders")
+
+	assert.Equal(t, http.StatusOK, callPlayground(env.outsider, "public-group").Code)
+	assert.Equal(t, http.StatusOK, callPlayground(env.outsider, "default").Code)
+	assert.Equal(t, http.StatusForbidden, callPlayground(env.outsider, "unlisted-public").Code)
+	assert.Empty(t, upstreamAuths)
+	pgOutsiderRestricted := callPlayground(env.outsider, "restricted-group")
+	assert.Equal(t, http.StatusForbidden, pgOutsiderRestricted.Code)
+	assert.Contains(t, pgOutsiderRestricted.Body.String(), model.ProviderGroupNoAccessMessage)
+	assert.Empty(t, upstreamAuths)
+	pgOutsiderUsableRestricted := callPlayground(env.outsider, "restricted-in-usable")
+	assert.Equal(t, http.StatusForbidden, pgOutsiderUsableRestricted.Code)
+	assert.Contains(t, pgOutsiderUsableRestricted.Body.String(), model.ProviderGroupNoAccessMessage)
+	assert.Empty(t, upstreamAuths)
+
+	// --- Stale Redis cache check for /api/user/models and Playground ---
+	fakeRedis, redisClient := startFakeRedisServer(t)
+	common.RDB = redisClient
+	common.RedisEnabled = true
+
+	// Move insider to default in DB while Redis still says alpha-users -> immediately blocked.
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", env.insider).Update("group", "default").Error)
+	fakeRedis.setHash(fmt.Sprintf("user:%d", env.insider), map[string]string{
+		"Id":       strconv.Itoa(env.insider),
+		"Group":    "alpha-users",
+		"Status":   strconv.Itoa(common.UserStatusEnabled),
+		"Quota":    "1000000",
+		"Username": "insider",
+	}, 300)
+
+	staleOutModels := getUserModels(env.insider)
+	assert.NotContains(t, staleOutModels, "gpt-restricted-only")
+	assert.NotContains(t, staleOutModels, "gpt-restricted-usable-only")
+	assert.Equal(t, http.StatusForbidden, callPlayground(env.insider, "restricted-group").Code)
+	assert.Equal(t, http.StatusForbidden, callPlayground(env.insider, "restricted-in-usable").Code)
+
+	// Move insider back to alpha-users in DB while Redis still says default -> immediately allowed.
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", env.insider).Update("group", "alpha-users").Error)
+	fakeRedis.setHash(fmt.Sprintf("user:%d", env.insider), map[string]string{
+		"Id":       strconv.Itoa(env.insider),
+		"Group":    "default",
+		"Status":   strconv.Itoa(common.UserStatusEnabled),
+		"Quota":    "1000000",
+		"Username": "insider",
+	}, 300)
+
+	staleInModels := getUserModels(env.insider)
+	assert.Contains(t, staleInModels, "gpt-restricted-only")
+	assert.Contains(t, staleInModels, "gpt-restricted-usable-only")
+	assert.Equal(t, http.StatusOK, callPlayground(env.insider, "restricted-group").Code)
+}

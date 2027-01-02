@@ -224,7 +224,7 @@ func providerUserGroupAccessError(c *gin.Context, group string) *types.NewAPIErr
 			types.ErrOptionWithSkipRetry(),
 		)
 	}
-	if access.Online && !access.Allowed {
+	if access.Restricted && access.Online && !access.Allowed {
 		return providerFamilyAccessError(model.ProviderGroupNoAccessMessage)
 	}
 	return nil

@@ -45,15 +45,15 @@ func GetSubscriptionPlans(c *gin.Context) {
 	for _, p := range plans {
 		p.NormalizeDefaults()
 		if len(p.ProviderGroups.Normalized()) > 0 {
-			accessible, err := model.FilterAccessibleProviderGroupsForUser(p.ProviderGroups.Strings(), userID, userGroup)
+			visible, err := model.FilterVisibleProviderGroupsForUser(p.ProviderGroups.Strings(), userID, userGroup)
 			if err != nil {
 				common.ApiError(c, err)
 				return
 			}
-			if len(accessible) == 0 {
+			if len(visible) == 0 {
 				continue
 			}
-			p.ProviderGroups = model.NewJSONStringList(accessible)
+			p.ProviderGroups = model.NewJSONStringList(visible)
 		}
 		result = append(result, SubscriptionPlanDTO{
 			Plan: p,

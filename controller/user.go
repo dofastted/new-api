@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
@@ -583,14 +584,24 @@ func GetUserModels(c *gin.Context) {
 	if err != nil {
 		id = c.GetInt("id")
 	}
-	providerGroups, err := model.ListOnlineProviderGroupsForUser(id, c.GetString("user_group"))
+	user, err := model.GetUserCache(id)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	legacyGroupsMap := service.GetUserUsableGroups(user.Group)
+	legacyGroups := make([]string, 0, len(legacyGroupsMap))
+	for group := range legacyGroupsMap {
+		legacyGroups = append(legacyGroups, group)
+	}
+	groups, err := model.ApplyProviderGroupAccessPolicy(legacyGroups, id, user.Group)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	var models []string
-	for _, group := range providerGroups {
-		for _, g := range model.GetGroupEnabledModels(group.Name) {
+	for _, group := range groups {
+		for _, g := range model.GetGroupEnabledModels(group) {
 			if !common.StringsContains(models, g) {
 				models = append(models, g)
 			}
